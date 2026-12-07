@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Fuaran.RPC.Generator: the command `fuaran-rpc`. It reads a contract document and writes what a host needs to call
+    and serve its methods: the registration of each method in Core's capability registry, the wire binding in F# (the
+    types, the codecs, a client proxy and a server dispatch entry per method), a TypeScript client, and the evidence
+    Fuaran.Core.Idl.Codegen emits for the contract's types (JSON Schema, the F* model and its round-trip theorems). It
+    reads the document and nothing else: no assembly is loaded or reflected over.
+
+    Packed as a dotnet tool (DECISIONS.md D8): a build invokes a command, and a tool package carries its own dependency
+    closure, so installing it adds no version to the caller's restore graph. .NET only and build-time, like the Core
+    generator it composes; it ships no Fable source.
+-->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <IsPackable>true</IsPackable>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>fuaran-rpc</ToolCommandName>
+    <PackageId>Fuaran.RPC.Generator</PackageId>
+    <Description>Fuaran.RPC.Generator: the contract generator of the Fuaran.RPC invocation protocol, as the command `fuaran-rpc`. From one contract document it writes each method's registration in the Fuaran.Core capability registry, the wire binding in F# (types, codecs, a client proxy and a server dispatch entry), a TypeScript client, and the JSON Schema and F* round-trip theorems Fuaran.Core.Idl.Codegen emits for the contract's types. It reads the document, never a built assembly; a method that declares no authority is refused by name.</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageTags>fsharp;fuaran;rpc;contract;generator;typescript</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="\" />
+    <!-- No Fable source distribution: the generator is a .NET command over a .NET-only generator. -->
+    <Content Remove="$(MSBuildProjectFile)" />
+    <Content Remove="*.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="Refusal.fs" />
+    <Compile Include="Plan.fs" />
+    <Compile Include="Text.fs" />
+    <Compile Include="FSharpBinding.fs" />
+    <Compile Include="TypeScriptClient.fs" />
+    <Compile Include="Evidence.fs" />
+    <Compile Include="Generate.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- The TypeScript client's runtime, copied unchanged into what the generator emits. -->
+    <EmbeddedResource Include="Templates/*" LogicalName="Templates/%(Filename)%(Extension)" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Fuaran.RPC/Fuaran.RPC.fsproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="FSharp.Core" />
+    <PackageReference Include="Fuaran.Core.Text" />
+    <PackageReference Include="Fuaran.Core.Wire" />
+    <PackageReference Include="Fuaran.Core.Function" />
+    <PackageReference Include="Fuaran.Core.Idl" />
+    <PackageReference Include="Fuaran.Core.Idl.Codegen" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,191 @@
+{
+  "version": 1,
+  "contracts": [
+    {
+      "name": "Inventory",
+      "doc": "Read and maintain the stock a warehouse holds.",
+      "methods": [
+        {
+          "id": "get",
+          "doc": "One stock line by its code.",
+          "arguments": [
+            {
+              "name": "sku",
+              "doc": "The stock line's code.",
+              "type": { "$type": "str" },
+              "optionality": { "$type": "required" },
+              "constraint": { "$type": "lengthBetween", "min": 1, "max": 40 }
+            }
+          ],
+          "result": { "$type": "record", "name": "StockLine" },
+          "effect": { "determinism": "deterministic", "host": "readsHost" },
+          "readPolicy": { "$type": "cached", "seconds": 60 },
+          "idempotent": true,
+          "authority": ["stock.read"],
+          "serves": [1, 2]
+        },
+        {
+          "id": "find",
+          "doc": "The stock lines a filter admits, a page at a time.",
+          "arguments": [
+            {
+              "name": "filter",
+              "type": { "$type": "union", "name": "Filter", "args": [] },
+              "optionality": { "$type": "required" }
+            },
+            {
+              "name": "limit",
+              "type": { "$type": "int" },
+              "optionality": { "$type": "omitDefault", "default": { "$type": "int", "value": 25 } },
+              "constraint": { "$type": "intBetween", "min": 1, "max": 200 }
+            },
+            {
+              "name": "after",
+              "doc": "The code of the last line of the page before.",
+              "type": { "$type": "str" },
+              "optionality": { "$type": "optional" }
+            }
+          ],
+          "result": { "$type": "list", "of": { "$type": "record", "name": "StockLine" } },
+          "effect": { "determinism": "deterministic", "host": "readsHost" },
+          "authority": ["stock.read"],
+          "serves": [1, 2]
+        },
+        {
+          "id": "count",
+          "doc": "How many stock lines the warehouse holds.",
+          "arguments": [],
+          "result": { "$type": "int" },
+          "effect": { "determinism": "deterministic", "host": "readsHost" },
+          "authority": ["stock.read"],
+          "serves": [1, 2]
+        },
+        {
+          "id": "put",
+          "doc": "Add a stock line, or replace the line of the same code.",
+          "arguments": [
+            {
+              "name": "line",
+              "type": { "$type": "record", "name": "StockLine" },
+              "optionality": { "$type": "required" }
+            },
+            {
+              "name": "note",
+              "type": { "$type": "str" },
+              "optionality": { "$type": "optional" }
+            }
+          ],
+          "result": { "$type": "nothing" },
+          "effect": { "determinism": "clock", "host": "writesHost" },
+          "readPolicy": { "$type": "invalidates", "methods": ["count", "find", "get"] },
+          "idempotent": true,
+          "destination": true,
+          "auditKind": "inventory.write",
+          "record": { "arguments": true, "result": false },
+          "authority": ["stock.read", "stock.write"],
+          "serves": [1, 2]
+        },
+        {
+          "id": "reserve",
+          "doc": "Set stock aside for an order. The method declines, in its own words, when the warehouse holds too little.",
+          "arguments": [
+            {
+              "name": "sku",
+              "type": { "$type": "str" },
+              "optionality": { "$type": "required" }
+            },
+            {
+              "name": "quantity",
+              "type": { "$type": "int" },
+              "optionality": { "$type": "required" },
+              "constraint": { "$type": "intBetween", "min": 1, "max": 1000 }
+            }
+          ],
+          "result": { "$type": "record", "name": "Reservation" },
+          "effect": { "determinism": "clock", "host": "writesHost" },
+          "readPolicy": { "$type": "invalidates", "methods": ["find", "get"] },
+          "rateLimit": { "calls": 30, "seconds": 60 },
+          "authority": ["stock.write"],
+          "serves": [2]
+        },
+        {
+          "id": "watch",
+          "doc": "Each change to the stock lines a filter admits, as it happens.",
+          "shape": "stream",
+          "arguments": [
+            {
+              "name": "filter",
+              "type": { "$type": "union", "name": "Filter", "args": [] },
+              "optionality": { "$type": "required" }
+            }
+          ],
+          "result": { "$type": "record", "name": "StockLine" },
+          "effect": { "determinism": "network", "host": "readsHost" },
+          "authority": ["stock.read"],
+          "serves": [2]
+        },
+        {
+          "id": "export",
+          "doc": "Every stock line as one file.",
+          "shape": "job",
+          "arguments": [],
+          "result": { "$type": "bytes" },
+          "effect": { "determinism": "deterministic", "host": "readsHost" },
+          "authority": ["stock.export"],
+          "serves": [2]
+        }
+      ]
+    }
+  ],
+  "enums": [{ "name": "Status", "cases": ["Available", "Held", "Withdrawn"] }],
+  "records": [
+    {
+      "name": "StockLine",
+      "fields": [
+        { "name": "sku", "type": { "$type": "str" }, "optionality": { "$type": "required" } },
+        { "name": "onHand", "type": { "$type": "int" }, "optionality": { "$type": "required" } },
+        { "name": "unitPrice", "type": { "$type": "decimal" }, "optionality": { "$type": "required" } },
+        { "name": "status", "type": { "$type": "enum", "name": "Status" }, "optionality": { "$type": "required" } },
+        { "name": "bins", "type": { "$type": "set", "of": { "$type": "str" } }, "optionality": { "$type": "required" } },
+        { "name": "label", "type": { "$type": "str" }, "optionality": { "$type": "optional" } }
+      ]
+    },
+    {
+      "name": "Reservation",
+      "fields": [
+        { "name": "reference", "type": { "$type": "str" }, "optionality": { "$type": "required" } },
+        { "name": "sku", "type": { "$type": "str" }, "optionality": { "$type": "required" } },
+        { "name": "quantity", "type": { "$type": "int" }, "optionality": { "$type": "required" } },
+        { "name": "heldUntil", "type": { "$type": "int64" }, "optionality": { "$type": "required" } }
+      ]
+    }
+  ],
+  "unions": [
+    {
+      "name": "Filter",
+      "params": [],
+      "cases": [
+        {
+          "tag": "ByStatus",
+          "fields": [
+            { "name": "status", "type": { "$type": "enum", "name": "Status" }, "optionality": { "$type": "required" } }
+          ]
+        },
+        { "tag": "All", "fields": [] }
+      ]
+    }
+  ],
+  "kinds": [],
+  "nodeFields": [],
+  "defaults": [],
+  "harden": {
+    "gatedKind": "",
+    "placeholderField": "",
+    "placeholderKind": "",
+    "textLiteralCase": "",
+    "textLiteralField": "",
+    "transparentUnions": [],
+    "valueLiteralCase": "",
+    "valueLiteralField": ""
+  }
+}

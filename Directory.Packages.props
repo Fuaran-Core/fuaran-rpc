@@ -14,6 +14,11 @@
     <!-- The contract document: the interface-definition model, its artifact codec, the typed decoder and encoder, and
          the contract well-formedness check. -->
     <PackageVersion Include="Fuaran.Core.Idl" Version="$(FuaranCoreVersion)" />
+    <!-- The capability a method projects to and the registry that holds it: the types of a method's registration. -->
+    <PackageVersion Include="Fuaran.Core.Function" Version="$(FuaranCoreVersion)" />
+    <!-- GENERATOR-ONLY. The emitters the generator composes: F# types and codecs, JSON Schema, the TypeScript codec
+         and its declarations, and the F* model and theorems. The library does not reference it. -->
+    <PackageVersion Include="Fuaran.Core.Idl.Codegen" Version="$(FuaranCoreVersion)" />
     <!-- SHA-256, for a contract document's identity. -->
     <PackageVersion Include="Fuaran.Core.Text" Version="$(FuaranCoreVersion)" />
     <!-- TEST-ONLY. Fable.Core for the Node runner's file access, at the version the Fuaran.Core.* packages require. -->

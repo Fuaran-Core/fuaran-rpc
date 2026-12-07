@@ -2,11 +2,12 @@
 <#
 .SYNOPSIS
     Check the Fuaran.RPC repository: tools, the publication boundary, the specification's corpus, formatting, build,
-    the package and its suite on .NET, and the suite under Fable.
+    the package and its suite on .NET, the suite under Fable, and the contract generator.
 
 .DESCRIPTION
     Drop into this directory and run one command: `pwsh ./run.ps1`. Needs PowerShell 7, git, the .NET SDK that
-    global.json pins, Node 22 or later (for the Fable stage), and a checkout of the Fuaran.RPC specification
+    global.json pins, Node 22 or later with npm (for the Fable stage and the generator stage), and a checkout of the
+    Fuaran.RPC specification
     (https://github.com/Fuaran-Core/fuaran-rpc-specification) at the commit Directory.Build.props pins: named by the
     FUARAN_RPC_SPEC variable, or cloned beside this repository at ../Fuaran-RPC-Specification. Stages, in order; the
     first failure stops the run and exits non-zero, naming the stage:
@@ -19,7 +20,8 @@
                    <FuaranRpcSpecificationCommit> in Directory.Build.props names; its corpus/ unmodified. Absent, at
                    another commit or modified, the run fails here, naming where it looked. FUARAN_RPC_SPEC is then set
                    to the checkout's full path for the stages after it.
-      4. format    fantomas --check over src/ and tests/.
+      4. format    fantomas --check over src/ and tests/. The goldens under tests/goldens/ are generated, and are
+                   held to the generator's bytes by stage 8, not formatted.
       5. build     dotnet build Fuaran.RPC.slnx.
       6. tests     the library packed to artifacts/pack/, then the Expecto suite: every core-profile vector of the
                    corpus for the caller and server roles, the count held to the manifest's, the harness shown to fail
@@ -28,6 +30,15 @@
       7. fable     the shared cases under Fable: tests/Fuaran.RPC.Tests/Node transpiled with the repository's `fable`
                    tool (it compiles the library from its sources, by project reference) and run under Node, the
                    corpus included.
+      8. generator the contract generator (src/Fuaran.RPC.Generator, the command `fuaran-rpc`), in five steps:
+                   the goldens under tests/goldens/inventory/ held byte for byte to what the generator writes for
+                   tests/goldens/inventory.contract.json (the command's own --check); the generator packed as a tool
+                   to artifacts/pack/; its Expecto suite, which compiles the golden F# into itself (the named
+                   refusals, the goldens, the evidence, the generated code used as a host would, and the package
+                   cases, which read the tool package just packed); the same golden F# transpiled by Fable with the
+                   shared cases and run under Node; and the golden TypeScript client type-checked by tsc, at the
+                   version tests/Fuaran.RPC.Generator.Tests/ts/package-lock.json pins (installed by `npm ci`, the
+                   stage's one use of the network), then run under Node against a fake HTTP function.
 
     Every stage seeds $global:LASTEXITCODE before it runs, so a stage that is skipped, or that runs no native command,
     cannot inherit another stage's verdict. A skipped stage reports SKIPPED, never PASS.
@@ -43,13 +54,17 @@
 
 .PARAMETER SkipFable
     Skip stage 7.
+
+.PARAMETER SkipGenerator
+    Skip stage 8.
 #>
 [CmdletBinding()]
 param(
     [switch] $SkipFormat,
     [switch] $SkipBuild,
     [switch] $SkipTests,
-    [switch] $SkipFable
+    [switch] $SkipFable,
+    [switch] $SkipGenerator
 )
 
 $ErrorActionPreference = "Stop"
@@ -65,6 +80,39 @@ function Stop-OnFailure([string] $Name) {
         exit $global:LASTEXITCODE
     }
     Write-Host "PASS - $Name" -ForegroundColor Green
+}
+
+function Invoke-Npm {
+    # Node 22.x ships an npm.ps1 shim that rebuilds args from the caller's command-line text via
+    # Substring(InvocationName.Length). Called from inside another .ps1 as `& npm ci ...`, the
+    # 3-char slice eats `& n` and npm sees `pm ci ...` — `Unknown command: "pm"`. Resolving npm.cmd
+    # directly skips the shim.
+    #
+    # `Get-Command npm.cmd` returns EVERY npm.cmd on PATH — typically two (Program Files installer
+    # shim + %APPDATA%\npm self-update shim). `$cmd.Source` would then be an array and `& $cmd.Source`
+    # concatenates the paths into one bogus string. Pin to the first match — both shims behave alike.
+    [CmdletBinding()]
+    param([Parameter(ValueFromRemainingArguments = $true)] $Arguments)
+    $cmd = Get-Command npm.cmd -CommandType Application -ErrorAction Stop | Select-Object -First 1
+    & $cmd.Source @Arguments
+}
+
+function Invoke-NpmAnyOs {
+    # Windows takes the canonical helper (the shim bug it dodges is Windows-only); elsewhere resolve the
+    # npm APPLICATION on PATH explicitly — never a bare `& npm`. Pin to the first match, as above.
+    param([Parameter(ValueFromRemainingArguments = $true)] $Arguments)
+    if ($IsWindows) {
+        Invoke-Npm @Arguments
+    }
+    else {
+        $cmd = Get-Command npm -CommandType Application -ErrorAction Stop | Select-Object -First 1
+        & $cmd.Source @Arguments
+    }
+}
+
+# node, or nothing: the stages that need it say so and fail.
+function Get-Node {
+    Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
 }
 
 # 1. tools
@@ -218,7 +266,7 @@ else {
     Stop-OnFailure "fable (transpile tests/Fuaran.RPC.Tests/Node)"
 
     $global:LASTEXITCODE = 0
-    $node = Get-Command node -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $node = Get-Node
     if ($null -eq $node) {
         Write-Host "the Node runner needs node, and there is no node on PATH" -ForegroundColor Red
         $global:LASTEXITCODE = 1
@@ -227,6 +275,99 @@ else {
         & $node.Source (Join-Path $nodeOut "Main.js")
     }
     Stop-OnFailure "fable (the shared cases under Node)"
+}
+
+# 8. generator
+if ($SkipGenerator) {
+    Write-Skip "generator" "-SkipGenerator"
+}
+else {
+    Write-Stage "generator"
+    $generator = Join-Path "src" "Fuaran.RPC.Generator" "Fuaran.RPC.Generator.fsproj"
+    $goldens = Join-Path "tests" "goldens"
+    $sample = Join-Path $goldens "inventory"
+    $suite = Join-Path "tests" "Fuaran.RPC.Generator.Tests"
+
+    # The goldens, held to the generator's bytes by the command a build would run.
+    $global:LASTEXITCODE = 0
+    $generate = @("generate", "--contract", (Join-Path $goldens "inventory.contract.json"), "--namespace", "Sample.Stock", "--out", $sample, "--check")
+    if ($SkipBuild) {
+        dotnet run --project $generator -c Debug -- @generate
+    }
+    else {
+        dotnet run --project $generator -c Debug --no-build -- @generate
+    }
+    Stop-OnFailure "generator (the goldens are what the sample contract generates)"
+
+    # The tool package, for the suite's package cases.
+    $packOut = Join-Path "artifacts" "pack"
+    Get-ChildItem -LiteralPath $packOut -Filter "Fuaran.RPC.Generator.*.nupkg" -ErrorAction SilentlyContinue | Remove-Item -Force
+    $global:LASTEXITCODE = 0
+    if ($SkipBuild) {
+        dotnet pack $generator -c Debug -o $packOut --nologo
+    }
+    else {
+        dotnet pack $generator -c Debug -o $packOut --nologo --no-build
+    }
+    Stop-OnFailure "generator (pack src/Fuaran.RPC.Generator)"
+
+    $global:LASTEXITCODE = 0
+    if ($SkipBuild) {
+        dotnet run --project $suite -c Debug -- --summary
+    }
+    else {
+        dotnet run --project $suite -c Debug --no-build -- --summary
+    }
+    Stop-OnFailure "generator (Fuaran.RPC.Generator.Tests)"
+
+    # The golden F# under Fable.
+    $nodeProject = Join-Path $suite "Node"
+    $nodeOut = Join-Path $nodeProject "output"
+    $global:LASTEXITCODE = 0
+    dotnet fable (Join-Path $nodeProject "Fuaran.RPC.Generator.Tests.Node.fsproj") -o $nodeOut --noCache
+    Stop-OnFailure "generator (transpile the golden F# with Fable)"
+
+    $node = Get-Node
+    $global:LASTEXITCODE = 0
+    if ($null -eq $node) {
+        Write-Host "the generator stage needs node, and there is no node on PATH" -ForegroundColor Red
+        $global:LASTEXITCODE = 1
+    }
+    else {
+        & $node.Source (Join-Path $nodeOut "Main.js")
+    }
+    Stop-OnFailure "generator (the golden F# under Node)"
+
+    # The golden TypeScript client: installed compiler, type check, then the compiled client run under Node.
+    $ts = Join-Path $suite "ts"
+    $tsOut = Join-Path $ts "output"
+    if (Test-Path -LiteralPath $tsOut) { Remove-Item -LiteralPath $tsOut -Recurse -Force }
+    $global:LASTEXITCODE = 0
+    Push-Location $ts
+    try {
+        Invoke-NpmAnyOs ci --no-fund --no-audit
+    }
+    finally {
+        Pop-Location
+    }
+    Stop-OnFailure "generator (npm ci for the TypeScript check)"
+
+    $global:LASTEXITCODE = 0
+    & $node.Source (Join-Path $ts "node_modules" "typescript" "bin" "tsc") -p (Join-Path $ts "tsconfig.json")
+    Stop-OnFailure "generator (tsc over the golden TypeScript client)"
+
+    # tsc compiles client.ts; the codec beside it is JavaScript already, so it is copied beside the compiled client.
+    $global:LASTEXITCODE = 0
+    $compiled = Join-Path $tsOut "goldens" "inventory"
+    if (-not (Test-Path -LiteralPath (Join-Path $compiled "client.js") -PathType Leaf)) {
+        Write-Host "tsc wrote no $compiled/client.js" -ForegroundColor Red
+        $global:LASTEXITCODE = 1
+    }
+    else {
+        Copy-Item -LiteralPath (Join-Path $sample "codec.js") -Destination (Join-Path $compiled "codec.js") -Force
+        & $node.Source (Join-Path $tsOut "Fuaran.RPC.Generator.Tests" "ts" "smoke.js")
+    }
+    Stop-OnFailure "generator (the golden TypeScript client under Node)"
 }
 
 Write-Host "`nEvery stage that ran passed." -ForegroundColor Green

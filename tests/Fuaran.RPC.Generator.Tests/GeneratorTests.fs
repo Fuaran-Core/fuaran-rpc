@@ -1,0 +1,448 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Diametrical Ltd
+
+/// The generator itself: what it refuses and by what name, the goldens held byte for byte to a fresh generation, and
+/// what the evidence says. .NET only: the generator is a .NET command, and these cases read files.
+module Fuaran.RPC.Generator.Tests.GeneratorTests
+
+open System
+open System.IO
+open Fuaran.Core
+open Fuaran.Core.Idl
+open Fuaran.RPC
+open Fuaran.RPC.Generator
+open Fuaran.RPC.Tests.Check
+
+/// The repository's root: the nearest directory above the test's that holds the solution.
+let root: Lazy<string> =
+    let rec find (dir: DirectoryInfo) : string =
+        if File.Exists(Path.Combine(dir.FullName, "Fuaran.RPC.slnx")) then
+            dir.FullName
+        else
+            match dir.Parent with
+            | null -> failwith "no Fuaran.RPC.slnx above the test's directory"
+            | parent -> find parent
+
+    lazy (find (DirectoryInfo AppContext.BaseDirectory))
+
+let private utf8 = Text.UTF8Encoding(false)
+
+/// The namespace the sample contract is generated into.
+[<Literal>]
+let SampleNamespace = "Sample.Stock"
+
+let private samplePath =
+    lazy (Path.Combine(root.Value, "tests", "goldens", "inventory.contract.json"))
+
+let private goldens =
+    lazy (Path.Combine(root.Value, "tests", "goldens", "inventory"))
+
+/// The sample contract's text, as its author wrote it.
+let private sample = lazy (File.ReadAllText(samplePath.Value, utf8))
+
+/// The sample with one piece of its text replaced. A replacement that changes nothing fails the case: it would
+/// otherwise show nothing.
+let private changed (find: string) (put: string) : string =
+    let text = sample.Value.Replace(find, put)
+
+    if text = sample.Value then
+        failwith $"the sample contract does not hold the text {find}"
+
+    text
+
+let private files (text: string) : Map<string, string> =
+    match Generate.run SampleNamespace text with
+    | Ok files -> files |> List.map (fun f -> f.Name, f.Text) |> Map.ofList
+    | Error refusal -> failwith $"the sample was refused: {Refusal.describe refusal}"
+
+let private readJson (text: string) : JVal =
+    match Decoder.parse ReadOptions.strict text with
+    | Ok value -> value
+    | Error e -> failwith $"not JSON: {DecodeError.render e}"
+
+let private memberOf (name: string) (value: JVal) : JVal =
+    match value with
+    | JObj members ->
+        match members |> List.tryFind (fun (k, _) -> k = name) with
+        | Some(_, found) -> found
+        | None -> failwith $"no member {name}"
+    | _ -> failwith $"not an object, so it has no member {name}"
+
+let private items (value: JVal) : JVal list =
+    match value with
+    | JArr items -> items
+    | _ -> failwith "not an array"
+
+let private strings (value: JVal) : string list =
+    items value
+    |> List.map (fun item ->
+        match item with
+        | JStr s -> s
+        | _ -> failwith "not a string")
+
+/// The same document in another spelling: every object's members the other way round, every array whose order
+/// the document does not mean reversed too, and white space between tokens.
+let rec private respelt (key: string) (value: JVal) : string =
+    let unordered =
+        set [ "authority"; "serves"; "methods"; "contracts"; "records"; "unions"; "enums" ]
+
+    match value with
+    | JObj members ->
+        let written =
+            members
+            |> List.rev
+            |> List.map (fun (k, v) -> Canonical.write Rendering.CrossHost (JStr k) + " :\t" + respelt k v)
+
+        "{ " + String.concat " ,\n" written + " }"
+    | JArr items ->
+        let ordered = if unordered.Contains key then List.rev items else items
+        "[ " + String.concat " , " (ordered |> List.map (respelt "")) + " ]"
+    | scalar -> Canonical.write Rendering.CrossHost scalar
+
+/// A directory that does not exist yet, under the system's temporary directory.
+let private scratch () : string =
+    Path.Combine(Path.GetTempPath(), "fuaran-rpc-generator-" + Guid.NewGuid().ToString("N"))
+
+let cases: Case list = [
+    case "a method that declares no authority is refused by name"
+    <| fun expect ->
+        let emptied = changed "\"authority\": [\"stock.export\"]" "\"authority\": []"
+
+        equal
+            expect
+            "an empty authority"
+            (Error(Refusal.NoAuthority [ "Inventory.export" ]))
+            (Generate.run SampleNamespace emptied)
+
+        let absent = changed "\"authority\": [\"stock.export\"],\n" "\n"
+        expect "the member is gone from the text" (not (absent.Contains "stock.export"))
+
+        equal
+            expect
+            "an absent authority"
+            (Error(Refusal.NoAuthority [ "Inventory.export" ]))
+            (Generate.run SampleNamespace absent)
+
+        let two =
+            (changed "\"authority\": [\"stock.export\"]" "\"authority\": []")
+                .Replace("\"authority\": [\"stock.write\"]", "\"authority\": []")
+
+        match Generate.run SampleNamespace two with
+        | Error refusal ->
+            equal expect "the refusal's name" "NoAuthority" (Refusal.name refusal)
+
+            equal
+                expect
+                "every method without one is named, in the document's order"
+                (Refusal.NoAuthority [ "Inventory.reserve"; "Inventory.export" ])
+                refusal
+
+            let said = Refusal.describe refusal
+
+            expect
+                $"the sentence leads with the name: {said}"
+                (said.StartsWith("NoAuthority: ", StringComparison.Ordinal))
+
+            expect
+                $"the sentence names the methods: {said}"
+                (said.Contains "'Inventory.reserve'" && said.Contains "'Inventory.export'")
+        | Ok _ -> expect "a document with two methods open to every caller was generated" false
+
+    case "the command writes no file for a document it refuses, and says the refusal's name"
+    <| fun expect ->
+        let directory = scratch ()
+        let contract = directory + ".contract.json"
+        File.WriteAllText(contract, changed "\"authority\": [\"stock.export\"]" "\"authority\": []", utf8)
+
+        let previous = Console.Error
+        use captured = new StringWriter()
+
+        let exit =
+            try
+                Console.SetError captured
+
+                Program.main [|
+                    "generate"
+                    "--contract"
+                    contract
+                    "--namespace"
+                    SampleNamespace
+                    "--out"
+                    directory
+                |]
+            finally
+                Console.SetError previous
+                File.Delete contract
+
+        equal expect "the exit code" 1 exit
+        expect "no directory was made" (not (Directory.Exists directory))
+        let said = captured.ToString()
+        expect $"the refusal is named on the error stream: {said}" (said.Contains "refused: NoAuthority: ")
+
+    case "every other refusal has its name"
+    <| fun expect ->
+        let nameOf (ns: string) (text: string) =
+            match Generate.run ns text with
+            | Error refusal -> Refusal.name refusal
+            | Ok _ -> "generated"
+
+        equal expect "a namespace that is not one" "Namespace" (nameOf "Sample..Stock" sample.Value)
+        equal expect "an empty namespace" "Namespace" (nameOf "" sample.Value)
+        equal expect "a text that is not JSON" "Document" (nameOf SampleNamespace "{")
+
+        equal
+            expect
+            "a document with no contract"
+            "Document"
+            (nameOf SampleNamespace (changed "\"name\": \"Inventory\"" "\"name\": \"Inventory\", \"methods\": []"))
+
+        // A record of the document that already has the name the generator gives a method's arguments.
+        equal
+            expect
+            "a name the generator would declare twice"
+            "NameTaken"
+            (nameOf SampleNamespace (sample.Value.Replace("\"Reservation\"", "\"InventoryGetArguments\"")))
+
+        // A contract named as one of the modules the generator always writes.
+        equal
+            expect
+            "a contract named as a generated module"
+            "NameTaken"
+            (nameOf SampleNamespace (changed "\"name\": \"Inventory\"" "\"name\": \"Codec\""))
+
+    case "the goldens are what the sample contract generates, byte for byte"
+    <| fun expect ->
+        let generated = files sample.Value
+        expect "something is generated" (not generated.IsEmpty)
+
+        for KeyValue(name, text) in generated do
+            let path = Path.Combine(goldens.Value, name)
+
+            if not (File.Exists path) then
+                expect $"{name} is generated and is not among the goldens" false
+            else
+                expect
+                    $"{name} differs from what the sample contract generates: regenerate the goldens (README, 'The goldens')"
+                    (File.ReadAllBytes path = utf8.GetBytes text)
+
+        for path in Directory.GetFiles goldens.Value do
+            let name = Path.GetFileName path |> string
+            expect $"{name} is among the goldens and is not generated" (generated.ContainsKey name)
+
+    case "every generated text ends its lines with a line feed and holds no byte-order mark"
+    <| fun expect ->
+        for KeyValue(name, text) in files sample.Value do
+            expect $"{name} holds a carriage return" (not (text.Contains "\r"))
+            expect $"{name} does not end in a line feed" (text.EndsWith("\n", StringComparison.Ordinal))
+            expect $"{name} starts with a byte-order mark" (not (text.StartsWith("﻿", StringComparison.Ordinal)))
+
+    case "another spelling of the same document generates the same bytes"
+    <| fun expect ->
+        let other = respelt "" (readJson sample.Value)
+        expect "the spelling differs" (other <> sample.Value)
+
+        match ContractDocument.read sample.Value, ContractDocument.read other with
+        | Ok a, Ok b -> equal expect "the two spellings are one document" a.Identity b.Identity
+        | _ -> expect "a spelling does not read" false
+
+        equal expect "the generated files" (files sample.Value) (files other)
+
+    case "the manifest lists every file, and names what the model leaves out"
+    <| fun expect ->
+        let generated = files sample.Value
+        let manifest = readJson generated.[Generate.ManifestName]
+
+        let listed =
+            items (memberOf "projections" manifest)
+            |> List.collect (fun p -> strings (memberOf "files" p))
+
+        equal
+            expect
+            "the files the manifest lists, with the manifest"
+            (generated |> Map.toList |> List.map fst |> List.sort)
+            (Generate.ManifestName :: listed |> List.sort)
+
+        equal
+            expect
+            "one projection an entry of the generator's list"
+            (Generate.projections |> List.map _.Name)
+            (items (memberOf "projections" manifest)
+             |> List.map (fun p ->
+                 match memberOf "name" p with
+                 | JStr name -> name
+                 | _ -> ""))
+
+        let model = memberOf "model" manifest
+        let modelled = strings (memberOf "modelled" model)
+
+        let refused =
+            items (memberOf "refused" model)
+            |> List.map (fun r ->
+                match memberOf "kind" r, memberOf "reason" r with
+                | JStr kind, JStr reason -> kind, reason
+                | _ -> failwith "a refused kind without a name or a reason")
+
+        // Named, never dropped: every kind a method adds is either modelled or refused with a reason.
+        match Plan.make SampleNamespace sample.Value with
+        | Ok plan ->
+            equal
+                expect
+                "every kind is modelled or refused"
+                (Plan.added plan |> List.sort)
+                (modelled @ List.map fst refused |> List.sort)
+        | Error refusal -> expect $"the sample was refused: {Refusal.describe refusal}" false
+
+        expect "the sample has a kind the model covers" (not modelled.IsEmpty)
+
+        // The sample's `find` has an argument with a numeric default, which the F* target does not model.
+        equal expect "the kinds the model refuses" [ "InventoryFindArguments" ] (refused |> List.map fst)
+
+        for kind, reason in refused do
+            expect $"{kind} is refused without a reason" (reason <> "")
+
+        let stem = "Sample.Stock"
+        expect "the model is generated" (generated.ContainsKey(stem + ".Model.fst"))
+        expect "the theorems are generated" (generated.ContainsKey(stem + ".ModelProofs.fst"))
+
+        for kind in modelled do
+            expect $"the model does not mention {kind}" (generated.[stem + ".Model.fst"].Contains kind)
+
+    case "the capabilities written as evidence are the ones the generated code registers"
+    <| fun expect ->
+        let written = items (readJson (files sample.Value).["capabilities.json"])
+
+        equal
+            expect
+            "one entry a registration, in order"
+            (Sample.Stock.Inventory.registrations
+             |> List.map (fun r -> MethodDescriptor.name r.Method))
+            (written
+             |> List.map (fun entry ->
+                 match memberOf "method" entry with
+                 | JStr name -> name
+                 | _ -> ""))
+
+        for r, entry in List.zip Sample.Stock.Inventory.registrations written do
+            let name = MethodDescriptor.name r.Method
+            // In canonical text on both sides: the evidence is written with its members sorted.
+            equal
+                expect
+                $"{name}: the capability"
+                (Canonical.write Rendering.CrossHost (CapabilityCodec.encodeJson r.Capability))
+                (Canonical.write Rendering.CrossHost (memberOf "capability" entry))
+
+            equal expect $"{name}: the authority" r.Authority (strings (memberOf "authority" entry))
+
+    case "the contract written as evidence is the canonical text the generated code holds"
+    <| fun expect ->
+        let generated = files sample.Value
+        equal expect "contract.json" (Sample.Stock.Declaration.Text + "\n") generated.["contract.json"]
+
+        equal
+            expect
+            "its digest is the identity"
+            Sample.Stock.Declaration.Identity
+            ("sha256:" + Fuaran.Core.Hash.sha256Hex Sample.Stock.Declaration.Text)
+
+    case "a method of shape stream or job gets no call and no entry in either client"
+    <| fun expect ->
+        let generated = files sample.Value
+        let manifest = readJson generated.[Generate.ManifestName]
+
+        let callable =
+            items (memberOf "methods" manifest)
+            |> List.map (fun m ->
+                match memberOf "method" m, memberOf "shape" m, memberOf "callable" m with
+                | JStr name, JStr shape, JBool callable -> name, shape, callable
+                | _ -> failwith "a method of the manifest is not as expected")
+
+        for name, shape, isCallable in callable do
+            equal expect $"{name} ({shape}) is callable" (shape = "call") isCallable
+
+        let fsharp = generated.["Contract.fs"]
+        let typescript = generated.["client.ts"]
+
+        for id in [ "watch"; "export" ] do
+            expect $"the F# client has a call for {id}" (not (fsharp.Contains $"        let {id} ("))
+            expect $"the F# server has a slot for {id}" (not (fsharp.Contains $"        {id}: 'Context"))
+            expect $"the F# binding of {id} is missing" (fsharp.Contains $"        let {id}: MethodBinding<")
+            expect $"the TypeScript client has a call for {id}" (not (typescript.Contains $"  {id}: ("))
+
+        // The check above would pass on a text that held no call at all.
+        expect "the F# client has a call for get" (fsharp.Contains "        let get (")
+        expect "the F# server has a slot for get" (fsharp.Contains "        get: 'Context")
+        expect "the TypeScript client has a call for get" (typescript.Contains "  get: (")
+
+    case "a contract with no declared type and no argument generates, and writes no types or codec"
+    <| fun expect ->
+        let tiny =
+            """{"version":1,"contracts":[{"name":"Clock","methods":[{"id":"tick","arguments":[],"result":{"$type":"nothing"},"effect":{"determinism":"clock","host":"writesHost"},"authority":["anyone"],"serves":[1]}]}],"enums":[],"records":[],"unions":[],"kinds":[],"nodeFields":[],"defaults":[],"harden":{"gatedKind":"","placeholderField":"","placeholderKind":"","textLiteralCase":"","textLiteralField":"","transparentUnions":[],"valueLiteralCase":"","valueLiteralField":""}}"""
+
+        match Generate.run "Tiny" tiny with
+        | Error refusal -> expect $"refused: {Refusal.describe refusal}" false
+        | Ok written ->
+            let names = written |> List.map _.Name
+            expect "Contract.fs is written" (List.contains "Contract.fs" names)
+            expect "client.ts is written" (List.contains "client.ts" names)
+            expect "no Types.fs" (not (List.contains "Types.fs" names))
+            expect "no Codec.fs" (not (List.contains "Codec.fs" names))
+
+            expect
+                "no model: there is no kind to model"
+                (not (names |> List.exists (fun n -> n.EndsWith(".fst", StringComparison.Ordinal))))
+
+    case "the command holds a directory to a fresh generation, and says which file is not held"
+    <| fun expect ->
+        let directory = scratch ()
+
+        let run (extra: string list) : int * string =
+            let previousOut = Console.Out
+            let previousError = Console.Error
+            use out = new StringWriter()
+            use error = new StringWriter()
+
+            try
+                Console.SetOut out
+                Console.SetError error
+
+                let exit =
+                    Program.main (
+                        Array.ofList (
+                            [
+                                "generate"
+                                "--contract"
+                                samplePath.Value
+                                "--namespace"
+                                SampleNamespace
+                                "--out"
+                                directory
+                            ]
+                            @ extra
+                        )
+                    )
+
+                exit, error.ToString()
+            finally
+                Console.SetOut previousOut
+                Console.SetError previousError
+
+        try
+            equal expect "a check of a directory that is not there" 1 (fst (run [ "--check" ]))
+            equal expect "writing" 0 (fst (run []))
+            equal expect "a check of what was just written" 0 (fst (run [ "--check" ]))
+
+            let client = Path.Combine(directory, "client.ts")
+            File.AppendAllText(client, "// edited by hand\n")
+            let exit, said = run [ "--check" ]
+            equal expect "a check after a hand edit" 1 exit
+            expect $"the edited file is named: {said}" (said.Contains "client.ts: differs")
+
+            File.WriteAllText(Path.Combine(directory, "stray.txt"), "x")
+            equal expect "writing again" 0 (fst (run []))
+            let exit, said = run [ "--check" ]
+            equal expect "a check with a file the document does not generate" 1 exit
+            expect $"the stray file is named: {said}" (said.Contains "stray.txt: not generated")
+        finally
+            if Directory.Exists directory then
+                Directory.Delete(directory, true)
+]

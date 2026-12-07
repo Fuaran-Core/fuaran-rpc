@@ -1,9 +1,12 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/Fuaran.RPC/Fuaran.RPC.fsproj" />
+    <Project Path="src/Fuaran.RPC.Generator/Fuaran.RPC.Generator.fsproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Fuaran.RPC.Tests/Fuaran.RPC.Tests.fsproj" />
     <Project Path="tests/Fuaran.RPC.Tests/Node/Fuaran.RPC.Tests.Node.fsproj" />
+    <Project Path="tests/Fuaran.RPC.Generator.Tests/Fuaran.RPC.Generator.Tests.fsproj" />
+    <Project Path="tests/Fuaran.RPC.Generator.Tests/Node/Fuaran.RPC.Generator.Tests.Node.fsproj" />
   </Folder>
 </Solution>

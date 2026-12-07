@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    The generator's suite on .NET. Three parts:
+
+      * the generated F# for the sample contract (tests/goldens/inventory/), compiled INTO this project from the
+        golden files themselves, under this repository's own compiler settings (warnings are errors, nullness on),
+        and the shared cases that use it as a host would (Shared/, which Node/ runs under Fable too);
+      * the generator's own cases: the named refusals, the goldens held byte for byte to a fresh generation, and
+        what the evidence says;
+      * the package cases, which read the tool package the gate's pack stage writes to artifacts/pack/ and fail
+        when it is absent.
+
+    Expecto; `pwsh ./run.ps1` packs, then runs it.
+-->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- The check harness is the runtime suite's: one file, compiled by both suites. -->
+    <Compile Include="../Fuaran.RPC.Tests/Shared/Check.fs" Link="Shared/Check.fs" />
+    <!-- The goldens: what the generator wrote for the sample contract, compiled as written. -->
+    <Compile Include="../goldens/inventory/Types.fs" Link="Generated/Types.fs" />
+    <Compile Include="../goldens/inventory/Codec.fs" Link="Generated/Codec.fs" />
+    <Compile Include="../goldens/inventory/Contract.fs" Link="Generated/Contract.fs" />
+    <!-- Shared/: host-neutral, compiled by the Node runner too. -->
+    <Compile Include="Shared/BindingTests.fs" />
+    <Compile Include="GeneratorTests.fs" />
+    <Compile Include="PackageTests.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Fuaran.RPC/Fuaran.RPC.fsproj" />
+    <ProjectReference Include="../../src/Fuaran.RPC.Generator/Fuaran.RPC.Generator.fsproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="FSharp.Core" />
+    <PackageReference Include="Expecto" />
+  </ItemGroup>
+</Project>

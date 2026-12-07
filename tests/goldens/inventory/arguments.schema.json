@@ -1,0 +1,242 @@
+{
+  "Inventory.count": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "How many stock lines the warehouse holds.",
+    "properties": {},
+    "required": [],
+    "title": "Inventory.count",
+    "type": "object"
+  },
+  "Inventory.export": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "Every stock line as one file.",
+    "properties": {},
+    "required": [],
+    "title": "Inventory.export",
+    "type": "object"
+  },
+  "Inventory.find": {
+    "$defs": {
+      "Filter": {
+        "oneOf": [
+          {
+            "properties": {
+              "$type": {
+                "const": "ByStatus"
+              },
+              "status": {
+                "$ref": "#/$defs/Status"
+              }
+            },
+            "required": [
+              "$type",
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "$type": {
+                "const": "All"
+              }
+            },
+            "required": [
+              "$type"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Status": {
+        "enum": [
+          "Available",
+          "Held",
+          "Withdrawn"
+        ],
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "The stock lines a filter admits, a page at a time.",
+    "properties": {
+      "after": {
+        "description": "The code of the last line of the page before.",
+        "type": "string"
+      },
+      "filter": {
+        "$ref": "#/$defs/Filter"
+      },
+      "limit": {
+        "default": 25,
+        "maximum": 200,
+        "minimum": 1,
+        "type": "integer"
+      }
+    },
+    "required": [
+      "filter"
+    ],
+    "title": "Inventory.find",
+    "type": "object"
+  },
+  "Inventory.get": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "One stock line by its code.",
+    "properties": {
+      "sku": {
+        "description": "The stock line's code.",
+        "maxLength": 40,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "sku"
+    ],
+    "title": "Inventory.get",
+    "type": "object"
+  },
+  "Inventory.put": {
+    "$defs": {
+      "Status": {
+        "enum": [
+          "Available",
+          "Held",
+          "Withdrawn"
+        ],
+        "type": "string"
+      },
+      "StockLine": {
+        "properties": {
+          "bins": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "label": {
+            "type": "string"
+          },
+          "onHand": {
+            "type": "integer"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/$defs/Status"
+          },
+          "unitPrice": {
+            "pattern": "^(?!-0$)-?(?:0|[1-9][0-9]*)(?:\\.[0-9]*[1-9])?$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sku",
+          "onHand",
+          "unitPrice",
+          "status",
+          "bins"
+        ],
+        "type": "object"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "Add a stock line, or replace the line of the same code.",
+    "properties": {
+      "line": {
+        "$ref": "#/$defs/StockLine"
+      },
+      "note": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "line"
+    ],
+    "title": "Inventory.put",
+    "type": "object"
+  },
+  "Inventory.reserve": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "Set stock aside for an order. The method declines, in its own words, when the warehouse holds too little.",
+    "properties": {
+      "quantity": {
+        "maximum": 1000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "sku": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "sku",
+      "quantity"
+    ],
+    "title": "Inventory.reserve",
+    "type": "object"
+  },
+  "Inventory.watch": {
+    "$defs": {
+      "Filter": {
+        "oneOf": [
+          {
+            "properties": {
+              "$type": {
+                "const": "ByStatus"
+              },
+              "status": {
+                "$ref": "#/$defs/Status"
+              }
+            },
+            "required": [
+              "$type",
+              "status"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "$type": {
+                "const": "All"
+              }
+            },
+            "required": [
+              "$type"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "Status": {
+        "enum": [
+          "Available",
+          "Held",
+          "Withdrawn"
+        ],
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "Each change to the stock lines a filter admits, as it happens.",
+    "properties": {
+      "filter": {
+        "$ref": "#/$defs/Filter"
+      }
+    },
+    "required": [
+      "filter"
+    ],
+    "title": "Inventory.watch",
+    "type": "object"
+  }
+}

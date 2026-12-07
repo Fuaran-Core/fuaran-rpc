@@ -18,7 +18,13 @@ let withinCeiling (id: string) : bool =
 
 /// What it depends on today.
 let private expected =
-    set [ "FSharp.Core"; "Fuaran.Core.Idl"; "Fuaran.Core.Text"; "Fuaran.Core.Wire" ]
+    set [
+        "FSharp.Core"
+        "Fuaran.Core.Function"
+        "Fuaran.Core.Idl"
+        "Fuaran.Core.Text"
+        "Fuaran.Core.Wire"
+    ]
 
 let rec private findRoot (dir: DirectoryInfo) : DirectoryInfo =
     if File.Exists(Path.Combine(dir.FullName, "Fuaran.RPC.slnx")) then

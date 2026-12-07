@@ -1,0 +1,286 @@
+[
+  {
+    "authority": [
+      "stock.read"
+    ],
+    "capability": {
+      "$type": "capability",
+      "determinism": "deterministic",
+      "id": "Inventory.count",
+      "placement": {
+        "$type": "server"
+      },
+      "result": {
+        "$type": "intRange",
+        "max": 2147483647,
+        "min": -2147483648
+      },
+      "signature": {
+        "effect": {
+          "determinism": "deterministic",
+          "host": "readsHost"
+        },
+        "holes": [],
+        "name": "Inventory.count"
+      }
+    },
+    "method": "Inventory.count",
+    "shape": "call"
+  },
+  {
+    "authority": [
+      "stock.export"
+    ],
+    "capability": {
+      "$type": "capability",
+      "determinism": "deterministic",
+      "id": "Inventory.export",
+      "placement": {
+        "$type": "server"
+      },
+      "result": {
+        "$type": "anyString"
+      },
+      "signature": {
+        "effect": {
+          "determinism": "deterministic",
+          "host": "readsHost"
+        },
+        "holes": [],
+        "name": "Inventory.export"
+      }
+    },
+    "method": "Inventory.export",
+    "shape": "job"
+  },
+  {
+    "authority": [
+      "stock.read"
+    ],
+    "capability": {
+      "$type": "capability",
+      "determinism": "deterministic",
+      "id": "Inventory.find",
+      "placement": {
+        "$type": "server"
+      },
+      "result": {
+        "$type": "document",
+        "documentType": "{\"$type\":\"list\",\"of\":{\"$type\":\"record\",\"name\":\"StockLine\"}}"
+      },
+      "signature": {
+        "effect": {
+          "determinism": "deterministic",
+          "host": "readsHost"
+        },
+        "holes": [
+          {
+            "addr": "filter",
+            "kind": "value",
+            "name": "filter",
+            "required": true,
+            "space": {
+              "$type": "document",
+              "documentType": "Filter"
+            }
+          },
+          {
+            "addr": "limit",
+            "kind": "value",
+            "name": "limit",
+            "required": false,
+            "space": {
+              "$type": "intRange",
+              "max": 200,
+              "min": 1
+            }
+          },
+          {
+            "addr": "after",
+            "kind": "value",
+            "name": "after",
+            "required": false,
+            "space": {
+              "$type": "anyString"
+            }
+          }
+        ],
+        "name": "Inventory.find"
+      }
+    },
+    "method": "Inventory.find",
+    "shape": "call"
+  },
+  {
+    "authority": [
+      "stock.read"
+    ],
+    "capability": {
+      "$type": "capability",
+      "determinism": "deterministic",
+      "id": "Inventory.get",
+      "placement": {
+        "$type": "server"
+      },
+      "result": {
+        "$type": "document",
+        "documentType": "StockLine"
+      },
+      "signature": {
+        "effect": {
+          "determinism": "deterministic",
+          "host": "readsHost"
+        },
+        "holes": [
+          {
+            "addr": "sku",
+            "kind": "value",
+            "name": "sku",
+            "required": true,
+            "space": {
+              "$type": "stringLen",
+              "max": 40,
+              "min": 1
+            }
+          }
+        ],
+        "name": "Inventory.get"
+      }
+    },
+    "method": "Inventory.get",
+    "shape": "call"
+  },
+  {
+    "authority": [
+      "stock.read",
+      "stock.write"
+    ],
+    "capability": {
+      "$type": "capability",
+      "determinism": "clock",
+      "id": "Inventory.put",
+      "placement": {
+        "$type": "server"
+      },
+      "result": {
+        "$type": "nothing"
+      },
+      "signature": {
+        "effect": {
+          "determinism": "clock",
+          "host": "writesHost"
+        },
+        "holes": [
+          {
+            "addr": "line",
+            "kind": "value",
+            "name": "line",
+            "required": true,
+            "space": {
+              "$type": "document",
+              "documentType": "StockLine"
+            }
+          },
+          {
+            "addr": "note",
+            "kind": "value",
+            "name": "note",
+            "required": false,
+            "space": {
+              "$type": "anyString"
+            }
+          }
+        ],
+        "name": "Inventory.put"
+      }
+    },
+    "method": "Inventory.put",
+    "shape": "call"
+  },
+  {
+    "authority": [
+      "stock.write"
+    ],
+    "capability": {
+      "$type": "capability",
+      "determinism": "clock",
+      "id": "Inventory.reserve",
+      "placement": {
+        "$type": "server"
+      },
+      "result": {
+        "$type": "document",
+        "documentType": "Reservation"
+      },
+      "signature": {
+        "effect": {
+          "determinism": "clock",
+          "host": "writesHost"
+        },
+        "holes": [
+          {
+            "addr": "sku",
+            "kind": "value",
+            "name": "sku",
+            "required": true,
+            "space": {
+              "$type": "anyString"
+            }
+          },
+          {
+            "addr": "quantity",
+            "kind": "value",
+            "name": "quantity",
+            "required": true,
+            "space": {
+              "$type": "intRange",
+              "max": 1000,
+              "min": 1
+            }
+          }
+        ],
+        "name": "Inventory.reserve"
+      }
+    },
+    "method": "Inventory.reserve",
+    "shape": "call"
+  },
+  {
+    "authority": [
+      "stock.read"
+    ],
+    "capability": {
+      "$type": "capability",
+      "determinism": "network",
+      "id": "Inventory.watch",
+      "placement": {
+        "$type": "server"
+      },
+      "result": {
+        "$type": "document",
+        "documentType": "StockLine"
+      },
+      "signature": {
+        "effect": {
+          "determinism": "network",
+          "host": "readsHost"
+        },
+        "holes": [
+          {
+            "addr": "filter",
+            "kind": "value",
+            "name": "filter",
+            "required": true,
+            "space": {
+              "$type": "document",
+              "documentType": "Filter"
+            }
+          }
+        ],
+        "name": "Inventory.watch"
+      }
+    },
+    "method": "Inventory.watch",
+    "shape": "stream"
+  }
+]

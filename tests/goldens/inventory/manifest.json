@@ -1,0 +1,91 @@
+{
+  "contractIdentity": "sha256:6223a71f4deaea4afd11c1c2fa4966f370d3697731099107d6925bc6378eb167",
+  "generator": "Fuaran.RPC.Generator",
+  "methods": [
+    {
+      "callable": true,
+      "method": "Inventory.count",
+      "shape": "call"
+    },
+    {
+      "callable": false,
+      "method": "Inventory.export",
+      "shape": "job"
+    },
+    {
+      "callable": true,
+      "method": "Inventory.find",
+      "shape": "call"
+    },
+    {
+      "callable": true,
+      "method": "Inventory.get",
+      "shape": "call"
+    },
+    {
+      "callable": true,
+      "method": "Inventory.put",
+      "shape": "call"
+    },
+    {
+      "callable": true,
+      "method": "Inventory.reserve",
+      "shape": "call"
+    },
+    {
+      "callable": false,
+      "method": "Inventory.watch",
+      "shape": "stream"
+    }
+  ],
+  "model": {
+    "modelled": [
+      "InventoryCountResult",
+      "InventoryExportResult",
+      "InventoryFindResult",
+      "InventoryGetArguments",
+      "InventoryGetResult",
+      "InventoryPutArguments",
+      "InventoryReserveArguments",
+      "InventoryReserveResult",
+      "InventoryWatchArguments",
+      "InventoryWatchResult"
+    ],
+    "refused": [
+      {
+        "kind": "InventoryFindArguments",
+        "reason": "the F* proof model cannot express a declared default the opaque numeric model cannot spell: VInt 25 (at kind InventoryFindArguments.limit)"
+      }
+    ]
+  },
+  "namespace": "Sample.Stock",
+  "projections": [
+    {
+      "files": [
+        "Types.fs",
+        "Codec.fs",
+        "Contract.fs"
+      ],
+      "name": "fsharp-binding"
+    },
+    {
+      "files": [
+        "codec.js",
+        "codec.d.ts",
+        "client.ts"
+      ],
+      "name": "typescript-client"
+    },
+    {
+      "files": [
+        "contract.json",
+        "capabilities.json",
+        "schema.json",
+        "arguments.schema.json",
+        "Sample.Stock.Model.fst",
+        "Sample.Stock.ModelProofs.fst"
+      ],
+      "name": "evidence"
+    }
+  ]
+}

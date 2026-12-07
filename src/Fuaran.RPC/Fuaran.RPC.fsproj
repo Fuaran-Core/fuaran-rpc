@@ -25,11 +25,13 @@
     <Compile Include="Negotiation.fs" />
     <Compile Include="ContractDocument.fs" />
     <Compile Include="Documents.fs" />
+    <Compile Include="Binding.fs" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="FSharp.Core" />
     <PackageReference Include="Fuaran.Core.Text" />
     <PackageReference Include="Fuaran.Core.Wire" />
+    <PackageReference Include="Fuaran.Core.Function" />
     <PackageReference Include="Fuaran.Core.Idl" />
   </ItemGroup>
 </Project>
