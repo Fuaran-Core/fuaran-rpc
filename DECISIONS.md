@@ -764,3 +764,11 @@ stream type and its event type, and per job a job type, its started type, a watc
 event type, with their kinds and lines; a contract with streams or jobs and no call now gets the file. The six new
 type names join the names `NameTaken` refuses a contract to take. The TypeScript client gives a stream or a job its
 types and no member: the TypeScript runtime has no streaming reader yet.
+
+## D40 — `BatchItem`'s labels are written qualified (2026-12-07, fuaran-core#775)
+
+**Decided.** `Fuaran.RPC.BatchItem` carries `[<RequireQualifiedAccess>]`, so its labels are written
+`BatchItem.Method`, `BatchItem.Body` and `BatchItem.Key`. It shares those three labels with `Fuaran.RPC.MVU`'s
+`BatchElement`, and a record expression of them in a file that opened `Fuaran.RPC` last was inferred as a `BatchItem`:
+the performer needed an annotation for it, and so would an application. Now such a record is a `BatchElement`
+wherever both namespaces are open, and `KeyTests` holds it; no 0.1.0 has been tagged, so the draft carries the change.

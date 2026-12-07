@@ -7,6 +7,8 @@
 module Fuaran.RPC.MVU.Tests.KeyTests
 
 open Fuaran.RPC.MVU
+// Opened after the MVU namespace on purpose: the label test below holds that its record labels name no type here.
+open Fuaran.RPC
 open Fuaran.RPC.Tests.Check
 open Fuaran.RPC.MVU.Tests.Rig
 open Sample.Stock
@@ -20,6 +22,18 @@ let private session (rig: Rig) : unit =
     rig.Wire.AnswerAll()
 
 let cases: Case list = [
+    case "a record of a method, a body and a key is a batch element, where the runtime's namespace is open too"
+    <| fun expect ->
+        // No annotation: the labels must infer `BatchElement` even with `Fuaran.RPC` opened last.
+        let element = {
+            Method = Inventory.Methods.count.Method
+            Body = "{}"
+            Key = IdempotencyKey.make (sessionAt 1) 1L 0
+        }
+
+        let elements: BatchElement list = [ element ]
+        equal expect "the key" "n0nce.1.1.0" elements.Head.Key
+
     case "a key is the nonce, the incarnation, the step and the position"
     <| fun expect -> equal expect "the key" "n0nce.3.4.2" (IdempotencyKey.make (sessionAt 3) 4L 2)
 

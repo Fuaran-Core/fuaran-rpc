@@ -5,8 +5,6 @@
 /// it reads files.
 module Fuaran.RPC.Conformance.Tests.PackageTests
 
-open System.IO
-open System.Xml.Linq
 open Fuaran.RPC.Tests
 open Fuaran.RPC.Tests.Check
 
@@ -35,16 +33,7 @@ let cases: Case list = [
 
         case $"{id} ships its sources and project file under fable/"
         <| fun expect ->
-            let shipped = Packed.entries (Packed.nupkg id) |> Set.ofList
-            let project = Path.Combine(Packed.root.Value, "src", id, $"{id}.fsproj")
-
-            let compiled =
-                XDocument.Load(project).Descendants(XName.Get "Compile")
-                |> Seq.map (Packed.attribute "Include")
-                |> List.ofSeq
-
+            let compiled, missing = Packed.fableSources id
             expect "the project compiles sources" (not compiled.IsEmpty)
-
-            for file in $"{id}.fsproj" :: compiled do
-                expect $"fable/{file} is missing from the package" (shipped.Contains $"fable/{file}")
+            equal expect "the entries missing from the package" [] missing
 ]

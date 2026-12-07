@@ -136,9 +136,9 @@ been tagged, so the draft carries it (D33).
   `.position`, `.ended`, `.feed`, `.finish`, `.read` and `.items`; `Job.WatchRoute`, `.Accepted`, `.isHandle`,
   `.isTerminal`, `.toJson`, `.write`, `.ofJson`, `.read`, `.writeHandle`, `.handleOfJson` and `.readHandle`;
   `ReadStream`, `StreamEntry` and `StreamEntry.ofBinding`; and `Negotiation.admits` (D33).
-- In `Fuaran.RPC.Client`, added: `BatchItem`, `StreamResponse`, `StreamEgress`, `StreamStop`, and `Client.batchRequest`,
-  `.readBatch`, `.sendBatch`, `.streamRequest`, `.watchRequest`, `.readStream`, `.stream`, `.watch`, `.readJob` and
-  `.startJob` (D36, D37). `Client.send` and `Client.sendBinary` send what they sent.
+- In `Fuaran.RPC.Client`, added: `BatchItem`, whose labels are written qualified (D40), `StreamResponse`,
+  `StreamEgress`, `StreamStop`, and `Client.batchRequest`, `.readBatch`, `.sendBatch`, `.streamRequest`,
+  `.watchRequest`, `.readStream`, `.stream`, `.watch`, `.readJob` and `.startJob` (D36, D37). `Client.send` and `Client.sendBinary` send what they sent.
 - In `Fuaran.RPC.Server`, added: `StreamingReply`, `ServerAnswer`, `JobStore`, and `Server.registerProfiles`,
   `.tryStream`, `.statedKey`, `.jobReply` and `.serveProfiles` (D33, D35). Breaking against a released 0.1.0:
   `Admission` gains the field `Key` (D34), and `RegistrationFault` the case `NotAStream`. `Server.serve` and

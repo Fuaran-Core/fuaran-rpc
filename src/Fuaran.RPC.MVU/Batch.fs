@@ -108,11 +108,10 @@ module BatchSender =
                     Client.sendBatch client [
                         for element in elements ->
                             {
-                                Method = element.Method
-                                Body = element.Body
-                                Key = Some element.Key
+                                BatchItem.Method = element.Method
+                                BatchItem.Body = element.Body
+                                BatchItem.Key = Some element.Key
                             }
-                            : BatchItem
                     ]
 
                 return Ok replies

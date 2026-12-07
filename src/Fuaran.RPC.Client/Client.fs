@@ -49,7 +49,9 @@ type BinaryHttpResponse = {
 type BinaryEgress = BinaryHttpRequest -> Async<BinaryHttpResponse>
 
 /// One call to send in a batch (specification section 11): the method, its arguments document in canonical text, and
-/// its idempotency key, when it has one.
+/// its idempotency key, when it has one. Its labels are written qualified (`BatchItem.Method`), so a record of the same
+/// labels elsewhere is never inferred as one.
+[<RequireQualifiedAccess>]
 type BatchItem = {
     /// The method called: of shape `call`.
     Method: MethodDescriptor
