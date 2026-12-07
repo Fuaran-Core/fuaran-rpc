@@ -793,8 +793,9 @@ const valueOf = (t: IdlType, item: Item, path: Path): unknown => {
     }
     case "map": {
       if (item.k !== "map") return wrongKind(path, "a map", item);
+      // Defined, not assigned, so that a key such as `__proto__` is a member like any other.
       const out: Record<string, unknown> = {};
-      for (const [key, value] of item.v) out[key] = valueOf(t.values!, value, [...path, key]);
+      for (const [key, value] of item.v) Object.defineProperty(out, key, { value: valueOf(t.values!, value, [...path, key]), enumerable: true, writable: true, configurable: true });
       return out;
     }
     case "set": {
@@ -819,7 +820,7 @@ const valueOf = (t: IdlType, item: Item, path: Path): unknown => {
 };
 
 /** The members of a record, a union case or an arguments document, from the entries of a map (sections 10.3, 10.4). */
-const fieldsOf = (fields: readonly IdlField[], entries: Item extends infer _ ? readonly (readonly [string, Item])[] : never, path: Path, skip: readonly string[]): Record<string, unknown> => {
+const fieldsOf = (fields: readonly IdlField[], entries: readonly (readonly [string, Item])[], path: Path, skip: readonly string[]): Record<string, unknown> => {
   const out: Record<string, unknown> = {};
   for (const [key, value] of entries) {
     if (skip.includes(key)) continue;

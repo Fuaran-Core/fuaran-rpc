@@ -772,3 +772,71 @@ types and no member: the TypeScript runtime has no streaming reader yet.
 `BatchElement`, and a record expression of them in a file that opened `Fuaran.RPC` last was inferred as a `BatchItem`:
 the performer needed an annotation for it, and so would an application. Now such a record is a `BatchElement`
 wherever both namespaces are open, and `KeyTests` holds it; no 0.1.0 has been tagged, so the draft carries the change.
+
+## D41 — The TypeScript client reads and writes the binary encoding in its runtime, driven by the contract document it embeds (2026-12-07, fuaran-core#787)
+
+**Decided.** `client.ts` gains `sendBinary`, which sends a call in the binary encoding, and the reader and writer it
+sends with ship in the runtime template, once, not per method. The generator embeds the contract document's
+canonical text in the client (`contractDocument`), and the runtime reads a binary document to the JSON value whose
+canonical text it is the image of (section 10.1), at the types the document declares, which the codec then reads as
+it reads a reply in JSON; a call's arguments document, which the call already holds in canonical text, is written
+the other way. The byte-level reader is strict as section 10.2 is, and its every fault is `InvalidJson` at the empty
+path; the type-directed step refuses with the code and the path section 10.3 gives, `UndeclaredMember` included.
+
+**Considered: generating an encoder and a decoder per method.** That would be a second writer of every type beside
+the codec's, whose agreement with the first would itself need proving; D28 declined the same in F#. The cost of the
+choice made is the document's text in the client, parsed once, at the first binary call.
+
+**This supersedes the last paragraph of D28.** The TypeScript client now has a binary path, and the corpus harness
+behind it is D45: correctness is decided by the corpus's paired JSON and binary files, never by the F# encoder.
+
+## D42 — A TypeScript stream or watch is stopped by aborting its request; a watch's stop never reaches its job (2026-12-07, fuaran-core#787)
+
+**Decided.** Each method of shape `stream` gets a member answering a `StreamCall`, and `stream` sends it through a
+`StreamHttp`: a function the caller supplies that takes the request and an abort signal and answers the body as it
+arrives. `stream` answers a `Running`: `stop()` aborts the signal, so the function's `fetch` closes the response and
+the connection under it (section 12.6), nothing more is delivered, and `outcome` is `cancelled`. The body is read
+to its end as D36 reads it; a body with no terminal frame is `transport`, and a refusal of section 12.4 abandons the
+request and is `decode`. Each method of shape `job` gets a member answering a `JobCall`; `startJob` sends it and
+answers the job document of the 202, and `watch` reads `$watch` for a handle. There is no status request: a job's
+status is the state its document states, from the start and from each watch. Stopping a watch aborts the watch and
+sends nothing else, so the job runs on, and watching again by the same handle takes it up where it is.
+
+**The readers of each job's result are also listed on their own** (`<Contract>Jobs`), so that a handle kept across
+a reload can be watched without the call that started the job. This supersedes the last two sentences of D39.
+
+**A key not of the form of section 11.4 is refused unsent**, `decode` with subject `arguments`, by `startJob` and by
+`sendBatch`, where the F# client's `startJob` drops it and sends the call without one. The F# client is not changed
+here.
+
+## D43 — The TypeScript client sends batches as the F# client does, and sends nothing else again (2026-12-07, fuaran-core#787)
+
+**Decided.** `sendBatch` takes calls with their keys and answers each call's outcome at its own result type, in
+order. It chunks at 32 calls, sends one call alone with its key in `Fuaran-Rpc-Idempotency-Key`, sends each call
+alone when the server answers `refused`, reason `unknownMethod`, and sends a call answered `versionUnsupported` once
+more, under the version section 7.4 chooses, in a later batch (D37). A repeated key in one batch is refused unsent
+as a malformed one is (D42). Unlike the F# client, it never sends a batch again because its outcome is unknown, even
+when every call is idempotent: `send` sends nothing again (D12), and the batch follows it.
+
+## D44 — The binary profile is asked for by content negotiation, and a 415 is answered by one resend in JSON (2026-12-07, fuaran-core#787)
+
+**Decided.** `sendBinary` sends `Content-Type: application/cbor` and `Accept: application/cbor` through a
+`BinaryHttp`, whose bodies are bytes and whose response carries its header fields, so that a 200 of another media
+type can be refused (`decode`, `InvalidJson` at the empty path, section 10.5). A failure is read from its envelope in
+JSON. When the server answers 415 with `rejected`, category `user`, the call did not run, and it is sent once more
+in JSON through the same function; that answer is the outcome, and the client does not try the binary encoding
+again for that call.
+
+## D45 — The corpus's caller vectors of four profiles run against the generated TypeScript at gate time (2026-12-07, fuaran-core#787)
+
+**Decided.** The generator stage of `run.ps1` writes the client of the corpus's fixture contract to
+`artifacts/catalogue/` from the specification checkout the corpus stage found, type-checks it with the golden client
+under the compiler `package-lock.json` pins, and runs `tests/Fuaran.RPC.Generator.Tests/ts/corpus.ts`: every caller
+vector of the binary, batching, streaming and jobs profiles, each through the client's reader or writer and again
+through the function that sends it over a fake HTTP function, the expected values converted from the manifest's
+notation by the declared types and never by the client under test. The number run per profile is held to the number
+the manifest lists for the caller, read when it runs, and a profile with vectors and no run fails the stage. The
+fixture client is generated, never committed: it is a function of the pinned corpus.
+
+**This is not a conformance claim** in the sense of D12: the core profile's reading stays lenient, and its caller
+vectors are not run against the TypeScript client.

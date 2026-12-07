@@ -71,7 +71,7 @@ writes, from the one document:
 | `Types.fs`, `Codec.fs` | The document's types and a record per method for its arguments and for its result, with the encoder and strict decoder of each, as `Fuaran.Core.Idl.Codegen` emits them. |
 | `Contract.fs` | The document's canonical text and identity; per method a `MethodBinding`, a client proxy member (`<Contract>.Calls.<method>`, answering a `Call`) and a slot in the record a host implements (`<Contract>.Server`); per method of shape `call` its binary codec (`<Contract>.Binary.<method>`, a `BinaryCodec`) and its dispatch entry in `<Contract>.entries`; per job its entry in `<Contract>.jobs`, which a server runs under its job store; per stream its entry in `<Contract>.streams`; and `<Contract>.registrations`, every method's registration in the capability registry, carrying the declared result, the effect class and the declared authority. |
 | `Effects.fs` | Each contract's methods as effects of a `Fuaran.MVU` application: per contract a call type, a reply type, a query type for the methods that declare a cache lifetime, a stream type for its streams, a job type and a watch type for its jobs, and `<Contract>Effects`, with the kinds to register, the projection from any reply to its `CallError`, and the lines an interpreter writes. It compiles against `Fuaran.RPC.MVU`; a build that does not use it leaves the file out. |
-| `client.ts`, `codec.js`, `codec.d.ts` | A TypeScript client: the types of each method's arguments and result, a member per method of shape `call` that builds the call, and `send`, which sends one through an HTTP function the caller supplies. A stream or a job gets its types and no member. |
+| `client.ts`, `codec.js`, `codec.d.ts` | A TypeScript client: the types of each method's arguments and result, a member per method that builds its call, and the functions that send one through an HTTP function the caller supplies: `send` a call, `sendBinary` a call in the binary encoding (falling back to JSON once on 415), `sendBatch` calls as batches of at most 32, `stream` a stream, and `startJob` and `watch` a job. A stream or a watch is stopped by aborting its request, and stopping a watch never cancels the job. `<Contract>Jobs` holds the reader of each job's result, for a handle kept across a reload. |
 | `contract.json`, `capabilities.json`, `schema.json`, `arguments.schema.json` | The evidence as documents: the canonical text whose SHA-256 is the contract identity, the capability each method projects to, and the JSON Schema of the declarations and of each method's arguments. |
 | `<Namespace>.Model.fst`, `<Namespace>.ModelProofs.fst` | The F* model of each method's arguments and result and the round-trip theorems over it, as `Fuaran.Core.Idl.Codegen` emits them. Checking them needs the proof kit of `Fuaran.Core`; this repository's gate holds their text and does not run a prover. |
 | `manifest.json` | Which document, which files, which methods are callable, and which kinds the F* model covers and which it refuses, with the reason. |
@@ -84,14 +84,14 @@ method whose own answer is "a value, or my own error" answers `CallError.Decline
   `Emitter`, `EmitterShape`.
 - **A method of shape `stream` or `job` travels by its own profile.** In F# it gets a call, a slot in the server's
   record, and an entry in `jobs` or `streams`, never in `entries`: the core profile does not carry it, and no binary
-  codec is written for it, because the three further profiles are JSON only. The TypeScript client gives it its
-  types and no member.
+  codec is written for it, because the three further profiles are JSON only. The TypeScript client gives it a
+  member of its shape: a `StreamCall` that `stream` sends, or a `JobCall` that `startJob` sends.
 - **Two spellings of one document generate the same bytes**: what is written is a function of the contract identity.
 - **The TypeScript client is not a conformance claim.** It writes arguments in canonical text and reads results at
   their declared types through the codec `Fuaran.Core.Idl.Codegen` emits, and it is more lenient than the
   specification in what it reads: a member a result's type does not declare is ignored where section 3.5 refuses it,
   and `JSON.parse` reads a repeated member and an integer past 2^53. The generated file says so where it happens.
-  It sends and reads JSON only: it does not ask for the binary profile.
+  Its binary, batching, streaming and jobs paths are held to the corpus's caller vectors of those profiles (below).
 
 **`Fuaran.RPC.Client`** sends a call. A caller builds a `Client` over the transport it supplies (an
 `IHttpTransport` from `Fuaran.Transport`) and passes it to every send; the client keeps nothing between calls:
@@ -231,7 +231,8 @@ dotnet run --project src/Fuaran.RPC.Generator -- generate --contract tests/golde
 `pwsh ./run.ps1` runs every check, in ten stages: tool restore, the publication-boundary sweep, the corpus, a
 Fantomas check, the build, the package and its suite on .NET, the suite under Fable on Node, the generator (the
 goldens held to a fresh generation, the tool packed, its suite on .NET, the golden F# under Fable, and the golden
-TypeScript client type-checked and run), the conformance stage (the client and the server core packed, each run
+TypeScript client type-checked and run, and the client the generator writes for the corpus's fixture contract run
+against the corpus's caller vectors of the binary, batching, streaming and jobs profiles), the conformance stage (the client and the server core packed, each run
 against every corpus vector of its role, each on its own, and the two against each other in process, on .NET and
 under Fable), and the mvu stage (`Fuaran.RPC.MVU` packed, and the generated effects run in a `Fuaran.MVU` runtime
 over a virtual transport, with the batcher's ordering property over listed seeds, on .NET and under Fable). It needs PowerShell 7, git, the .NET SDK `global.json` pins, Node 22 or
@@ -246,7 +247,9 @@ git -C ../Fuaran-RPC-Specification checkout <the pinned commit>
 or anywhere else, named by the `FUARAN_RPC_SPEC` variable. The suites run every vector of the core and the binary
 profiles for the caller and the server roles, through the runtime and through the client and the server core, and
 fail when the corpus is absent: they never skip. A binary vector is a pair, the bytes and the JSON text they are the
-image of, and the harness crosses each pair both ways. The generator stage installs one
+image of, and the harness crosses each pair both ways. The generator stage also writes the TypeScript client of the
+corpus's fixture contract to `artifacts/catalogue/` and runs every caller vector of the binary, batching, streaming
+and jobs profiles against it, each count held to the manifest's. It installs one
 npm package, the TypeScript compiler, at the version and integrity hash
 `tests/Fuaran.RPC.Generator.Tests/ts/package-lock.json` records; that install is the stage's only use of the network.
 

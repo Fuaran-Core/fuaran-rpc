@@ -51,6 +51,22 @@ are surface too: a host's stored grants and a server's records name them.
 A draft slot (untagged, unpublished) carries an additive change without moving its number; a change of a higher class
 than the slot already holds advances it.
 
+## 0.1.1
+
+A draft slot, opened by fuaran-core#787: additive under the rules above, against the same specification pin. It
+adds to `Fuaran.RPC.Generator`, whose generated `client.ts` gains, beside its existing exports:
+
+- Per method of shape `stream` a member answering a `StreamCall`, and per method of shape `job` a member answering a
+  `JobCall`, in `<Contract>Calls`; and `<Contract>Jobs`, the reader of each job's result (DECISIONS D42).
+- In the runtime: `stream`, `startJob` and `watch`, with the types `StreamCall`, `JobCall`, `JobReader`, `Job`,
+  `JobState`, `Frame`, `StreamHttp`, `StreamHttpResponse`, `StopSignal`, `Running` and `Read` (D42); `sendBatch`,
+  with `BatchItem` and `BatchReplies` (D43); `sendBinary`, with `BinaryHttp`, `BinaryHttpRequest` and
+  `BinaryHttpResponse` (D41, D44); and the readers and writers they are built on, `frameReader`, `FrameReader`,
+  `readJob`, `handleText`, `batchText`, `readBatchReply`, `binaryArguments` and `binaryResult`.
+
+No export is renamed or removed, and what `send` sends and reads is unchanged. The other four packages are
+unchanged and ship at the one version.
+
 ## 0.1.0
 
 Released: tagged `v0.1.0` and published to nuget.org on 2026-12-07, all five packages. What follows records how the
