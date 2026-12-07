@@ -57,6 +57,7 @@ writes, from the one document:
 |---|---|
 | `Types.fs`, `Codec.fs` | The document's types and a record per method for its arguments and for its result, with the encoder and strict decoder of each, as `Fuaran.Core.Idl.Codegen` emits them. |
 | `Contract.fs` | The document's canonical text and identity; per method a `MethodBinding`; per method of shape `call` a client proxy member (`<Contract>.Calls.<method>`, answering a `Call`) and a slot in the record a host implements (`<Contract>.Server`), with `<Contract>.entries` building the dispatch entries from it; and `<Contract>.registrations`, every method's registration in the capability registry, carrying the declared result, the effect class and the declared authority. |
+| `Effects.fs` | Each contract's calls as effects of a `Fuaran.MVU` application: per contract a call type, a reply type, a query type for the methods that declare a cache lifetime, and `<Contract>Effects`, with the kinds to register, the projection from any reply to its `CallError`, and the two lines an interpreter writes. It compiles against `Fuaran.RPC.MVU`; a build that does not use it leaves the file out. |
 | `client.ts`, `codec.js`, `codec.d.ts` | A TypeScript client: the types of each method's arguments and result, a member per method of shape `call` that builds the call, and `send`, which sends one through an HTTP function the caller supplies. |
 | `contract.json`, `capabilities.json`, `schema.json`, `arguments.schema.json` | The evidence as documents: the canonical text whose SHA-256 is the contract identity, the capability each method projects to, and the JSON Schema of the declarations and of each method's arguments. |
 | `<Namespace>.Model.fst`, `<Namespace>.ModelProofs.fst` | The F* model of each method's arguments and result and the round-trip theorems over it, as `Fuaran.Core.Idl.Codegen` emits them. Checking them needs the proof kit of `Fuaran.Core`; this repository's gate holds their text and does not run a prover. |
@@ -111,12 +112,63 @@ The host's HTTP adapter turns its framework's request into a `ServerRequest` (th
 mounted, header values with the white space around them removed) and writes the `ServerReply` back. Both packages
 run on .NET and under Fable.
 
+**`Fuaran.RPC.MVU`** makes a contract's calls effects of a [`Fuaran.MVU`](https://www.nuget.org/packages/Fuaran.MVU)
+application. The generator writes the types (`Effects.fs`, above); this package holds the performer behind them. An
+`update` returns a call as a value, and receives its reply as a message:
+
+```fsharp
+open Fuaran.MVU
+open Fuaran.RPC.MVU
+open Shop.Contracts
+
+type Effect = Catalogue of CatalogueCall
+type Resource = Shown of CatalogueQuery
+type Msg = Answered of CatalogueReply            // CatalogueReply.Get (Ok item), or the one CallError it ended in
+
+let session = Session.start newNonce |> Result.defaultWith failwith   // newNonce: the host's random source
+let performer = Performer(Performer.optionsOver session currentUser clock client)
+
+let interpreter: Interpreter<Msg, Effect, Resource> = {
+    Interpreter.create
+        (CatalogueEffects.kinds (Untrusted "shop.example"))
+        (fun (Catalogue call) -> CatalogueEffects.perform performer Answered call)
+        (fun _ (Shown query) -> CatalogueEffects.start performer Answered query) with
+        DrainEnded = performer.DrainEnded
+}
+```
+
+- **A drain is a batch.** The calls one drain emits are handed to the performer's sender together when the drain
+  ends, and their replies are delivered in the order the calls were emitted, as one drain, whatever order they
+  complete in. A method named in `Unbatched` is sent alone and delivered as soon as it is answered. The sender is a
+  parameter (`BatchSender`); the one this package provides sends each call singly through a `Client`, because the
+  specification defines no batch request yet, and a sender that sends one request for the batch replaces it without
+  a change to generated code.
+- **Only reads share an element.** Equal reads emitted since the last write of the drain are sent once and each
+  receives the reply. A write is always sent on its own, and is never merged with an equal write.
+- **Every call has an idempotency key**: the session's nonce, the session's incarnation, the step and the call's
+  position in it. The nonce comes from a source the host supplies, and `Session.reload` advances the incarnation, so
+  a reload reproduces no earlier key. The key is handed to the sender with the call; the sender this package
+  provides states it on the wire only when the host says how (`BatchSender.singlyWith`), because the specification
+  reserves its header for a later profile.
+- **A cached read is held per identity.** A method that declares a cache lifetime is answered from the answer held
+  under the caller's identity while that lifetime lasts, and never from one held under another. A call that the
+  contract says makes a method's answers stale drops them when it ran or may have run. The same method is also a
+  query (`<Contract>Query`), a resource that delivers the held answer, then the fresh one, and the fresh one again
+  after such a call.
+- **A kind lists the reply it may produce**, and the performer delivers no other: a reply of another kind is
+  dropped and reported.
+- **Threads.** The performer is not synchronised. A host with one thread, such as a browser, needs nothing; a host
+  with several sets `Enter` so that a sender's answer runs under the lock that guards its runtime.
+
+It runs on .NET and under Fable.
+
 ### The goldens
 
 `tests/goldens/inventory.contract.json` is a small contract with a call, a stream and a job, a read policy, an
 idempotent write and a method that declines. `tests/goldens/inventory/` holds what the generator writes for it. The
-gate holds those files to a fresh generation byte for byte, compiles the golden F# into the generator's suite on
-.NET and under Fable, and type-checks and runs the golden TypeScript client. After a change to the generator or to
+gate holds those files to a fresh generation byte for byte, compiles the golden F# into the generator's suite and,
+for `Effects.fs`, into the suite of `Fuaran.RPC.MVU`, on .NET and under Fable, and type-checks and runs the golden
+TypeScript client. After a change to the generator or to
 the sample contract, regenerate them with the one command:
 
 ```
@@ -125,12 +177,13 @@ dotnet run --project src/Fuaran.RPC.Generator -- generate --contract tests/golde
 
 ## Building and testing
 
-`pwsh ./run.ps1` runs every check, in nine stages: tool restore, the publication-boundary sweep, the corpus, a
+`pwsh ./run.ps1` runs every check, in ten stages: tool restore, the publication-boundary sweep, the corpus, a
 Fantomas check, the build, the package and its suite on .NET, the suite under Fable on Node, the generator (the
 goldens held to a fresh generation, the tool packed, its suite on .NET, the golden F# under Fable, and the golden
-TypeScript client type-checked and run), and the conformance stage (the client and the server core packed, each run
+TypeScript client type-checked and run), the conformance stage (the client and the server core packed, each run
 against every corpus vector of its role, each on its own, and the two against each other in process, on .NET and
-under Fable). It needs PowerShell 7, git, the .NET SDK `global.json` pins, Node 22 or
+under Fable), and the mvu stage (`Fuaran.RPC.MVU` packed, and the generated effects run in a `Fuaran.MVU` runtime
+over a virtual transport, with the batcher's ordering property over listed seeds, on .NET and under Fable). It needs PowerShell 7, git, the .NET SDK `global.json` pins, Node 22 or
 later with npm, and a checkout of the specification at the commit `Directory.Build.props` pins in
 `<FuaranRpcSpecificationCommit>`:
 

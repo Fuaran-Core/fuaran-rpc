@@ -69,3 +69,22 @@ let elements (name: string) (xml: XDocument) : XElement list =
 /// Every package id a nuspec declares a dependency on, in any target group.
 let dependencyIds (spec: XDocument) : Set<string> =
     elements "dependency" spec |> List.map (attribute "id") |> Set.ofList
+
+/// The sources a library's package ships for Fable: the files its project compiles, and which entries the package
+/// the pack stage wrote lacks, of the project file and each of those files under `fable/`. An entry's name is
+/// written with a forward slash on every host.
+let fableSources (id: string) : string list * string list =
+    let shipped = entries (nupkg id) |> Set.ofList
+    let project = Path.Combine(root.Value, "src", id, $"{id}.fsproj")
+
+    let compiled =
+        XDocument.Load(project).Descendants(XName.Get "Compile")
+        |> Seq.map (attribute "Include")
+        |> List.ofSeq
+
+    let missing =
+        $"{id}.fsproj" :: compiled
+        |> List.map (fun file -> $"fable/{file}")
+        |> List.filter (fun entry -> not (shipped.Contains entry))
+
+    compiled, missing

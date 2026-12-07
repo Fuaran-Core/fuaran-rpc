@@ -143,9 +143,6 @@ type Wire(answer: HttpRequest -> int * string) =
     /// How many requests wait for the case.
     member _.Waiting: int = parked.Count
 
-    /// The request waiting at `index`.
-    member _.At(index: int) : HttpRequest = parked.[index].Request
-
     member _.Transport: IHttpTransport =
         HttpTransport.ofSend (fun request ->
             Async.FromContinuations(fun (resume, fail, _) ->

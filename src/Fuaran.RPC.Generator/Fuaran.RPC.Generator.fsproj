@@ -2,9 +2,10 @@
 <!--
     Fuaran.RPC.Generator: the command `fuaran-rpc`. It reads a contract document and writes what a host needs to call
     and serve its methods: the registration of each method in Core's capability registry, the wire binding in F# (the
-    types, the codecs, a client proxy and a server dispatch entry per method), a TypeScript client, and the evidence
-    Fuaran.Core.Idl.Codegen emits for the contract's types (JSON Schema, the F* model and its round-trip theorems). It
-    reads the document and nothing else: no assembly is loaded or reflected over.
+    types, the codecs, a client proxy and a server dispatch entry per method), the calls as effects of a Fuaran.MVU
+    application, a TypeScript client, and the evidence Fuaran.Core.Idl.Codegen emits for the contract's types (JSON
+    Schema, the F* model and its round-trip theorems). It reads the document and nothing else: no assembly is loaded
+    or reflected over.
 
     Packed as a dotnet tool (DECISIONS.md D8): a build invokes a command, and a tool package carries its own dependency
     closure, so installing it adds no version to the caller's restore graph. .NET only and build-time, like the Core
@@ -18,7 +19,7 @@
     <PackAsTool>true</PackAsTool>
     <ToolCommandName>fuaran-rpc</ToolCommandName>
     <PackageId>Fuaran.RPC.Generator</PackageId>
-    <Description>Fuaran.RPC.Generator: the contract generator of the Fuaran.RPC invocation protocol, as the command `fuaran-rpc`. From one contract document it writes each method's registration in the Fuaran.Core capability registry, the wire binding in F# (types, codecs, a client proxy and a server dispatch entry), a TypeScript client, and the JSON Schema and F* round-trip theorems Fuaran.Core.Idl.Codegen emits for the contract's types. It reads the document, never a built assembly; a method that declares no authority is refused by name.</Description>
+    <Description>Fuaran.RPC.Generator: the contract generator of the Fuaran.RPC invocation protocol, as the command `fuaran-rpc`. From one contract document it writes each method's registration in the Fuaran.Core capability registry, the wire binding in F# (types, codecs, a client proxy and a server dispatch entry), the calls as effects of a Fuaran.MVU application, a TypeScript client, and the JSON Schema and F* round-trip theorems Fuaran.Core.Idl.Codegen emits for the contract's types. It reads the document, never a built assembly; a method that declares no authority is refused by name.</Description>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageTags>fsharp;fuaran;rpc;contract;generator;typescript</PackageTags>
   </PropertyGroup>

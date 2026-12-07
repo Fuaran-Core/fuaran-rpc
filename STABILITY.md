@@ -1,7 +1,8 @@
 # Stability
 
-The version record of this repository's packages, `Fuaran.RPC`, `Fuaran.RPC.Generator`, `Fuaran.RPC.Client` and
-`Fuaran.RPC.Server`. All four ship at the one `<Version>` in `Directory.Build.props`. Newest first.
+The version record of this repository's packages, `Fuaran.RPC`, `Fuaran.RPC.Generator`, `Fuaran.RPC.Client`,
+`Fuaran.RPC.Server` and `Fuaran.RPC.MVU`. All five ship at the one `<Version>` in `Directory.Build.props`. Newest
+first.
 
 ## How a change moves the version
 
@@ -22,10 +23,17 @@ The public surface of `Fuaran.RPC.Client` is the record `Client` and the module 
 `RegistrationFault`, the type `ServerTable` (whose representation is private), and the module `Server`. What either
 sends or answers on the wire is surface too, under the rule for readers and writers below.
 
+The public surface of `Fuaran.RPC.MVU` is the type `Session` (whose representation is private) and the modules
+`Session` and `IdempotencyKey`; the records `BatchElement` and `BatchSender`, the abbreviation `ElementReply` and the
+module `BatchSender`; the type `ReadCache`; the module `MethodKind`; the union `PerformerReport`; the record
+`PerformerOptions`; and the type and the module `Performer`. The text of an idempotency key and the ids of the kinds
+are surface too: a host's stored grants and a server's records name them.
+
 - **A new case of a closed union** (`CallError`, `RefusalReason`, `DecodeSubject`, `Category`, `DocumentFault`,
-  `ResultBinding`, `RegistrationFault`) breaks every exhaustive match over it, and **a new field of a record**
-  (`ContractDocument`, `MethodDescriptor`, `MethodBinding`, `Call`, `ReadCall`, `DispatchEntry`, `MethodRegistration`,
-  `Client`, `ServerRequest`, `ServerReply`, `Admission`, `ServerHost`) breaks every construction of it. Both are breaking, though both are additions, and move the minor version while this repository
+  `ResultBinding`, `RegistrationFault`, `PerformerReport`) breaks every exhaustive match over it, and **a new field
+  of a record** (`ContractDocument`, `MethodDescriptor`, `MethodBinding`, `Call`, `ReadCall`, `DispatchEntry`,
+  `MethodRegistration`, `Client`, `ServerRequest`, `ServerReply`, `Admission`, `ServerHost`, `BatchElement`,
+  `BatchSender`, `PerformerOptions`) breaks every construction of it. Both are breaking, though both are additions, and move the minor version while this repository
   is on 0.x. A new field of a seam record also breaks every file an earlier generator wrote, so it is taken together
   with the generator that writes it.
 - **A generated name that is renamed or removed, a refusal that is renamed, or an exit code that changes meaning** is
@@ -74,7 +82,26 @@ draft until the tag is pushed:
 - In `Fuaran.RPC`, a fix: `ContractDocument.read` reads the declaration from the canonical text, so two spellings of
   one document give equal descriptors (D19). No name changed.
 
+Added to the draft by fuaran-core#774, additively, which requests the release of 0.1.0 for all five packages; the
+slot stays a draft until the tag is pushed:
+
+- `Fuaran.RPC.MVU` 0.1.0, a new package: `Session` (`.Nonce`, `.Incarnation`) with `Session.restore`, `.start` and
+  `.reload`, and `IdempotencyKey.make` (D22); `BatchElement`, `ElementReply`, `BatchSender`, and
+  `BatchSender.singly` and `.singlyWith` (D21); `ReadCache` (`.Count`, `.Find`, `.Store`, `.Invalidate`) (D23);
+  `MethodKind.Prefix`, `.QuerySuffix`, `.callId`, `.queryId`, `.replies`, `.call` and `.query` (D24);
+  `PerformerReport`; `PerformerOptions`; and `Performer` (`.DrainEnded`, `.Call`, `.Query`) with `Performer.call`,
+  `.query`, `.originOf` and `.optionsOver` (D20, D21).
+- In `Fuaran.RPC.Generator`, a new file, `Effects.fs` (the projection `mvu-effects` in the manifest): per contract
+  with a method of shape `call`, the types `<Contract>Call` and `<Contract>Reply`, the type `<Contract>Query` when a
+  method declares a cache lifetime, and the module `<Contract>Effects` with `replyKind`, `error`, `kinds`, `perform`
+  and, with a query type, `start` (D20). Two documents the generator wrote before are now refused, by the existing
+  name `NameTaken`: one with a contract named as another contract's name followed by `Call`, `Reply`, `Query` or
+  `Effects`, and one with two methods of a contract whose ids differ only in the case of the first letter, or as
+  `_x` differs from `M_x`. No version of the generator was released without that refusal.
+
 Dependencies of `Fuaran.RPC`: FSharp.Core, `Fuaran.Core.Wire`, `Fuaran.Core.Idl`, `Fuaran.Core.Function` and
 `Fuaran.Core.Text` (D1, D7). `Fuaran.RPC.Generator` is a tool package: it carries its closure and declares no
 dependency (D8). `Fuaran.RPC.Client`: FSharp.Core, `Fuaran.RPC` and `Fuaran.Transport`. `Fuaran.RPC.Server`:
-FSharp.Core and `Fuaran.RPC` (D14).
+FSharp.Core and `Fuaran.RPC` (D14). `Fuaran.RPC.MVU`: FSharp.Core, `Fuaran.RPC`, `Fuaran.RPC.Client`, `Fuaran.MVU`
+and `Fuaran.Core.AiSurface`, the last used by no source and named to hold the closure on one `Fuaran.Core` version
+(D20).

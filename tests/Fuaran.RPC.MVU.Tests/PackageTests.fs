@@ -59,17 +59,7 @@ let cases: Case list = [
 
     case $"{Id} ships its sources and project file under fable/"
     <| fun expect ->
-        let shipped = Packed.entries (Packed.nupkg Id) |> Set.ofList
-        let project = Path.Combine(Packed.root.Value, "src", Id, $"{Id}.fsproj")
-
-        let compiled =
-            XDocument.Load(project).Descendants(XName.Get "Compile")
-            |> Seq.map (Packed.attribute "Include")
-            |> List.ofSeq
-
+        let compiled, missing = Packed.fableSources Id
         expect "the project compiles sources" (not compiled.IsEmpty)
-
-        // An entry's name is written with a forward slash on every host.
-        for file in $"{Id}.fsproj" :: compiled do
-            expect $"fable/{file} is missing from the package" (shipped.Contains $"fable/{file}")
+        equal expect "the entries missing from the package" [] missing
 ]

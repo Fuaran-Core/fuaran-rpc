@@ -401,3 +401,142 @@ from the text it was given. Two spellings of one document, which D6 already gave
 declarations and equal descriptors, with every set (a method's authority, its served versions) in canonical order. A
 host comparing descriptors, or a table keyed by them, could otherwise tell two spellings of one contract apart. D6
 otherwise stands.
+## D20 — A contract's calls are effect values of a Fuaran.MVU application: the generator writes the types, and a fifth package holds the performer (2026-12-07, fuaran-core#774)
+
+**Decided.** The generator gains a third projection, `mvu-effects`, which writes one file, `Effects.fs`. Per
+contract with a method of shape `call` it holds `<Contract>Call` (a case per such method, carrying the method's
+arguments record), `<Contract>Reply` (a case per such method, carrying `Result<'Result, CallError>`),
+`<Contract>Query` (a case per method that declares a cache lifetime) and the module `<Contract>Effects`: `kinds`,
+`replyKind`, `error` (any reply to its `CallError`, through `CallError.ofReply`), `perform` and `start`. An
+application holds the call type in a case of its effect type, the reply type in a case of its message type and the
+query type in a case of its resource type, and writes one line of its interpreter for each. Building a call sends
+nothing; the test of an `update` compares the calls it returned.
+
+Everything behind those lines is `Fuaran.RPC.MVU`, a new package: the generated file names its `Performer` and
+`MethodKind`, and holds no logic of its own that a second contract would repeat. The performer takes its transport
+as a parameter (a `BatchSender`, D21) and keeps no state outside itself; an application builds one and passes it to
+the generated functions.
+
+**Why a file of its own, in the same generation.** A build that has no `Fuaran.MVU` application leaves `Effects.fs`
+out of its project and compiles the rest as before; a build that has one adds the file and the package. A separate
+command or a flag was considered and not taken: the generator stays a function of the contract identity (D8), with
+one set of bytes per document.
+
+**Names.** A case is the method's id with its first letter in upper case, or `M` and the id when the id begins
+with an underscore. Two documents are refused, as `NameTaken`, that were not before: a contract named as another's
+name followed by `Call`, `Reply`, `Query` or `Effects`, and two methods of one contract whose cases would have one
+name.
+
+**Dependencies.** `Fuaran.RPC.MVU` depends on FSharp.Core, `Fuaran.RPC`, `Fuaran.RPC.Client`, `Fuaran.MVU` and
+`Fuaran.Core.AiSurface`, and a test reads the packed nuspec and holds the set to exactly these. `Fuaran.MVU` is the
+one package of its family the performer needs, and the kernel alone does not hold the interpreter types it writes
+against. Its version is one property, `<FuaranMvuVersion>`. `Fuaran.Core.AiSurface` is used by no source here:
+`Fuaran.MVU` asks for it at the `Fuaran.Core` version it was built on, which is not this repository's, and naming it
+at `<FuaranCoreVersion>` keeps the closure of an application that takes this package on one `Fuaran.Core` version
+instead of two. The suite runs a real `Fuaran.MVU` runtime over that closure, on .NET and under Fable.
+
+## D21 — A drain is a batch: sent together through a sender the host supplies, answered in emission order as one drain (2026-12-07, fuaran-core#774)
+
+**Decided.** The performer collects the calls a drain emits and, when the runtime tells the interpreter the drain
+has ended, hands them to its `BatchSender` as one list of `BatchElement` (the method, the arguments document, the
+key), in emission order. The sender answers one reply per element, in the elements' order, or one failure for the
+whole batch. When the batch is answered the performer settles every call with its own element's reply and delivers
+the replies in emission order as one drain: the first delivery opens a drain, and the rest join it from the
+interpreter's `DrainEnded`, so the application renders once for the batch. No reply of a batch is delivered before
+all of them are known.
+
+**The sender is the seam.** `BatchSender.singly` sends each element as its own request through a `Client`, all at
+once, and gathers the replies. That is what this version provides, because the specification defines no batch
+request. A sender that writes one request for the whole list replaces it by a record copy of the performer's
+options; generated code, the application and this package's tests of the performer do not change. A fixed limit on
+a batch's size, splitting, and a reply stream are the sender's, for the same reason.
+
+**What shares an element.** A read (a method whose effect does not write the host) is sent once for every equal
+read, the same method with the same arguments document, emitted since the last write of the batch; each of them
+receives the reply. A write is always an element of its own and is never merged with an equal write: two equal
+writes are two acts. A read after a write is not merged with an equal read before it, because the write may have
+changed its answer.
+
+**A count that does not match.** A sender that answers fewer or more replies than it was handed elements has
+answered nothing the performer can pair with a call. Every call of the batch ends in one `transport` error that
+says so, the miscount is reported (`BatchMiscounted`), and nothing is paired by position. A failure of the whole
+batch ends every call in that failure.
+
+**Opting out.** A method named in the options' `Unbatched` is sent alone and delivered as soon as it is answered,
+behind no other call: for a call whose answer the application should not wait on a slow neighbour for. It is an
+option of the performer and not a member of the contract, because the contract language has no member for it;
+should it gain one, the generator would write the set.
+
+**Threads.** The performer is not synchronised. Every entry into it, from the runtime or from a sender's answer,
+must run to its end before the next: the options' `Enter` is where a sender's answer re-enters the host. It runs at
+once by default, which is right for a host with one thread; a host with several runs it under the lock that guards
+its runtime. On .NET an F# async resumed from inside another resumes through the synchronization context or on the
+thread pool, so a .NET host with no such context must set it.
+
+**The ordering property is tested, not proved.** `tests/Fuaran.RPC.MVU.Tests/Shared/OrderingTests.fs` states the
+property and its premise, and checks it over runs generated from listed seeds, with completion in arbitrary order
+and with batches that overlap, on .NET and under Fable, reading no clock.
+
+## D22 — An idempotency key is the session's nonce, its incarnation, the step and the position, and the wire states it only when the host says how (2026-12-07, fuaran-core#774)
+
+**Decided.** Every call the performer sends has a key, `IdempotencyKey.make`: `<nonce>.<incarnation>.<step>.<position>`.
+The nonce is random text the host makes once for a session, from a source it supplies: this package reads no
+random source of its own, so a test's keys are the test's. The incarnation counts the times the session's
+application has started, and `Session.reload` advances it. The step is the ordinal of the drain whose calls are
+being sent, counted by the performer from one, and the position is the call's place among the calls that drain
+emitted. A nonce holds only ASCII letters, digits, `-` and `_`, so no part holds a full stop and two keys are equal
+only when all four parts are.
+
+**Why the incarnation.** A reload starts the application again with the step count at one. If the host keeps the
+nonce across the reload, which it must for a server to recognise a retried call of the session, the incarnation is
+the only part that differs, and a test shows a reloaded session reproduces no key of the one before.
+
+**Why the performer counts the step.** The runtime hands a performer neither the sequence number of the step that
+emitted an effect nor the effect's position in it. The performer's own count is as good for uniqueness; it is not
+the runtime's sequence number, and a host must not read it as one.
+
+**One key per attempt.** A call sent again by the client's retry (D17) carries the same key on every attempt: the
+key is a field of the request the client retries, not something made per send. Only a method declared `idempotent`
+is sent again, as D17 decided.
+
+**On the wire.** The specification reserves the header `Fuaran-Rpc-Idempotency-Key` for a later profile, and says a
+host of this version does not send it. `BatchSender.singly` therefore states no key; `BatchSender.singlyWith` takes
+the header fields to add per element, for a host whose server has agreed a field with it. The key is always handed
+to the sender as data, so a later sender states it without a change here.
+
+## D23 — A cached read is held per identity, for the lifetime its method declares, and dropped by the calls the contract names (2026-12-07, fuaran-core#774)
+
+**Decided.** A method whose read policy is `cached` is generated twice: as a call, like any other, and as a query,
+a `Fuaran.MVU` resource. `ReadCache` holds an answer under the identity the call was made under, the method and
+the arguments document, until the declared lifetime has passed on the clock the host supplies. The identity is
+the options' `Principal`, read when a drain's calls are sent and when a query starts. A lookup under another
+identity finds nothing: what one principal was allowed to read is never delivered to another, and a named test
+shows it failing when the identity is left out of the key.
+
+A call is answered from the cache, with no request, while its answer may be reused. A query delivers the held
+answer at once when there is one, then the fresh answer, and the fresh answer again whenever a call that the
+contract says makes the method stale has run.
+
+**What makes an answer stale.** A call of a method whose read policy is `invalidates` drops every held answer of
+the methods it names, under every identity, when it succeeded or when its outcome is unknown (`transport`,
+`cancelled`): it may have run. A call that was refused, rejected or declined did not run, and drops nothing. A read
+sent in the same batch as such a write is not held, because sent singly the two reach the server in no promised
+order; and a read emitted after a write in a batch is not answered from the cache.
+
+**Only what read.** An answer is held only when it read at the method's result type. An error is never held.
+
+## D24 — A method's kind is named for it, carries its declared authority and determinism, and lists the one reply it may produce; the performer refuses any other (2026-12-07, fuaran-core#774)
+
+**Decided.** `MethodKind.call` and `.query` make the `Fuaran.MVU` effect kinds a contract registers:
+`fuaran.rpc/<Contract>.<method>` for a call and the same followed by `/query` for a query. A kind's classes are the
+authority the method declares, so a host's gate decides a remote call by the same names the server admits it by;
+its determinism is what the method declares and the network, which every remote call reads; its destination, on
+each invocation, is the origin of the client's base. Whose content a reply is (`Answers`) is the host's to say,
+and `kinds` takes it as a parameter: the contract does not say whether its server is the application's own.
+
+A kind lists the reply kinds it may produce: one, the name of the method. The generated `replyKind` names the kind
+of any reply value, and the performer hands a reply to the application only when its kind is one the method's kind
+lists; any other is dropped and reported (`ReplyRefused`). The generated lines cannot mislabel a reply, so the
+check guards an interpreter written by hand and a generator defect. The check is the performer's because the
+runtime records the list on the kind and does not enforce it; were it to, this check would be redundant and would
+stay harmless.

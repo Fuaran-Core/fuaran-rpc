@@ -427,6 +427,47 @@ let private cache: Case list = [
         emit rig [ get "A-1" ]
         equal expect "the routes" [ "Inventory/get"; "Inventory/put"; "Inventory/get" ] (routes rig)
 
+    case "only an answer that read at the method's type is held, and one whose time has passed is dropped"
+    <| fun expect ->
+        let held = ReadCache()
+
+        let holding (options: PerformerOptions) : PerformerOptions = { options with Cache = held }
+        let rig = build { setup with Options = holding }
+        emit rig [ get "A-1"; get "missing" ]
+        rig.Wire.AnswerAll()
+        equal expect "the answers held after a result and an error" 1 held.Count
+        rig.Time.Value <- 60000L
+        emit rig [ get "B-2" ]
+        rig.Wire.AnswerAll()
+        equal expect "the answers held once the first one's time has passed" 1 held.Count
+
+        // A reply that does not read as the method's result is the call's error, and is not held either.
+        let unread = ReadCache()
+
+        let garbled =
+            build {
+                setup with
+                    Options =
+                        fun options -> {
+                            options with
+                                Cache = unread
+                                Sender = {
+                                    Send =
+                                        fun elements -> async {
+                                            return Ok(elements |> List.map (fun _ -> Ok(Some "7")))
+                                        }
+                                }
+                        }
+            }
+
+        emit garbled [ get "A-1" ]
+
+        match replies garbled with
+        | [ InventoryReply.Get(Error(CallError.Decode(DecodeSubject.Reply, _))) ] -> ()
+        | other -> expect (sprintf "the replies were %A" other) false
+
+        equal expect "the answers held after a reply that did not read" 0 unread.Count
+
     case
         "a query delivers the held answer, then the fresh one, and the fresh one again after a write that makes it stale"
     <| fun expect ->

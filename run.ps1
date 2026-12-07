@@ -2,12 +2,12 @@
 <#
 .SYNOPSIS
     Check the Fuaran.RPC repository: tools, the publication boundary, the specification's corpus, formatting, build,
-    the package and its suite on .NET, the suite under Fable, the contract generator, and the client and the server
-    core.
+    the package and its suite on .NET, the suite under Fable, the contract generator, the client and the server
+    core, and the effects for Fuaran.MVU.
 
 .DESCRIPTION
     Drop into this directory and run one command: `pwsh ./run.ps1`. Needs PowerShell 7, git, the .NET SDK that
-    global.json pins, Node 22 or later with npm (for the Fable, generator and conformance stages), and a checkout of the
+    global.json pins, Node 22 or later with npm (for the Fable, generator, conformance and mvu stages), and a checkout of the
     Fuaran.RPC specification
     (https://github.com/Fuaran-Core/fuaran-rpc-specification) at the commit Directory.Build.props pins: named by the
     FUARAN_RPC_SPEC variable, or cloned beside this repository at ../Fuaran-RPC-Specification. Stages, in order; the
@@ -34,12 +34,13 @@
       8. generator the contract generator (src/Fuaran.RPC.Generator, the command `fuaran-rpc`), in five steps:
                    the goldens under tests/goldens/inventory/ held byte for byte to what the generator writes for
                    tests/goldens/inventory.contract.json (the command's own --check); the generator packed as a tool
-                   to artifacts/pack/; its Expecto suite, which compiles the golden F# into itself (the named
-                   refusals, the goldens, the evidence, the generated code used as a host would, and the package
-                   cases, which read the tool package just packed); the same golden F# transpiled by Fable with the
-                   shared cases and run under Node; and the golden TypeScript client type-checked by tsc, at the
-                   version tests/Fuaran.RPC.Generator.Tests/ts/package-lock.json pins (installed by `npm ci`, the
-                   stage's one use of the network), then run under Node against a fake HTTP function.
+                   to artifacts/pack/; its Expecto suite, which compiles the golden F# into itself, all but
+                   Effects.fs, which stage 10 compiles (the named refusals, the goldens, the evidence, the generated
+                   code used as a host would, and the package cases, which read the tool package just packed); the
+                   same golden F# transpiled by Fable with the shared cases and run under Node; and the golden
+                   TypeScript client type-checked by tsc, at the version
+                   tests/Fuaran.RPC.Generator.Tests/ts/package-lock.json pins (installed by `npm ci`, the stage's one
+                   use of the network), then run under Node against a fake HTTP function.
       9. conformance the client (src/Fuaran.RPC.Client) and the server core (src/Fuaran.RPC.Server), packed to
                    artifacts/pack/; then tests/Fuaran.RPC.Conformance.Tests: the client against every core-profile
                    vector of the caller role and the server core against every one of the server role, each count
@@ -48,6 +49,14 @@
                    against each other in process; and the package cases, which read the two nupkg files just packed.
                    Then the same shared cases transpiled by Fable, with both packages compiled from their sources,
                    and run under Node.
+     10. mvu       the effects for Fuaran.MVU (src/Fuaran.RPC.MVU), packed to artifacts/pack/; then
+                   tests/Fuaran.RPC.MVU.Tests, which compiles the golden Effects.fs into itself and runs the generated
+                   effects in a Fuaran.MVU runtime over a virtual transport: the idempotency keys, a call as an effect
+                   value and its typed reply, a drain's calls sent together and answered as one drain, the cache held
+                   per identity, a query kept fresh, the batcher's ordering property over listed seeds, and the
+                   package cases, which read the nupkg just packed. Then the same shared cases transpiled by Fable,
+                   with the package compiled from its sources and Fuaran.MVU from the sources its package ships, and
+                   run under Node.
 
     Every stage seeds $global:LASTEXITCODE before it runs, so a stage that is skipped, or that runs no native command,
     cannot inherit another stage's verdict. A skipped stage reports SKIPPED, never PASS.
@@ -69,6 +78,9 @@
 
 .PARAMETER SkipConformance
     Skip stage 9.
+
+.PARAMETER SkipMvu
+    Skip stage 10.
 #>
 [CmdletBinding()]
 param(
@@ -77,7 +89,8 @@ param(
     [switch] $SkipTests,
     [switch] $SkipFable,
     [switch] $SkipGenerator,
-    [switch] $SkipConformance
+    [switch] $SkipConformance,
+    [switch] $SkipMvu
 )
 
 $ErrorActionPreference = "Stop"
@@ -429,6 +442,53 @@ else {
         & $node.Source (Join-Path $nodeOut "Main.js")
     }
     Stop-OnFailure "conformance (the shared cases under Node)"
+}
+
+# 10. mvu
+if ($SkipMvu) {
+    Write-Skip "mvu" "-SkipMvu"
+}
+else {
+    Write-Stage "mvu"
+    $packOut = Join-Path "artifacts" "pack"
+    $id = "Fuaran.RPC.MVU"
+    Get-ChildItem -LiteralPath $packOut -Filter "$id.*.nupkg" -ErrorAction SilentlyContinue | Remove-Item -Force
+    $global:LASTEXITCODE = 0
+    $project = Join-Path "src" $id "$id.fsproj"
+    if ($SkipBuild) {
+        dotnet pack $project -c Debug -o $packOut --nologo
+    }
+    else {
+        dotnet pack $project -c Debug -o $packOut --nologo --no-build
+    }
+    Stop-OnFailure "mvu (pack src/$id)"
+
+    $suite = Join-Path "tests" "Fuaran.RPC.MVU.Tests"
+    $global:LASTEXITCODE = 0
+    if ($SkipBuild) {
+        dotnet run --project $suite -c Debug -- --summary
+    }
+    else {
+        dotnet run --project $suite -c Debug --no-build -- --summary
+    }
+    Stop-OnFailure "mvu (Fuaran.RPC.MVU.Tests)"
+
+    $nodeProject = Join-Path $suite "Node"
+    $nodeOut = Join-Path $nodeProject "output"
+    $global:LASTEXITCODE = 0
+    dotnet fable (Join-Path $nodeProject "Fuaran.RPC.MVU.Tests.Node.fsproj") -o $nodeOut --noCache
+    Stop-OnFailure "mvu (transpile tests/Fuaran.RPC.MVU.Tests/Node)"
+
+    $global:LASTEXITCODE = 0
+    $node = Get-Node
+    if ($null -eq $node) {
+        Write-Host "the mvu stage needs node, and there is no node on PATH" -ForegroundColor Red
+        $global:LASTEXITCODE = 1
+    }
+    else {
+        & $node.Source (Join-Path $nodeOut "Main.js")
+    }
+    Stop-OnFailure "mvu (the shared cases under Node)"
 }
 
 Write-Host "`nEvery stage that ran passed." -ForegroundColor Green
