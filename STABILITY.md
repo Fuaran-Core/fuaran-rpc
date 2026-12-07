@@ -10,7 +10,8 @@ The public surface of `Fuaran.RPC` is every public type and module of the packag
 `Category`, `CallError` (the type and the module), `Envelope`, `Negotiation`, `DocumentFault`, `ContractDocument` (the
 type and the module), `MethodDescriptor` (the type and the module), `Arguments`, `Request`, `Reply`, and the binding
 seam: `ResultBinding`, `MethodBinding`, `Call`, `ReadCall`, `DispatchEntry` and `MethodRegistration` (each the type
-and the module).
+and the module); and, for the binary profile, `CborItem`, `Cbor`, `Utf8`, `Encoding` (the type and the module) and
+`BinaryCodec` (the type and the module).
 
 The public surface of `Fuaran.RPC.Generator` is what a build depends on: the command line of `fuaran-rpc`, its exit
 codes, the names of the refusals, the names of the files it writes, and every name in those files that code written
@@ -18,9 +19,10 @@ against them uses (the modules, members and types of `Contract.fs`, and the expo
 generated file is not surface beyond that: a build that holds committed output with `--check` regenerates it when it
 takes a new version of the tool.
 
-The public surface of `Fuaran.RPC.Client` is the record `Client` and the module `Client`. The public surface of
-`Fuaran.RPC.Server` is the records `ServerRequest`, `ServerReply`, `Admission` and `ServerHost`, the union
-`RegistrationFault`, the type `ServerTable` (whose representation is private), and the module `Server`. What either
+The public surface of `Fuaran.RPC.Client` is the records `Client`, `BinaryHttpRequest` and `BinaryHttpResponse`, the
+abbreviation `BinaryEgress` and the module `Client`. The public surface of `Fuaran.RPC.Server` is the records
+`ServerRequest`, `ServerReply`, `BinaryServerReply`, `Admission` and `ServerHost`, the union `RegistrationFault`, the
+type `ServerTable` (whose representation is private), and the module `Server`. What either
 sends or answers on the wire is surface too, under the rule for readers and writers below.
 
 The public surface of `Fuaran.RPC.MVU` is the type `Session` (whose representation is private) and the modules
@@ -30,10 +32,11 @@ module `BatchSender`; the type `ReadCache`; the module `MethodKind`; the union `
 are surface too: a host's stored grants and a server's records name them.
 
 - **A new case of a closed union** (`CallError`, `RefusalReason`, `DecodeSubject`, `Category`, `DocumentFault`,
-  `ResultBinding`, `RegistrationFault`, `PerformerReport`) breaks every exhaustive match over it, and **a new field
-  of a record** (`ContractDocument`, `MethodDescriptor`, `MethodBinding`, `Call`, `ReadCall`, `DispatchEntry`,
-  `MethodRegistration`, `Client`, `ServerRequest`, `ServerReply`, `Admission`, `ServerHost`, `BatchElement`,
-  `BatchSender`, `PerformerOptions`) breaks every construction of it. Both are breaking, though both are additions, and move the minor version while this repository
+  `ResultBinding`, `CborItem`, `Encoding`, `RegistrationFault`, `PerformerReport`) breaks every exhaustive match over
+  it, and **a new field of a record** (`ContractDocument`, `MethodDescriptor`, `MethodBinding`, `Call`, `ReadCall`,
+  `DispatchEntry`, `MethodRegistration`, `BinaryCodec`, `Client`, `BinaryHttpRequest`, `BinaryHttpResponse`,
+  `ServerRequest`, `ServerReply`, `BinaryServerReply`, `Admission`, `ServerHost`, `BatchElement`, `BatchSender`,
+  `PerformerOptions`) breaks every construction of it. Both are breaking, though both are additions, and move the minor version while this repository
   is on 0.x. A new field of a seam record also breaks every file an earlier generator wrote, so it is taken together
   with the generator that writes it.
 - **A generated name that is renamed or removed, a refusal that is renamed, or an exit code that changes meaning** is
@@ -98,6 +101,28 @@ slot stays a draft until the tag is pushed:
   name `NameTaken`: one with a contract named as another contract's name followed by `Call`, `Reply`, `Query` or
   `Effects`, and one with two methods of a contract whose ids differ only in the case of the first letter, or as
   `_x` differs from `M_x`. No version of the generator was released without that refusal.
+
+Added to the draft by fuaran-core#776, additively, which requests the release of 0.1.0 for all five packages again;
+the slot stays a draft until the tag is pushed. The specification pin moves to the Fuaran.RPC specification 0.2.0,
+whose change is the binary profile (its section 10), an addition a 0.1.0 caller and server are unchanged by:
+
+- In `Fuaran.RPC`: `CborItem` and `Cbor.MaxDepth`, `.read` and `.write`, the items of the profile and their one
+  spelling (D25); `Request.ofBinary`, `.toBinary`, `.readBinary`, `.writeBinary`, `.textOfBinary` and `.binaryOfText`,
+  and the same six on `Reply` (D25, D26); `Encoding` with `Encoding.mediaType`, and `Negotiation.encoding`, checks 3
+  and 4 of a request as one function (D27); `MethodBinding.writeBinaryArguments`, `.readBinaryArguments`,
+  `.writeBinaryResult` and `.readBinaryResult`, and `BinaryCodec` with `BinaryCodec.ofBinding` (D28); and `Utf8.decode`,
+  the strict UTF-8 reader the server core held privately, now here and public because the binary reader needs it
+  (D29).
+- In `Fuaran.RPC.Generator`: `Contract.fs` gains, per contract, the module `<Contract>.Binary` with a `BinaryCodec`
+  per method of shape `call`, beside the existing names (D28). No name changed, and no other file changed.
+- In `Fuaran.RPC.Client`: `BinaryHttpRequest`, `BinaryHttpResponse`, `BinaryEgress`, and `Client.binaryRequest`,
+  `.readBinary` and `.sendBinary` (D27). `Client.send` sends what it sent.
+- In `Fuaran.RPC.Server`: `BinaryServerReply` and `Server.serveBinary` (D27). `Server.serve` answers what it
+  answered: a request in the binary encoding is refused at check 3 with status 415, as before.
+- `Fuaran.RPC.MVU` is unchanged: its sender sends through `Client.send`, in JSON.
+
+No decode theorem is instantiated for the binary reader, and the repository gains no proof stage: D30 says what was
+found and what the reader does instead.
 
 Dependencies of `Fuaran.RPC`: FSharp.Core, `Fuaran.Core.Wire`, `Fuaran.Core.Idl`, `Fuaran.Core.Function` and
 `Fuaran.Core.Text` (D1, D7). `Fuaran.RPC.Generator` is a tool package: it carries its closure and declares no

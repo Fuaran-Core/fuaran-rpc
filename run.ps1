@@ -24,8 +24,8 @@
       4. format    fantomas --check over src/ and tests/. The goldens under tests/goldens/ are generated, and are
                    held to the generator's bytes by stage 8, not formatted.
       5. build     dotnet build Fuaran.RPC.slnx.
-      6. tests     the library packed to artifacts/pack/, then the Expecto suite: every core-profile vector of the
-                   corpus for the caller and server roles, the count held to the manifest's, the harness shown to fail
+      6. tests     the library packed to artifacts/pack/, then the Expecto suite: every vector of the core and the
+                   binary profiles for the caller and server roles, each count held to the manifest's, the harness shown to fail
                    on changed vectors, the runtime's own cases, and the package cases, which read the nupkg just packed
                    (its dependency set, its fable/ sources).
       7. fable     the shared cases under Fable: tests/Fuaran.RPC.Tests/Node transpiled with the repository's `fable`
@@ -42,8 +42,9 @@
                    tests/Fuaran.RPC.Generator.Tests/ts/package-lock.json pins (installed by `npm ci`, the stage's one
                    use of the network), then run under Node against a fake HTTP function.
       9. conformance the client (src/Fuaran.RPC.Client) and the server core (src/Fuaran.RPC.Server), packed to
-                   artifacts/pack/; then tests/Fuaran.RPC.Conformance.Tests: the client against every core-profile
-                   vector of the caller role and the server core against every one of the server role, each count
+                   artifacts/pack/; then tests/Fuaran.RPC.Conformance.Tests: the client against every vector of the
+                   core and the binary profiles for the caller role and the server core against every one of the
+                   server role, each count
                    held to the manifest's and an absent corpus a failure; each on its own (the client over a
                    scripted transport, the server core over the generated entries of the sample contract); the two
                    against each other in process; and the package cases, which read the two nupkg files just packed.

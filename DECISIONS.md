@@ -545,3 +545,151 @@ lists; any other is dropped and reported (`ReplyRefused`). The generated lines c
 check guards an interpreter written by hand and a generator defect. The check is the performer's because the
 runtime records the list on the kind and does not enforce it; were it to, this check would be redundant and would
 stay harmless.
+
+## D25 — The binary profile has one strict reader and one writer of items, and a binary document is judged by the reader that judges the JSON one (2026-12-07, fuaran-core#776)
+
+**Decided.** The runtime gains `CborItem`, the seven kinds of item section 10.2 of the specification admits
+(unsigned and negative integers, a float, a text string, a byte string, a bool, an array and a map keyed by text),
+with `Cbor.read` and `Cbor.write`. The writer writes the one spelling of an item: the shortest head, a definite
+length, the shortest float of 16, 32 or 64 bits that holds the value, one NaN, no negative zero, a map's entries in
+the bytewise order of their encoded keys. The reader refuses every other spelling, a tag, a null, an indefinite
+length, a key that is not text or is repeated, bytes after the item and nesting past `Cbor.MaxDepth`, with the code
+and at the path section 10.2 gives. There is no lenient reader: a second spelling of a value would be a second
+content for one meaning.
+
+A binary document is not decoded at the method's types. It is lowered, guided by the declared type, to the wire
+value whose canonical text it stands for (`Request.ofBinary`, `Reply.ofBinary`), and that value is judged by
+`Request.ofJson` or `Reply.ofJson`, over `Fuaran.Core.Idl`'s strict decoder: the reader that judges the text. The
+lowering refuses only what it must know to go on (an item of another kind than the type takes, a member or a union
+tag the declaration does not name, an integer the type's text cannot spell), with the code and path section 4 gives
+that fault; a missing member, a constraint, a default and every other judgement are the decoder's. Writing is the
+reverse: the admitted value's wire form is raised to an item (`Request.toBinary`, `Reply.toBinary`).
+
+**Considered: a typed decoder over items, beside the one over text.** Two judges of one contract must agree on every
+value and every fault for as long as both exist, and nothing but a differential would hold them to it. With one
+judge the agreement is a property of the construction, and the corpus's pairs test the lowering alone.
+
+**Cost.** A binary document passes through a wire value on its way to the host's types, as a JSON document does.
+The profile saves bytes on the wire and the parse of text; it does not remove the wire value.
+
+## D26 — The server core and the client cross to text at the seam they already have; the typed codec does not (2026-12-07, fuaran-core#776)
+
+**Decided.** A dispatch entry reads canonical text (`DispatchEntry.Read`) and a call holds canonical text
+(`Call.Body`, `Call.Read`). The server core and the client keep both: a binary request is turned into the canonical
+text it is the image of (`Request.textOfBinary`) and handed to the entry, and a result's text is turned into its
+binary document (`Reply.binaryOfText`) on the way out; the client does the same in the other direction
+(`Request.binaryOfText`, `Reply.textOfBinary`). A generated file written before this change serves and sends the
+profile without being regenerated.
+
+`BinaryCodec`, which a generator writes beside each binding, goes between the host's value and the bytes through
+the wire value alone: no text is written or read. It is what a host uses when it holds bytes and wants a value, and
+what a later seam would be built from.
+
+**Considered: a bytes field on `DispatchEntry` and on `Call`.** A new field of a seam record breaks every
+construction of it and every file an earlier generator wrote (STABILITY), and would have made the profile a breaking
+change to adopt for a host that does not ask for it. The cost of not doing it is that a binary request is read twice
+on a server: once from bytes to text, once from that text. Should that cost matter, the seam gains the field in a
+version that says so, with the generator that writes it.
+
+## D27 — A request asks for the profile by its media type; `Server.serveBinary` and `Client.sendBinary` stand beside the functions that do not ask (2026-12-07, fuaran-core#776)
+
+**Decided.** `Negotiation.encoding` is checks 3 and 4 of section 5.6 as section 10.5 extends them, as one function
+of whether the server serves the profile and of the request's `Content-Type` and `Accept` fields: the encoding the
+request is in, or status 415 or 406. It replaces the server core's private reading of the two fields, so the checks
+have one implementation.
+
+`Server.serveBinary` serves the profile and answers a `BinaryServerReply`, whose body is bytes. A request in JSON is
+answered exactly as `Server.serve` answers it; a request in the binary encoding is read from its binary document
+and, when the method ran and answers a value, answered in one. Every failure is the error envelope in JSON.
+`Server.serve` is unchanged in signature and in what it answers: it does not serve the profile, so a binary request
+is refused at check 3 with status 415 before anything runs. A host that changes nothing serves what it served.
+
+`Client.sendBinary` sends a call in the binary encoding, negotiating versions and retrying as `Client.send` does.
+It takes a `BinaryEgress`, a function from a request with a byte body to a response with one, because the transport
+`Fuaran.Transport` 0.1.1 provides carries text bodies in both directions. When the answer is `rejected`, category
+`user`, with status 415, the server does not serve the profile and ran nothing (the specification reserves that
+status to check 3), so the call is sent once more in JSON by `Client.send`, whatever the method declares about
+idempotency. A caller that calls `Client.send` sends what it sent.
+
+**Considered: one `serve` that answers bytes.** `ServerReply.Body` is text, and changing it breaks every host's
+adapter; a second function and a second reply record are additions.
+
+**Considered: the client remembering that a server does not serve the profile.** A client keeps nothing between
+calls (D17). A caller that learns it from one outcome calls `Client.send` from then on; one that does not pays one
+refused request per call.
+
+**Not done.** `Fuaran.RPC.MVU`'s sender still sends through `Client.send`. A sender over `Client.sendBinary` is a
+few lines for a host that has a byte egress, and is not provided until the transport carries bytes.
+
+## D28 — The generator writes a binary codec per call by binding the runtime's, and emits no second codec (2026-12-07, fuaran-core#776)
+
+**Decided.** `Contract.fs` gains, per contract, the module `<Contract>.Binary`: for each method of shape `call`, a
+`BinaryCodec` at the method's argument and result types, built from the method's binding
+(`BinaryCodec.ofBinding Methods.<method>`). The generated line is the typing; the encoding is the runtime's, driven
+by the declaration the document holds. No other generated file changes, and the manifest's projections are the same.
+
+**Considered: emitting an encoder and a decoder per type, as `Types.fs` and `Codec.fs` are emitted.** Those two
+files are what `Fuaran.Core.Idl.Codegen` emits, and it emits none for this encoding; writing them here would be the
+second judge D25 declines, in generated form, and would need its own differential against the first.
+
+**The TypeScript client is unchanged.** It sends and reads JSON. It is not a conformance claim (D12), and a binary
+path in it would be a second reader in a second language with no corpus harness behind it.
+
+## D29 — The strict UTF-8 reader moves from the server core to the runtime, and is public (2026-12-07, fuaran-core#776)
+
+**Decided.** `Utf8.decode` was an internal module of `Fuaran.RPC.Server`, where it reads a request's body. The
+binary reader needs the same judgement of a text string's bytes on both hosts, and lives in the runtime, which the
+server depends on and which cannot depend on the server. The file moved; there is one copy. It is public because the
+server and the client, in their own assemblies and compiled from source under Fable, call it.
+
+## D30 — No decode theorem is instantiated for the binary reader; the reader lowers into the decoder that has them (2026-12-07, fuaran-core#776)
+
+**Found.** The plan for this profile was to instantiate, over a binary carrier, the decode theorems `Fuaran.Core`
+proves for its decode layer, and to prove nothing by hand. Two facts about what `Fuaran.Core` 0.47.1 publishes
+prevent it:
+
+- The proof kit of that release (the asset `proofs-kit-0.47.1.tar`, SHA-256
+  `f0c13381a3934def05613220441262aaa9681fb76f69977a441c81bbe2748584`) does not hold the decode layer's model. There
+  is no module in it to instantiate.
+- The carrier-generic form of the decode layer in `Fuaran.Core.Wire` 0.47.1 is internal to that assembly. A decoder
+  over another carrier cannot be built from it by a consumer.
+
+**Decided.** Nothing is proved here, and no proof stage is added: a stage with nothing to check would read as
+evidence. `global.json` is unchanged; the stricter SDK pin a proof-oracle project needs is not taken, because there
+is no such project.
+
+The design follows from the finding (D25). The binary reader does not decode at types: it produces a wire value,
+and the decoder those theorems are about judges it. What no theorem covers is `Cbor.read`, `Cbor.write` and the
+lowering between an item and a wire value. They are held by the specification's corpus: every vector of the family
+`binary`, each round trip a pair that the harness crosses both ways against the canonical text, on .NET and under
+Fable; and by the reference reader and writer of the specification repository, which were written independently and
+agree with this one on every vector.
+
+**What would change it.** A release of `Fuaran.Core` whose proof kit carries the decode layer's model and whose
+decode layer can be instantiated over a carrier a consumer supplies. The theorems would then be instantiated for
+the item reader, and this entry amended.
+
+## D31 — The binary encoding is for transport: no identity is computed over its bytes (2026-12-07, fuaran-core#776)
+
+**Decided.** The contract identity is the SHA-256 of the contract document's canonical text, and a call's content
+address is over the canonical text of its arguments, as before. The binary profile encodes two documents for the
+wire and is never hashed: section 10.1 of the specification says so. A test sends one call in each encoding and
+shows that the host's admission is handed the same contract identity, and arguments whose canonical text has the
+same SHA-256.
+
+A float is always a float item and an integer type always an integer item (section 10.3): the type decides the
+item, so the lowering needs no guess. A deterministic encoding used as the pre-image of an identity would need a
+ruling of its own on numbers and on what is hashed; the specification has not made one, and this implementation
+does not anticipate it.
+
+## D32 — The corpus harness gains a binary subject per role; the pin moves to the specification 0.2.0 and the version stays 0.1.0 (2026-12-07, fuaran-core#776)
+
+**Decided.** The harness of D18 runs a second record beside `Subject`: `BinarySubject`, the directions a role
+performs in the binary encoding (write a request, read one, write a reply, read one, and answer which encoding a
+request asks for). The runtime, the client and the server core each supply one. A vector of the family `binary` is
+run by the subject of its role: a round trip is crossed both ways against its paired JSON text, whose digest the
+manifest records, and a refusal is held to its code and path. The vector `negotiation/encoding` is run through a
+served request. A subject that lacks a direction its role needs fails the count, as before.
+
+`<FuaranRpcSpecificationCommit>` moves to the commit that holds the specification 0.2.0, in this change. The
+`<Version>` stays 0.1.0: the slot is an untagged draft, and everything this change adds is an addition (STABILITY).

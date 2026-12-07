@@ -27,6 +27,13 @@ Apache-2.0. See `LICENSE` and `NOTICE`.
   `ReadCall` (what a server's table holds for a method, and a call it has read and not yet run), and
   `MethodRegistration` (a method in `Fuaran.Core.Function`'s capability registry, with the authority it declares).
   They are values and pure functions: nothing here sends or serves.
+- The binary profile (section 10 of the specification): `Cbor.read` and `Cbor.write`, a strict reader and the one
+  writer of deterministic CBOR items (`CborItem`); `Request.readBinary`, `.writeBinary`, `.textOfBinary` and
+  `.binaryOfText`, and the same four on `Reply`, which read and write the two documents the profile encodes;
+  `Negotiation.encoding`, which answers the encoding a request asks for from its `Content-Type` and `Accept`; and
+  `BinaryCodec`, a method's two binary documents at the host's types. A binary document is the image of the JSON
+  one: it is judged by the reader that judges the text, so a value has one meaning and a fault one refusal, at the
+  same path, in both encodings. The contract document, its identity and the error envelope stay JSON.
 
 ```fsharp
 open Fuaran.RPC
@@ -56,7 +63,7 @@ writes, from the one document:
 | Files | What they are |
 |---|---|
 | `Types.fs`, `Codec.fs` | The document's types and a record per method for its arguments and for its result, with the encoder and strict decoder of each, as `Fuaran.Core.Idl.Codegen` emits them. |
-| `Contract.fs` | The document's canonical text and identity; per method a `MethodBinding`; per method of shape `call` a client proxy member (`<Contract>.Calls.<method>`, answering a `Call`) and a slot in the record a host implements (`<Contract>.Server`), with `<Contract>.entries` building the dispatch entries from it; and `<Contract>.registrations`, every method's registration in the capability registry, carrying the declared result, the effect class and the declared authority. |
+| `Contract.fs` | The document's canonical text and identity; per method a `MethodBinding`; per method of shape `call` a client proxy member (`<Contract>.Calls.<method>`, answering a `Call`), its binary codec (`<Contract>.Binary.<method>`, a `BinaryCodec`) and a slot in the record a host implements (`<Contract>.Server`), with `<Contract>.entries` building the dispatch entries from it; and `<Contract>.registrations`, every method's registration in the capability registry, carrying the declared result, the effect class and the declared authority. |
 | `Effects.fs` | Each contract's calls as effects of a `Fuaran.MVU` application: per contract a call type, a reply type, a query type for the methods that declare a cache lifetime, and `<Contract>Effects`, with the kinds to register, the projection from any reply to its `CallError`, and the two lines an interpreter writes. It compiles against `Fuaran.RPC.MVU`; a build that does not use it leaves the file out. |
 | `client.ts`, `codec.js`, `codec.d.ts` | A TypeScript client: the types of each method's arguments and result, a member per method of shape `call` that builds the call, and `send`, which sends one through an HTTP function the caller supplies. |
 | `contract.json`, `capabilities.json`, `schema.json`, `arguments.schema.json` | The evidence as documents: the canonical text whose SHA-256 is the contract identity, the capability each method projects to, and the JSON Schema of the declarations and of each method's arguments. |
@@ -77,6 +84,7 @@ method whose own answer is "a value, or my own error" answers `CallError.Decline
   their declared types through the codec `Fuaran.Core.Idl.Codegen` emits, and it is more lenient than the
   specification in what it reads: a member a result's type does not declare is ignored where section 3.5 refuses it,
   and `JSON.parse` reads a repeated member and an integer past 2^53. The generated file says so where it happens.
+  It sends and reads JSON only: it does not ask for the binary profile.
 
 **`Fuaran.RPC.Client`** sends a call. A caller builds a `Client` over the transport it supplies (an
 `IHttpTransport` from `Fuaran.Transport`) and passes it to every send; the client keeps nothing between calls:
@@ -94,6 +102,16 @@ under the version negotiation chooses, never a third time. It sends a call again
 `transport`, or `cancelled` by the server) only for a method declared `idempotent`, under the transport's retry
 policy, backoff and deadline; any other method is sent once, and a known outcome is never retried.
 
+`Client.sendBinary` sends the same call in the binary encoding. The transport of `Fuaran.Transport` carries text
+bodies, so the bytes go through a function the caller supplies (`BinaryEgress`, from a `BinaryHttpRequest` to a
+`BinaryHttpResponse`); versions and retries are as above. A server that does not serve the profile answers status
+415 before it runs anything, and the call is then sent once more in JSON. A caller that never calls `sendBinary`
+sends what it sent before.
+
+```fsharp
+let! outcome = Client.sendBinary myByteSend client (Shop.Contracts.Catalogue.Calls.get { Id = "i-1" })
+```
+
 **`Fuaran.RPC.Server`** is the server core, with no web framework in it. A table is built from dispatch entries,
 and refuses a method that declares no authority, a method that is not a call and a duplicate route; `Server.serve`
 takes a request as data and answers a reply as data, running the specification's checks in their order (the route,
@@ -109,8 +127,15 @@ let! reply = Server.serve host table principal { Method = "POST"; Route = route;
 ```
 
 The host's HTTP adapter turns its framework's request into a `ServerRequest` (the route below where the methods are
-mounted, header values with the white space around them removed) and writes the `ServerReply` back. Both packages
-run on .NET and under Fable.
+mounted, header values with the white space around them removed) and writes the `ServerReply` back.
+
+`Server.serveBinary` is the same function for a host that serves the binary profile: it takes the same request and
+answers a `BinaryServerReply`, whose body is bytes. A request that asks in JSON is answered exactly as `Server.serve`
+answers it; one whose `Content-Type` is `application/cbor` is read from its binary document and, when the method
+ran, answered in one. Every failure is the error envelope in JSON. `Server.serve` does not serve the profile, and
+answers such a request with status 415 before it runs anything, as it did before the profile existed.
+
+Both packages run on .NET and under Fable.
 
 **`Fuaran.RPC.MVU`** makes a contract's calls effects of a [`Fuaran.MVU`](https://www.nuget.org/packages/Fuaran.MVU)
 application. The generator writes the types (`Effects.fs`, above); this package holds the performer behind them. An
@@ -192,9 +217,10 @@ git clone https://github.com/Fuaran-Core/fuaran-rpc-specification ../Fuaran-RPC-
 git -C ../Fuaran-RPC-Specification checkout <the pinned commit>
 ```
 
-or anywhere else, named by the `FUARAN_RPC_SPEC` variable. The suites run every vector of the core profile for the
-caller and the server roles, through the runtime and through the client and the server core, and fail when the corpus
-is absent: they never skip. The generator stage installs one
+or anywhere else, named by the `FUARAN_RPC_SPEC` variable. The suites run every vector of the core and the binary
+profiles for the caller and the server roles, through the runtime and through the client and the server core, and
+fail when the corpus is absent: they never skip. A binary vector is a pair, the bytes and the JSON text they are the
+image of, and the harness crosses each pair both ways. The generator stage installs one
 npm package, the TypeScript compiler, at the version and integrity hash
 `tests/Fuaran.RPC.Generator.Tests/ts/package-lock.json` records; that install is the stage's only use of the network.
 

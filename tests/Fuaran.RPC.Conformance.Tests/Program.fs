@@ -24,6 +24,8 @@ let private tests =
     testList "Fuaran.RPC.Conformance" [
         ofCases "Client corpus" (Corpus.casesFor host [ "caller", Subjects.client ])
         ofCases "Server corpus" (Corpus.casesFor host [ "server", Subjects.server ])
+        ofCases "Client corpus, binary profile" (Corpus.binaryCasesFor host [ "caller", Subjects.binaryClient ])
+        ofCases "Server corpus, binary profile" (Corpus.binaryCasesFor host [ "server", Subjects.binaryServer ])
         ofCases "Client" ClientTests.cases
         ofCases "Server" ServerTests.cases
         ofCases "End to end" (EndToEndTests.cases host)

@@ -6,8 +6,10 @@ namespace Fuaran.RPC
 /// Bytes read as UTF-8 that refuses a malformed sequence (specification section 2.1), written out so that .NET and
 /// Fable read the same bytes the same way: an overlong form, an encoded surrogate, a code point past U+10FFFF, a
 /// stray continuation byte and a sequence cut short are all refused. A byte order mark is kept, as the character it is,
-/// for the reader to refuse (section 2.6).
-module internal Utf8 =
+/// for the reader to refuse (section 2.6). A server reads a request's body with it, and the binary reader a text
+/// string (section 10.2).
+[<RequireQualifiedAccess>]
+module Utf8 =
 
     let private continuation (b: byte) = b &&& 0xC0uy = 0x80uy
 

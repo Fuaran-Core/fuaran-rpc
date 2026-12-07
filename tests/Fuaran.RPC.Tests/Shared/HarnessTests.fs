@@ -38,7 +38,7 @@ let private failuresOf (host: Host) (id: string) : string list =
     | Error why -> [ why ]
     | Ok c ->
         match vectors c |> List.tryFind (fun v -> v.Id = id) with
-        | Some v -> (run (runtime host) c v).Failures
+        | Some v -> (run (runtime host) runtimeBinary c v).Failures
         | None -> [ $"no vector {id}" ]
 
 let cases (host: Host) : Case list = [
@@ -75,6 +75,41 @@ let cases (host: Host) : Case list = [
             failuresOf (changed host "reply/count.json" (Hash.utf8Bytes "3 ") false) "reply/count"
 
         expect "the digest went unchecked" (failures |> List.exists (fun f -> f.Contains "digest"))
+
+    case "the harness fails on a binary vector whose bytes changed, digest and all"
+    <| fun expect ->
+        let failures =
+            failuresOf (changed host "binary/result-count.cbor" [| 0x04uy |] true) "binary/result-count"
+
+        expect "the changed copy of binary/result-count passed" (not (List.isEmpty failures))
+
+        expect
+            "the changed copy failed only on its digest"
+            (failures |> List.exists (fun f -> not (f.Contains "digest")))
+
+    case "the harness fails on a binary vector whose paired text changed, digest and all"
+    <| fun expect ->
+        let failures =
+            failuresOf (changed host "binary/result-count.json" (Hash.utf8Bytes "4") true) "binary/result-count"
+
+        expect
+            "the changed pair of binary/result-count passed"
+            (failures |> List.exists (fun f -> f.Contains "paired text"))
+
+    case "the harness fails on a binary vector in a second spelling of the same value"
+    <| fun expect ->
+        // The integer three in a following byte: the value the vector states, in bytes no writer writes.
+        let failures =
+            failuresOf (changed host "binary/result-count.cbor" [| 0x18uy; 0x03uy |] true) "binary/result-count"
+
+        expect "a second spelling of binary/result-count passed" (not (List.isEmpty failures))
+
+    case "a subject that performs nothing in the binary encoding runs no vector, and the count fails"
+    <| fun expect ->
+        let idle = binaryCasesFor host [ "server", noBinarySubject ]
+        expect "there are no cases" (not idle.IsEmpty)
+        expect "the count passed with nothing run" (idle |> List.exists (fun c -> not (c.Run().IsEmpty)))
+        expect "the count case passed" (not (idle.Head.Run().IsEmpty))
 
     case "with no corpus, the suite fails and names both places it looks"
     <| fun expect ->

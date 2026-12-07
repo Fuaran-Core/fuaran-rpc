@@ -26,7 +26,7 @@
          whose corpus this repository certifies against: the one place the pin is written. The publish workflow checks
          that commit out beside this repository, and run.ps1 refuses a specification checkout at any other commit
          (DECISIONS.md D3). Moving the pin is the change that adopts a new text or corpus. -->
-    <FuaranRpcSpecificationCommit>a7bab6fa97825e303a0b1abef4e4fc3ddecb03e4</FuaranRpcSpecificationCommit>
+    <FuaranRpcSpecificationCommit>158f29b9a97f2db1339a9d70a35f0f5580c28ddc</FuaranRpcSpecificationCommit>
   </PropertyGroup>
   <!-- Fable source distribution: a packable project ships its source and project file under fable/ in the package, so
        a Fable-compiled consumer compiles the package from source beside the lib/ assembly. -->

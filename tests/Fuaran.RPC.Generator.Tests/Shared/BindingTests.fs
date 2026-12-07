@@ -84,6 +84,14 @@ let private names (methods: MethodDescriptor list) : string list =
 
 let private declared = ContractDocument.methods Declaration.document
 
+/// Bytes as lowercase hexadecimal, so that a difference prints as what it is on both hosts.
+let private hex (bytes: byte[]) : string =
+    bytes
+    |> Array.map (fun b ->
+        "0123456789abcdef".[int b >>> 4].ToString()
+        + "0123456789abcdef".[int b &&& 15].ToString())
+    |> String.concat ""
+
 let cases: Case list = [
     case "the generated declaration reads to the document it names"
     <| fun expect ->
@@ -175,6 +183,130 @@ let cases: Case list = [
             "a method that answers nothing succeeds with no body"
             (Ok())
             ((Inventory.Calls.put { Line = line; Note = None }).Read None)
+
+    case "a generated binary codec writes the image of the call's text, and reads it back"
+    <| fun expect ->
+        equal
+            expect
+            "a method with no argument sends the empty map"
+            (Ok "a0")
+            (Inventory.Binary.count.EncodeArguments() |> Result.map hex)
+
+        equal
+            expect
+            "a bare scalar"
+            (Ok(Some "07"))
+            (Inventory.Binary.count.EncodeResult 7 |> Result.map (Option.map hex))
+
+        equal
+            expect
+            "get, one entry by name"
+            (Ok "a163736b7563412d31")
+            (Inventory.Binary.get.EncodeArguments { Sku = "A-1" } |> Result.map hex)
+
+        let page: Types.InventoryFindArguments = {
+            Filter = Types.Filter.ByStatus Types.Status.Held
+            Limit = 50
+            After = Some "A-1"
+        }
+
+        match (Inventory.Calls.find page).Body, Inventory.Binary.find.EncodeArguments page with
+        | Ok text, Ok bytes ->
+            equal
+                expect
+                "find, against the runtime's image of the call's text"
+                (Request.binaryOfText Inventory.Binary.find.Method text |> Result.map hex)
+                (Ok(hex bytes))
+
+            equal
+                expect
+                "find, read back at the host's types"
+                (Ok page)
+                (Inventory.Binary.find.DecodeArguments bytes |> Result.map snd)
+        | text, bytes -> expect $"find was not written: {text}, {bytes}" false
+
+        match Inventory.Binary.get.EncodeResult line with
+        | Ok(Some bytes) ->
+            equal
+                expect
+                "a stock line, against the runtime's image of the reply's text"
+                (Reply.binaryOfText Inventory.Binary.get.Method lineText |> Result.map hex)
+                (Ok(hex bytes))
+
+            equal expect "a stock line, read back" (Ok line) (Inventory.Binary.get.DecodeResult(Some bytes))
+        | other -> expect $"a stock line was not written: {other}" false
+
+        let held: Types.Reservation = {
+            Reference = "R-1"
+            Sku = "A-1"
+            Quantity = 2
+            HeldUntil = heldUntil
+        }
+
+        equal
+            expect
+            "an integer past 32 bits, written and read back"
+            (Ok held)
+            (match Inventory.Binary.reserve.EncodeResult held with
+             | Ok body -> Inventory.Binary.reserve.DecodeResult body
+             | Error reason -> failwith reason)
+
+        equal
+            expect
+            "a method that answers nothing has no body to write"
+            (Ok None)
+            (Inventory.Binary.put.EncodeResult() |> Result.map (Option.map hex))
+
+        equal expect "and none to read" (Ok()) (Inventory.Binary.put.DecodeResult None)
+
+    case "a generated binary codec refuses what the text codec refuses, with the same refusal"
+    <| fun expect ->
+        let get = Inventory.Binary.get
+
+        let missing =
+            match Request.ofJson get.Method (JObj []) with
+            | Error refusal -> refusal
+            | Ok _ -> failwith "the runtime admits a call with no stock code, so this case shows nothing"
+
+        equal expect "a required argument left out" (Error missing) (get.DecodeArguments [| 0xA0uy |] |> Result.map snd)
+
+        let constrained =
+            match Request.ofJson get.Method (JObj [ "sku", JStr "" ]) with
+            | Error refusal -> refusal
+            | Ok _ -> failwith "the runtime admits an empty stock code, so this case shows nothing"
+
+        equal expect "a constraint, refused unsent" (Error constrained) (get.EncodeArguments { Sku = "" })
+
+        equal
+            expect
+            "a constraint, refused when read"
+            (Error constrained)
+            (get.DecodeArguments [| 0xA1uy; 0x63uy; 0x73uy; 0x6Buy; 0x75uy; 0x60uy |]
+             |> Result.map snd)
+
+        match get.DecodeArguments [| 0xA1uy; 0x63uy; 0x73uy; 0x6Buy; 0x75uy; 0x01uy |] with
+        | Error refusal ->
+            equal
+                expect
+                "an integer where text is declared"
+                (DecodeCode.WrongKind, [ PathSegment.Key "sku" ])
+                (refusal.Code, refusal.Path)
+        | Ok read -> expect $"an integer was read as a stock code: {read}" false
+
+        match Inventory.Binary.count.DecodeArguments [| 0xA0uy; 0x00uy |] with
+        | Error refusal ->
+            equal expect "a byte after the item" (DecodeCode.InvalidJson, []) (refusal.Code, refusal.Path)
+        | Ok read -> expect $"bytes after the item were read: {read}" false
+
+        match get.DecodeResult None with
+        | Error refusal ->
+            equal expect "no body where a value is declared" (DecodeCode.InvalidJson, []) (refusal.Code, refusal.Path)
+        | Ok read -> expect $"no body was read as {read}" false
+
+        match Inventory.Binary.count.DecodeResult(Some [| 0x18uy; 0x07uy |]) with
+        | Error refusal ->
+            equal expect "a second spelling of a number" (DecodeCode.InvalidJson, []) (refusal.Code, refusal.Path)
+        | Ok read -> expect $"a number in a longer head was read as {read}" false
 
     case "a call served in process answers what the host's function answers"
     <| fun expect ->

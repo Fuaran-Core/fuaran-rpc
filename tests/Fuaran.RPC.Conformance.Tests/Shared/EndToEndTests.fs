@@ -4,8 +4,9 @@
 /// The client and the server core against each other, in process: the generated calls of the sample contract sent by
 /// `Client.send` through a transport that hands each request to `Server.serve` over the generated entries; and every
 /// request vector the client writes, read back by the server. Then the harness's own guards: a subject that lacks a
-/// direction its role needs fails the count, and so does an absent corpus. Host-neutral: the Node runner compiles it
-/// too.
+/// direction its role needs fails the count, and so does an absent corpus. The same calls are then sent in the binary
+/// encoding (specification section 10): to a server that serves the profile, and to one that does not, which the
+/// client falls back from. Host-neutral: the Node runner compiles it too.
 module Fuaran.RPC.Conformance.Tests.EndToEndTests
 
 open Fuaran.Core
@@ -46,6 +47,72 @@ let private inProcess (principal: Principal) : IHttpTransport =
 
 let private call (principal: Principal) (c: Call<'R>) : Result<'R, CallError> =
     now (Client.send (Client.create Base (inProcess principal)) c)
+
+/// What crossed in one exchange of the binary profile: the request's `Content-Type`, and the reply's status and
+/// `Content-Type`.
+type private Crossed = {
+    Sent: string list
+    Status: int
+    Answered: string list
+}
+
+let private fieldOf (name: string) (headers: (string * string) list) : string list =
+    headers |> List.filter (fun (n, _) -> Headers.sameName n name) |> List.map snd
+
+/// An egress for bodies that are bytes, serving each request in process as `principal` through `serve`, and keeping
+/// what crossed.
+let private egress (serve: ServerRequest -> Async<BinaryServerReply>) (crossed: ResizeArray<Crossed>) : BinaryEgress =
+    fun request -> async {
+        let! reply =
+            serve {
+                Method = "POST"
+                Route = request.Url.Substring(Base.Length + 1)
+                Headers = request.Headers
+                Body = request.Body
+            }
+
+        crossed.Add {
+            Sent = fieldOf "Content-Type" request.Headers
+            Status = reply.Status
+            Answered = fieldOf "Content-Type" reply.Headers
+        }
+
+        return {
+            StatusCode = reply.Status
+            Headers = reply.Headers
+            Body = defaultArg reply.Body [||]
+        }
+    }
+
+/// A transport no call of the binary profile may reach when the server serves the profile.
+let private unreached: IHttpTransport =
+    HttpTransport.ofSend (fun _ -> failwith "a call in the binary encoding was sent as text")
+
+/// A call sent in the binary encoding to a server that serves the profile.
+let private binaryCall (crossed: ResizeArray<Crossed>) (principal: Principal) (c: Call<'R>) : Result<'R, CallError> =
+    now (Client.sendBinary (egress (Server.serveBinary host table principal) crossed) (Client.create Base unreached) c)
+
+/// The client's writer of a request in the binary encoding, with the server core reading back every request it
+/// writes.
+let private binaryPaired: BinarySubject =
+    let write = Option.get Subjects.binaryClient.WriteRequest
+    let readBack = Option.get Subjects.binaryServer.ReadRequest
+
+    {
+        Subjects.binaryClient with
+            WriteRequest =
+                Some(fun d schema arguments ->
+                    write d schema arguments
+                    |> Result.bind (fun sent ->
+                        match readBack d sent.Route sent.Headers sent.Body with
+                        | Error refusal ->
+                            Error $"the server refused what the client sent: {DecodeError.render refusal}"
+                        | Ok back ->
+                            if Request.write d back = Request.write d arguments then
+                                Ok sent
+                            else
+                                Error(sprintf "the server read %A from what the client sent" back)))
+    }
 
 /// The client's writer of a request, with the server core reading back every request it writes: what the client
 /// sent must read, at the server, to the arguments it was given.
@@ -154,11 +221,292 @@ let cases (host: Host) : Case list = [
             expect "the manifest lists no request the caller writes" (not written.IsEmpty)
 
             for v in written do
-                let r = run paired c v
+                let r = run paired noBinarySubject c v
                 expect $"{v.Id}: did not run" r.Ran
 
                 for f in r.Failures do
                     expect $"{v.Id}: {f}" false
+
+    case "every generated call of shape call, sent and served in the binary encoding"
+    <| fun expect ->
+        let crossed = ResizeArray<Crossed>()
+        let call principal c = binaryCall crossed principal c
+        let cbor = [ Encoding.mediaType Encoding.Binary ]
+
+        equal expect "count" (Ok 7) (call clerk (Inventory.Calls.count ()))
+
+        equal
+            expect
+            "find"
+            (Ok [ line ])
+            (call
+                clerk
+                (Inventory.Calls.find (
+                    {
+                        Filter = Types.Filter.All
+                        Limit = 25
+                        After = None
+                    }
+                    : Types.InventoryFindArguments
+                )))
+
+        equal expect "get" (Ok line) (call clerk (Inventory.Calls.get ({ Sku = "A-1" }: Types.InventoryGetArguments)))
+
+        equal
+            expect
+            "reserve"
+            (Ok {
+                Types.Reservation.Reference = "R-1 for clerk"
+                Types.Reservation.Sku = "A-1"
+                Types.Reservation.Quantity = 2
+                Types.Reservation.HeldUntil = heldUntil
+            })
+            (call clerk (Inventory.Calls.reserve ({ Sku = "A-1"; Quantity = 2 }: Types.InventoryReserveArguments)))
+
+        equal
+            expect
+            "every call that ran and answered a value crossed in the binary encoding, both ways"
+            (List.replicate 4 (cbor, 200, cbor))
+            [ for x in crossed -> x.Sent, x.Status, x.Answered ]
+
+        crossed.Clear()
+
+        equal
+            expect
+            "put, which answers nothing"
+            (Ok())
+            (call clerk (Inventory.Calls.put ({ Line = line; Note = Some "recount" }: Types.InventoryPutArguments)))
+
+        equal expect "a method that answers nothing is a 204 with no body" [ cbor, 204, [] ] [
+            for x in crossed -> x.Sent, x.Status, x.Answered
+        ]
+
+        crossed.Clear()
+
+        equal
+            expect
+            "get, a line the warehouse does not hold"
+            (Error(CallError.Rejected(Category.NotFound, "no such stock line")))
+            (call clerk (Inventory.Calls.get ({ Sku = "B-9" }: Types.InventoryGetArguments)))
+
+        equal
+            expect
+            "reserve, more than the warehouse holds"
+            (Error(CallError.Declined "only 3 on hand"))
+            (call clerk (Inventory.Calls.reserve ({ Sku = "A-1"; Quantity = 9 }: Types.InventoryReserveArguments)))
+
+        equal
+            expect
+            "reserve, by a principal who may only read"
+            (Error(CallError.Rejected(Category.Auth, "reader lacks stock.write")))
+            (call reader (Inventory.Calls.reserve ({ Sku = "A-1"; Quantity = 2 }: Types.InventoryReserveArguments)))
+
+        equal expect "a call that failed is answered in JSON, whatever the request's encoding" [
+            cbor, 404, [ Server.MediaType ]
+            cbor, 422, [ Server.MediaType ]
+            cbor, 403, [ Server.MediaType ]
+        ] [ for x in crossed -> x.Sent, x.Status, x.Answered ]
+
+    case "a server that does not serve the binary profile refuses before it runs, and the client sends again in JSON"
+    <| fun expect ->
+        let crossed = ResizeArray<Crossed>()
+        let ran = ref 0
+
+        let counting: Inventory.Server<string> = {
+            implementation with
+                reserve =
+                    fun caller arguments ->
+                        ran.Value <- ran.Value + 1
+                        implementation.reserve caller arguments
+        }
+
+        let counted =
+            match Server.register (Inventory.entries counting) with
+            | Ok table -> table
+            | Error faults -> failwith (sprintf "the generated entries do not register: %A" faults)
+
+        // A server of the core profile behind both egresses: bytes in, and its text reply as bytes out.
+        let core (request: ServerRequest) : Async<BinaryServerReply> = async {
+            let! reply = Server.serve Stock.host counted clerk request
+
+            return {
+                Status = reply.Status
+                Headers = reply.Headers
+                Body = reply.Body |> Option.map Hash.utf8Bytes
+            }
+        }
+
+        let text =
+            HttpTransport.ofSend (fun request -> async {
+                let! reply =
+                    core {
+                        Method = request.Method
+                        Route = request.Url.Substring(Base.Length + 1)
+                        Headers = request.Headers
+                        Body = Hash.utf8Bytes (defaultArg request.Body "")
+                    }
+
+                crossed.Add {
+                    Sent = fieldOf "Content-Type" request.Headers
+                    Status = reply.Status
+                    Answered = fieldOf "Content-Type" reply.Headers
+                }
+
+                return {
+                    StatusCode = reply.Status
+                    Headers = reply.Headers
+                    Body = reply.Body |> Option.bind Utf8.decode |> Option.defaultValue ""
+                }
+            })
+
+        // `reserve` is not declared idempotent: sending it again is safe only because the first request did not run.
+        let outcome =
+            now (
+                Client.sendBinary
+                    (egress core crossed)
+                    (Client.create Base text)
+                    (Inventory.Calls.reserve ({ Sku = "A-1"; Quantity = 2 }: Types.InventoryReserveArguments))
+            )
+
+        equal
+            expect
+            "the outcome"
+            (Ok {
+                Types.Reservation.Reference = "R-1 for clerk"
+                Types.Reservation.Sku = "A-1"
+                Types.Reservation.Quantity = 2
+                Types.Reservation.HeldUntil = heldUntil
+            })
+            outcome
+
+        equal expect "what crossed: the binary request refused at check 3, then the same call in JSON" [
+            [ Encoding.mediaType Encoding.Binary ], 415, [ Server.MediaType ]
+            [ Server.MediaType ], 200, [ Server.MediaType ]
+        ] [ for x in crossed -> x.Sent, x.Status, x.Answered ]
+
+        equal expect "the method ran once" 1 ran.Value
+
+    case "a call has one content address and its contract one identity, whichever encoding it crosses in"
+    <| fun expect ->
+        // What a host's admission is handed, as the canonical text of the arguments and the document's identity.
+        let seen = ResizeArray<string * string>()
+
+        let watching: ServerHost<Principal, string> = {
+            Stock.host with
+                Admit =
+                    fun principal admission ->
+                        match Request.write admission.Method admission.Arguments with
+                        | Ok text ->
+                            seen.Add(Hash.sha256HexOfBytes (Hash.utf8Bytes text), admission.Method.Document.Identity)
+                        | Error reason -> failwith reason
+
+                        admit principal admission
+        }
+
+        let get = Inventory.Calls.get ({ Sku = "A-1" }: Types.InventoryGetArguments)
+
+        let find =
+            Inventory.Calls.find (
+                {
+                    Filter = Types.Filter.ByStatus Types.Status.Held
+                    Limit = 5
+                    After = Some "A-0"
+                }
+                : Types.InventoryFindArguments
+            )
+
+        let asText =
+            HttpTransport.ofSend (fun request -> async {
+                let! reply =
+                    Server.serve watching table clerk {
+                        Method = request.Method
+                        Route = request.Url.Substring(Base.Length + 1)
+                        Headers = request.Headers
+                        Body = Hash.utf8Bytes (defaultArg request.Body "")
+                    }
+
+                return {
+                    StatusCode = reply.Status
+                    Headers = reply.Headers
+                    Body = defaultArg reply.Body ""
+                }
+            })
+
+        let asBinary =
+            egress (Server.serveBinary watching table clerk) (ResizeArray<Crossed>())
+
+        let viaText (c: Call<'R>) =
+            seen.Clear()
+            now (Client.send (Client.create Base asText) c) |> ignore
+            List.ofSeq seen
+
+        let viaBinary (c: Call<'R>) =
+            seen.Clear()
+            now (Client.sendBinary asBinary (Client.create Base unreached) c) |> ignore
+            List.ofSeq seen
+
+        let held (name: string) (c: Call<'R>) =
+            let expected =
+                match c.Body with
+                | Ok text -> [ Hash.sha256HexOfBytes (Hash.utf8Bytes text), Declaration.Identity ]
+                | Error e -> failwith (sprintf "the call has no body: %A" e)
+
+            equal expect $"{name}: the address and the identity the server saw, sent as text" expected (viaText c)
+
+            equal
+                expect
+                $"{name}: the address and the identity the server saw, sent in the binary encoding"
+                expected
+                (viaBinary c)
+
+        held "get" get
+        held "find" find
+
+    case "every binary arguments vector the client writes, the server core reads back to the same arguments"
+    <| fun expect ->
+        match load host with
+        | Error why -> expect why false
+        | Ok c ->
+            let written =
+                forRoleIn BinaryProfile c "caller"
+                |> List.filter (fun v -> v.Family = "binary" && v.Kind = "round-trip")
+
+            expect "the manifest lists no binary document the caller writes" (not written.IsEmpty)
+
+            for v in written do
+                let r = run noSubject binaryPaired c v
+                expect $"{v.Id}: did not run" r.Ran
+
+                for f in r.Failures do
+                    expect $"{v.Id}: {f}" false
+
+    case "a subject that lacks a direction the binary profile needs of its role fails the count"
+    <| fun expect ->
+        let count (role: string) (subject: BinarySubject) =
+            binaryCasesFor host [ role, subject ]
+            |> List.filter (fun c -> c.Name.EndsWith "every vector the manifest lists for the binary profile ran")
+            |> List.collect (fun c -> c.Run())
+
+        expect
+            "a caller that reads no binary reply passed the count"
+            (not
+                (count "caller" {
+                    Subjects.binaryClient with
+                        ReadReply = None
+                })
+                    .IsEmpty)
+
+        expect
+            "a server that does not answer the encoding table passed the count"
+            (not
+                (count "server" {
+                    Subjects.binaryServer with
+                        Encoding = None
+                })
+                    .IsEmpty)
+
+        equal expect "the whole caller passes" [] (count "caller" Subjects.binaryClient)
+        equal expect "the whole server passes" [] (count "server" Subjects.binaryServer)
 
     case "a subject that lacks a direction its role needs fails the count"
     <| fun expect ->

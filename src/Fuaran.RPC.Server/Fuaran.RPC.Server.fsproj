@@ -22,7 +22,6 @@
     <None Include="../../README.md" Pack="true" PackagePath="\" />
   </ItemGroup>
   <ItemGroup>
-    <Compile Include="Utf8.fs" />
     <Compile Include="Server.fs" />
   </ItemGroup>
   <ItemGroup>

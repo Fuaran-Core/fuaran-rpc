@@ -31,6 +31,18 @@ type ServerReply = {
     Body: string option
 }
 
+/// The reply of a server that serves the binary profile (specification section 10.5), for the host's adapter to
+/// write: the same reply, with a body that is bytes. The body of a call that ran in the binary encoding is its binary
+/// document; every other body is the UTF-8 bytes of the text `ServerReply` would carry.
+type BinaryServerReply = {
+    /// The HTTP status.
+    Status: int
+    /// The header fields to send.
+    Headers: (string * string) list
+    /// The body's bytes; `None` for a reply with no body (a 204).
+    Body: byte[] option
+}
+
 /// What a host decides a call on at check 8 of section 5.6: the method, the schema version the request is read under
 /// and the arguments as the method's declared types read them.
 type Admission = {
@@ -156,47 +168,6 @@ module Server =
                 Headers = reply.Headers @ extra
         }
 
-    /// A media type and its parameters: the type in lower case, each parameter as a lower-case name and its value.
-    let private mediaType (value: string) : string * (string * string) list =
-        match value.Split(';') |> List.ofArray with
-        | [] -> "", []
-        | first :: parameters ->
-            first.Trim().ToLowerInvariant(),
-            parameters
-            |> List.map (fun p ->
-                match p.IndexOf '=' with
-                | -1 -> p.Trim().ToLowerInvariant(), ""
-                | at -> p.Substring(0, at).Trim().ToLowerInvariant(), p.Substring(at + 1).Trim())
-
-    /// Check 3: `Content-Type` is `application/json`, with `charset=utf-8` and no other parameter (section 5.2).
-    let private contentTypeAdmitted (headers: (string * string) list) : bool =
-        match fields "Content-Type" headers with
-        | [ value ] ->
-            match mediaType value with
-            | t, parameters when t = MediaType ->
-                parameters
-                |> List.forall (fun (name, v) -> name = "charset" && sameName (v.Trim('"')) "utf-8")
-            | _ -> false
-        | _ -> false
-
-    /// Check 4: an `Accept` field, when present, admits `application/json`: a media range of it, of `application/*` or of
-    /// `*/*` whose weight is not zero. Several fields are read as one list, as HTTP joins them.
-    let private acceptAdmitted (headers: (string * string) list) : bool =
-        match fields "Accept" headers with
-        | [] -> true
-        | values ->
-            values
-            |> List.collect (fun v -> v.Split(',') |> List.ofArray)
-            |> List.exists (fun range ->
-                let t, parameters = mediaType range
-
-                let weightZero =
-                    parameters
-                    |> List.exists (fun (name, v) ->
-                        name = "q" && v.Length > 0 && v |> Seq.forall (fun c -> c = '0' || c = '.'))
-
-                not weightZero && (t = MediaType || t = "application/*" || t = "*/*"))
-
     /// The reply to a call that ran (section 5.4), or the envelope of a run that ended in an error. An answer that
     /// does not match what the method declares (a body for a method that answers nothing, none for one that answers a
     /// value) is the host's fault, and so is a `decode` of a reply, which a server never sends (section 6.3): each is
@@ -230,6 +201,142 @@ module Server =
     let private failed: ServerReply =
         errorReply (CallError.Rejected(Category.System, "the host failed"))
 
+    /// A reply as a server of the binary profile sends it (section 10.5). `ranIn` is the method of a call that ran in
+    /// the binary encoding: its result is sent as its binary document under `Content-Type: application/cbor`. Every
+    /// other reply is the one already written, as bytes: a 204 has no body, and a call that failed is answered in
+    /// JSON whatever the request's encoding. A result whose text has no binary document is the host's fault.
+    let private inBinary (ranIn: MethodDescriptor option) (reply: ServerReply) : BinaryServerReply =
+        let asText (r: ServerReply) : BinaryServerReply = {
+            Status = r.Status
+            Headers = r.Headers
+            Body = r.Body |> Option.map Text.Encoding.UTF8.GetBytes
+        }
+
+        match ranIn, reply.Status, reply.Body with
+        | Some d, 200, Some text ->
+            match Reply.binaryOfText d text with
+            | Ok bytes -> {
+                Status = 200
+                Headers = [
+                    "Content-Type", Encoding.mediaType Encoding.Binary
+                    "Cache-Control", "no-store"
+                ]
+                Body = Some bytes
+              }
+            | Error _ ->
+                asText (
+                    errorReply (
+                        CallError.Rejected(
+                            Category.System,
+                            $"the result of {MethodDescriptor.name d} could not be written in the binary encoding"
+                        )
+                    )
+                )
+        | _ -> asText reply
+
+    /// One request served in the encoding it chooses, by a server that serves the binary profile or does not. The
+    /// reply is the text reply of the core profile, and, for a call that ran in the binary encoding, its method, so that
+    /// the result can be sent as its binary document.
+    let private answer
+        (servesBinary: bool)
+        (host: ServerHost<'Principal, 'Context>)
+        (table: ServerTable<'Context>)
+        (principal: 'Principal)
+        (request: ServerRequest)
+        : Async<ServerReply * MethodDescriptor option> =
+        async {
+            match tryEntry table request.Route with
+            | None ->
+                return
+                    errorReply (
+                        CallError.Refused(RefusalReason.UnknownMethod, $"no method is registered at {request.Route}")
+                    ),
+                    None
+            | Some entry ->
+                let d = entry.Method
+
+                let refusedAt (subject: DecodeError) : ServerReply * MethodDescriptor option =
+                    errorReply (CallError.Decode(DecodeSubject.Arguments, [ subject ])), None
+
+                if request.Method <> "POST" then
+                    return notOfThisBinding 405 [ "Allow", "POST" ] "a call is sent with POST", None
+                else
+                    match
+                        Negotiation.encoding
+                            servesBinary
+                            (fields "Content-Type" request.Headers)
+                            (fields "Accept" request.Headers)
+                    with
+                    | Error 406 ->
+                        let excluded =
+                            if servesBinary then
+                                "a reply is in the encoding of its request, which Accept excludes"
+                            else
+                                "a reply of this binding is application/json"
+
+                        return notOfThisBinding 406 [] excluded, None
+                    | Error status ->
+                        let served =
+                            if servesBinary then
+                                "application/json or application/cbor"
+                            else
+                                "application/json"
+
+                        return notOfThisBinding status [] $"a call's body is {served}", None
+                    | Ok encoding ->
+                        match Negotiation.serve d.Method.Serves (statedVersion request.Headers) with
+                        | Error unsupported -> return errorReply unsupported, None
+                        | Ok version ->
+                            match host.MaxBodyBytes with
+                            | Some limit when request.Body.Length > limit ->
+                                return
+                                    refusedAt (
+                                        DecodeError.make
+                                            DecodeCode.LimitExceeded
+                                            $"a body of at most {limit} bytes"
+                                            $"a body of {request.Body.Length} bytes"
+                                    )
+                            | _ ->
+                                // The arguments document's text: the body's, or the text a binary body is the image of.
+                                let text =
+                                    match encoding with
+                                    | Encoding.Binary -> Request.textOfBinary d request.Body
+                                    | Encoding.Json ->
+                                        match Utf8.decode request.Body with
+                                        | Some text -> Ok text
+                                        | None ->
+                                            Error(
+                                                DecodeError.make
+                                                    DecodeCode.InvalidJson
+                                                    "UTF-8 text"
+                                                    "the bytes are not UTF-8"
+                                            )
+
+                                match text with
+                                | Error refusal -> return refusedAt refusal
+                                | Ok text ->
+                                    match entry.Read text with
+                                    | Error refused -> return errorReply refused, None
+                                    | Ok call ->
+                                        try
+                                            let! admitted =
+                                                host.Admit principal {
+                                                    Method = d
+                                                    Version = version
+                                                    Arguments = call.Arguments
+                                                }
+
+                                            match admitted with
+                                            | Error refused -> return errorReply refused, None
+                                            | Ok context ->
+                                                let! answer = call.Run context
+
+                                                return
+                                                    ran d answer, (if encoding = Encoding.Binary then Some d else None)
+                                        with _ ->
+                                            return failed, None
+        }
+
     /// Serve one request (section 5.6). The checks run in the specification's order and the first that fails is the
     /// answer: (1) the route names a method the table holds, else `refused`, reason `unknownMethod`, never a
     /// fallthrough; (2) the HTTP method is `POST`, else 405 with `Allow: POST`; (3) the `Content-Type`, else 415;
@@ -237,6 +344,9 @@ module Server =
     /// `LimitExceeded` at the empty path, 413; (7) the body as UTF-8 and then as the method's arguments document, by
     /// the entry; (8) the host's admission, then the method. Whatever the host's own code raises is answered
     /// `rejected`, category `system`, without its text.
+    ///
+    /// This server does not serve the binary profile: a request in the binary encoding is answered at check 3, as
+    /// section 5.6 says, and was not run.
     let serve
         (host: ServerHost<'Principal, 'Context>)
         (table: ServerTable<'Context>)
@@ -244,71 +354,22 @@ module Server =
         (request: ServerRequest)
         : Async<ServerReply> =
         async {
-            match tryEntry table request.Route with
-            | None ->
-                return
-                    errorReply (
-                        CallError.Refused(RefusalReason.UnknownMethod, $"no method is registered at {request.Route}")
-                    )
-            | Some entry ->
-                let d = entry.Method
+            let! reply, _ = answer false host table principal request
+            return reply
+        }
 
-                if request.Method <> "POST" then
-                    return notOfThisBinding 405 [ "Allow", "POST" ] "a call is sent with POST"
-                elif not (contentTypeAdmitted request.Headers) then
-                    return notOfThisBinding 415 [] "a call's body is application/json"
-                elif not (acceptAdmitted request.Headers) then
-                    return notOfThisBinding 406 [] "a reply of this binding is application/json"
-                else
-                    match Negotiation.serve d.Method.Serves (statedVersion request.Headers) with
-                    | Error unsupported -> return errorReply unsupported
-                    | Ok version ->
-                        match host.MaxBodyBytes with
-                        | Some limit when request.Body.Length > limit ->
-                            return
-                                errorReply (
-                                    CallError.Decode(
-                                        DecodeSubject.Arguments,
-                                        [
-                                            DecodeError.make
-                                                DecodeCode.LimitExceeded
-                                                $"a body of at most {limit} bytes"
-                                                $"a body of {request.Body.Length} bytes"
-                                        ]
-                                    )
-                                )
-                        | _ ->
-                            match Utf8.decode request.Body with
-                            | None ->
-                                return
-                                    errorReply (
-                                        CallError.Decode(
-                                            DecodeSubject.Arguments,
-                                            [
-                                                DecodeError.make
-                                                    DecodeCode.InvalidJson
-                                                    "UTF-8 text"
-                                                    "the bytes are not UTF-8"
-                                            ]
-                                        )
-                                    )
-                            | Some text ->
-                                match entry.Read text with
-                                | Error refused -> return errorReply refused
-                                | Ok call ->
-                                    try
-                                        let! admitted =
-                                            host.Admit principal {
-                                                Method = d
-                                                Version = version
-                                                Arguments = call.Arguments
-                                            }
+    /// Serve one request as a server of the binary profile (section 10.5): every request `serve` serves, with the
+    /// same answer, and a request whose `Content-Type` is `application/cbor` as well. Such a request's body is read
+    /// as the binary document of the arguments, with the refusals the text it is the image of would have, and a call
+    /// that ran is answered in the binary encoding; a call that failed is answered in JSON, as every failure is.
+    let serveBinary
+        (host: ServerHost<'Principal, 'Context>)
+        (table: ServerTable<'Context>)
+        (principal: 'Principal)
+        (request: ServerRequest)
+        : Async<BinaryServerReply> =
+        async {
+            let! reply, binary = answer true host table principal request
 
-                                        match admitted with
-                                        | Error refused -> return errorReply refused
-                                        | Ok context ->
-                                            let! answer = call.Run context
-                                            return ran d answer
-                                    with _ ->
-                                        return failed
+            return inBinary binary reply
         }

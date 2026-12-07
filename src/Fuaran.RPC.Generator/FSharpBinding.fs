@@ -400,6 +400,23 @@ module internal FSharpBinding =
                 ]
                 @ proxy
                 @ [
+                    "    /// The binary encoding of each call's two documents (specification section 10): one codec per method"
+                    "    /// of shape `call`, between the host's types and the bytes of a request or of a reply in that encoding."
+                    "    /// Each document is the image of the one the method's binding writes as text. A caller that sends with"
+                    "    /// `Client.sendBinary` and a server that serves with `Server.serveBinary` need none of these: they are"
+                    "    /// for a host that carries the bytes itself."
+                    "    [<RequireQualifiedAccess>]"
+                    "    module Binary ="
+                    ""
+                ]
+                @ [
+                    for m, arguments, result in calls do
+                        let id = ident m.Descriptor.Method.Id
+                        yield! methodDoc "        " m
+                        $"        let {id}: BinaryCodec<{arguments}, {result}> = BinaryCodec.ofBinding Methods.{id}"
+                        ""
+                ]
+                @ [
                     "    /// What a host implements to serve the contract: one function per method of shape `call`, given the"
                     "    /// host's context and the arguments. Each answers its result, or the one error the call ends in:"
                     "    /// `CallError.Declined` for an error of the method's own, `CallError.Rejected` for one a category names."
@@ -475,7 +492,7 @@ module internal FSharpBinding =
                             Text.header
                                 "//"
                                 plan
-                                "The document, each method's binding, the client's calls, the server's entries and the capability registrations."
+                                "The document, each method's binding, the client's calls, their binary codecs, the server's entries and the capability registrations."
                             @ [
                                 $"namespace {plan.Namespace}"
                                 ""

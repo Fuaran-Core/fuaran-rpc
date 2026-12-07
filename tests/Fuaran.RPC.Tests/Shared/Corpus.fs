@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Diametrical Ltd
 
-/// The corpus harness (specification sections 8.4 to 8.6): read the manifest, run every core-profile vector whose
+/// The corpus harness (specification sections 8.4 to 8.6): read the manifest, run every vector of a profile whose
 /// roles include the role, by its kind, through a subject, and fail when the number run is not the number the manifest
-/// lists. A subject is what one role does on the wire (the runtime's codecs here; the client and the server core in the
+/// lists. The core profile and the binary profile are run apart, each through its own subject, and counted apart. A subject is what one role does on the wire (the runtime's codecs here; the client and the server core in the
 /// conformance suite, which compiles this file too). The host supplies only what differs between .NET and JavaScript:
 /// where the specification checkout is, reading a file's bytes, and reading bytes as UTF-8 that refuses a malformed
 /// sequence.
@@ -37,9 +37,12 @@ type Host = {
 let absent (detail: string) : string =
     $"the corpus is absent ({detail}): set {Variable} to a checkout of the Fuaran.RPC specification, or clone it beside this repository at {Sibling}. The suite fails rather than skips without it."
 
-/// The profile the runtime claims.
+/// The profiles the runtime claims.
 [<Literal>]
 let Profile = "core"
+
+[<Literal>]
+let BinaryProfile = "binary"
 
 /// One vector of the manifest, as the harness reads it.
 type Vector = {
@@ -133,19 +136,22 @@ let vectors (c: Corpus) : Vector list =
         })
     | _ -> failwith "the manifest's 'vectors' is not an array"
 
-/// The number of vectors the manifest lists for the core profile and a role, counted from the manifest itself.
-let listed (c: Corpus) (role: string) : int =
+/// The number of vectors the manifest lists for a profile and a role, counted from the manifest itself.
+let listedIn (profile: string) (c: Corpus) (role: string) : int =
     match required "vectors" c.Manifest with
     | JArr xs ->
         xs
-        |> List.filter (fun v -> text "profile" v = Profile && List.contains role (strings "roles" v))
+        |> List.filter (fun v -> text "profile" v = profile && List.contains role (strings "roles" v))
         |> List.length
     | _ -> 0
 
-/// The vectors a role runs.
-let forRole (c: Corpus) (role: string) : Vector list =
+/// The vectors a role runs for a profile.
+let forRoleIn (profile: string) (c: Corpus) (role: string) : Vector list =
     vectors c
-    |> List.filter (fun v -> text "profile" v.Entry = Profile && List.contains role (strings "roles" v.Entry))
+    |> List.filter (fun v -> text "profile" v.Entry = profile && List.contains role (strings "roles" v.Entry))
+
+/// The vectors a role runs for the core profile.
+let forRole (c: Corpus) (role: string) : Vector list = forRoleIn Profile c role
 
 let private bytesEqual (a: byte[]) (b: byte[]) =
     a.Length = b.Length && Array.forall2 (=) a b
@@ -202,12 +208,84 @@ let runtime (host: Host) : Subject = {
     Choose = Some Negotiation.choose
 }
 
+/// A subject that performs nothing: what a harness of the binary profile hands the core rules.
+let noSubject: Subject = {
+    WriteRequest = None
+    ReadRequest = None
+    WriteReply = None
+    ReadReply = None
+    WriteError = None
+    ReadError = None
+    StatedVersion = None
+    Choose = None
+}
+
+/// A request in the binary encoding as a role puts it on the wire (section 10.5).
+type SentBinary = {
+    Route: string
+    Headers: (string * string) list
+    Body: byte[]
+}
+
+/// What one role does on the wire in the binary encoding (section 10), as one host performs it. `None` is a
+/// direction the subject does not perform.
+type BinarySubject = {
+    /// Write a request in the binary encoding for these arguments, stated under this schema version (a caller).
+    WriteRequest: (MethodDescriptor -> int -> Arguments -> Result<SentBinary, string>) option
+    /// Read a request in the binary encoding (a server): the arguments, or the refusal answered.
+    ReadRequest:
+        (MethodDescriptor -> string -> (string * string) list -> byte[] -> Result<Arguments, DecodeError>) option
+    /// Write a reply's body in the binary encoding for this result (a server).
+    WriteReply: (MethodDescriptor -> IdlValue -> Result<byte[], string>) option
+    /// Read a 200 reply's body in the binary encoding (a caller): the result, or the refusal.
+    ReadReply: (MethodDescriptor -> byte[] -> Result<IdlValue, DecodeError>) option
+    /// The encoding a request is read and answered in, or the status it is refused with (a server): whether the
+    /// profile is served, and the request's `Content-Type` and `Accept` fields when it carries them. The method is
+    /// one that takes no argument and answers an `int`, for a subject that learns the answer by serving a request.
+    Encoding: (MethodDescriptor -> bool -> string option -> string option -> Result<Encoding, int>) option
+}
+
+/// A subject that performs nothing in the binary encoding: what a harness of the core profile hands the binary
+/// rules.
+let noBinarySubject: BinarySubject = {
+    WriteRequest = None
+    ReadRequest = None
+    WriteReply = None
+    ReadReply = None
+    Encoding = None
+}
+
+/// The runtime as its own subject in the binary encoding, in both roles.
+let runtimeBinary: BinarySubject = {
+    WriteRequest =
+        Some(fun d schema arguments ->
+            Request.writeBinary d arguments
+            |> Result.map (fun body -> {
+                Route = MethodDescriptor.route d
+                Headers = [
+                    "Content-Type", Encoding.mediaType Encoding.Binary
+                    Negotiation.Header, string schema
+                ]
+                Body = body
+            }))
+    ReadRequest = Some(fun d _ _ bytes -> Request.readBinary d bytes)
+    WriteReply = Some Reply.writeBinary
+    ReadReply = Some Reply.readBinary
+    Encoding =
+        Some(fun _ serves contentType accept ->
+            Negotiation.encoding serves (Option.toList contentType) (Option.toList accept))
+}
+
 /// The outcome of one vector: whether a rule of its kind ran, and what failed.
 type Ran = { Ran: bool; Failures: string list }
 
-/// Run one vector through a subject. `expect what holds` records a failure; a vector whose family and kind the subject
-/// performs no direction of is not run, and the count then differs from the manifest's.
-let run (subject: Subject) (c: Corpus) (v: Vector) : Ran =
+let private hex (bytes: byte[]) : string =
+    bytes |> Array.map (fun b -> (int b).ToString("x2")) |> String.concat ""
+
+/// Run one vector through a subject: `subject` for a vector of the core profile's families, `binary` for a vector of
+/// the binary profile's. `expect what holds` records a failure; a vector whose family and kind the subject performs
+/// no direction of is not run, and the count then differs from the manifest's.
+let run (subject: Subject) (binary: BinarySubject) (c: Corpus) (v: Vector) : Ran =
     let failures = ResizeArray<string>()
 
     let expect (what: string) (holds: bool) =
@@ -276,6 +354,23 @@ let run (subject: Subject) (c: Corpus) (v: Vector) : Ran =
     let withText (f: string -> Result<'T, DecodeError>) : Result<'T, DecodeError> =
         decodeText host bytes |> Result.bind f
 
+    let sameBytes (what: string) (written: byte[]) (expected: byte[]) =
+        if not (bytesEqual written expected) then
+            failures.Add $"{what}: wrote {hex written}, the corpus holds {hex expected}"
+
+    let schemaOf () =
+        match required "schema" entry with
+        | JInt i -> i
+        | _ -> failwith "the manifest's 'schema' is not an integer"
+
+    /// The text a binary round-trip vector is paired with (section 8.4), held to the digest the manifest records.
+    let pairedText () : byte[] =
+        let json = required "json" entry
+        let paired = bytesOf c (text "file" json)
+        let digest = text "sha256" json
+        expect $"the paired text's digest is not the manifest's {digest}" (Hash.sha256HexOfBytes paired = digest)
+        paired
+
     let ran =
         try
             expect $"the file's digest is not the manifest's {v.Sha256}" (Hash.sha256HexOfBytes bytes = v.Sha256)
@@ -308,10 +403,7 @@ let run (subject: Subject) (c: Corpus) (v: Vector) : Ran =
                 let contentType = text "Content-Type" headers
                 let stated = text Negotiation.Header headers
 
-                let schema =
-                    match required "schema" entry with
-                    | JInt i -> i
-                    | _ -> failwith "the manifest's 'schema' is not an integer"
+                let schema = schemaOf ()
 
                 equal expect "route" route (MethodDescriptor.route d)
                 equal expect "Content-Type" "application/json" contentType
@@ -498,7 +590,47 @@ let run (subject: Subject) (c: Corpus) (v: Vector) : Ran =
                     | None -> None
                     | Some _ -> failwith $"a case's '{name}' is not an integer"
 
+                let optionalText name case =
+                    match memberOf name case with
+                    | Some(JStr s) -> Some s
+                    | None -> None
+                    | Some _ -> failwith $"a case's '{name}' is not a string"
+
                 match v.Id, subject.StatedVersion, subject.Choose with
+                | "negotiation/encoding", _, _ ->
+                    match binary.Encoding with
+                    | Some encodingOf ->
+                        let plain =
+                            match
+                                ContractDocument.methods c.Contract
+                                |> List.tryFind (fun d ->
+                                    d.Method.Shape = MethodShape.Call
+                                    && d.Method.Arguments.IsEmpty
+                                    && d.Method.Result = Some TInt)
+                            with
+                            | Some d -> d
+                            | None -> failwith "the fixture contract has no call that takes nothing and answers an int"
+
+                        for case in cases do
+                            let serves = (required "serves" case = JBool true)
+                            let contentType = optionalText "contentType" case
+                            let accept = optionalText "accept" case
+
+                            let expected =
+                                match optionalText "encoding" case, optionalInt "status" case with
+                                | Some "json", None -> Ok Encoding.Json
+                                | Some "binary", None -> Ok Encoding.Binary
+                                | None, Some status -> Error status
+                                | _ -> failwith "a case states an encoding or a status"
+
+                            equal
+                                expect
+                                $"the encoding of Content-Type {contentType} and Accept {accept}, the profile served: {serves}"
+                                expected
+                                (encodingOf plain serves contentType accept)
+
+                        true
+                    | None -> false
                 | "negotiation/header", Some stated, _ ->
                     for case in cases do
                         let field = text "field" case
@@ -519,6 +651,126 @@ let run (subject: Subject) (c: Corpus) (v: Vector) : Ran =
 
                     true
                 | _ -> false
+            | "binary", _ ->
+                let d = methodOf ()
+                let schema = schemaOf ()
+
+                match text "document" entry with
+                | "arguments" ->
+                    let http = required "http" entry
+                    let headers = required "headers" http
+                    let route = text "route" http
+                    let contentType = text "Content-Type" headers
+                    let stated = text Negotiation.Header headers
+
+                    equal expect "route" route (MethodDescriptor.route d)
+                    equal expect "Content-Type" (Encoding.mediaType Encoding.Binary) contentType
+                    equal expect "the schema version the header states" (Some schema) (Negotiation.version stated)
+
+                    let normal = normalArguments d
+                    let fields = [ "Content-Type", contentType; Negotiation.Header, stated ]
+
+                    let sent (what: string) (s: SentBinary) =
+                        equal expect $"{what}: the route" route s.Route
+
+                        let field name =
+                            s.Headers
+                            |> List.filter (fun (n, _) ->
+                                System.String.Equals(n, name, System.StringComparison.OrdinalIgnoreCase))
+                            |> List.map snd
+
+                        equal expect $"{what}: Content-Type" [ contentType ] (field "Content-Type")
+                        equal expect $"{what}: {Negotiation.Header}" [ stated ] (field Negotiation.Header)
+                        sameBytes what s.Body bytes
+
+                    let write (what: string) (value: Arguments) =
+                        binary.WriteRequest
+                        |> Option.iter (fun write -> ok what (write d schema value) |> Option.iter (sent what))
+
+                    match v.Kind with
+                    | "round-trip" ->
+                        let expected = arguments d (required "value" entry)
+                        let paired = pairedText ()
+
+                        // The value in both encodings (section 8.6): the text by the runtime, the bytes by the subject.
+                        ok "encode the value as text" (Request.write d expected)
+                        |> Option.iter (fun written -> sameText "the paired text" written paired)
+
+                        write "encode the value" expected
+
+                        binary.ReadRequest
+                        |> Option.iter (fun readRequest ->
+                            read "decode the file" (readRequest d route fields bytes)
+                            |> Option.iter (fun back ->
+                                equal expect "the decoded value" (normal expected) (normal back)
+
+                                ok "write the text of what was read" (Request.write d back)
+                                |> Option.iter (fun written -> sameText "the text of the binary file" written paired)
+
+                                write "re-encode" back))
+
+                        // The paired text, read by the runtime and written by the subject: the binary file.
+                        if binary.WriteRequest.IsSome then
+                            read "decode the paired text" (decodeText host paired |> Result.bind (Request.read d))
+                            |> Option.iter (write "the binary document of the paired text")
+
+                        binary.WriteRequest.IsSome || binary.ReadRequest.IsSome
+                    | "reject" ->
+                        match binary.ReadRequest with
+                        | Some readRequest ->
+                            refusal "decode the file" (readRequest d route fields bytes)
+                            true
+                        | None -> false
+                    | _ -> false
+                | "result" ->
+                    match d.Method.Result with
+                    | None ->
+                        failures.Add $"{MethodDescriptor.name d} answers nothing, and a binary result vector names it"
+                        true
+                    | Some t ->
+                        let idl = d.Document.Declaration
+
+                        let write (what: string) (value: IdlValue) =
+                            binary.WriteReply
+                            |> Option.iter (fun write ->
+                                ok what (write d value)
+                                |> Option.iter (fun written -> sameBytes what written bytes))
+
+                        match v.Kind with
+                        | "round-trip" ->
+                            let expected = value idl t (required "value" entry)
+                            let paired = pairedText ()
+
+                            ok "encode the value as text" (Reply.write d expected)
+                            |> Option.iter (fun written -> sameText "the paired text" written paired)
+
+                            write "encode the value" expected
+
+                            binary.ReadReply
+                            |> Option.iter (fun readReply ->
+                                read "decode the file" (readReply d bytes)
+                                |> Option.iter (fun back ->
+                                    equal expect "the decoded value" (normal idl t expected) (normal idl t back)
+
+                                    ok "write the text of what was read" (Reply.write d back)
+                                    |> Option.iter (fun written ->
+                                        sameText "the text of the binary file" written paired)
+
+                                    write "re-encode" back))
+
+                            if binary.WriteReply.IsSome then
+                                read "decode the paired text" (decodeText host paired |> Result.bind (Reply.read d))
+                                |> Option.iter (write "the binary document of the paired text")
+
+                            binary.WriteReply.IsSome || binary.ReadReply.IsSome
+                        | "reject" ->
+                            match binary.ReadReply with
+                            | Some readReply ->
+                                refusal "decode the file" (readReply d bytes)
+                                true
+                            | None -> false
+                        | _ -> false
+                | other -> failwith $"a binary vector's document is 'arguments' or 'result', not '{other}'"
             | _ -> false
         with ex ->
             failures.Add $"raised: {ex.Message}"
@@ -535,27 +787,27 @@ type Outcome = {
     Listed: int
 }
 
-/// Run every vector of the core profile whose roles include `role`, through a subject.
-let runRole (subject: Subject) (c: Corpus) (role: string) : Outcome = {
-    Results = forRole c role |> List.map (fun v -> v.Id, run subject c v)
-    Listed = listed c role
+/// Run every vector of a profile whose roles include `role`, each through `run`.
+let private runRole (profile: string) (run: Corpus -> Vector -> Ran) (c: Corpus) (role: string) : Outcome = {
+    Results = forRoleIn profile c role |> List.map (fun v -> v.Id, run c v)
+    Listed = listedIn profile c role
 }
 
 /// The number of vectors a role ran.
 let ranCount (o: Outcome) : int =
     o.Results |> List.filter (fun (_, r) -> r.Ran) |> List.length
 
-/// The cases for each role a host claims, each run through that role's subject: one per vector the role runs, and one
-/// that holds the count to the manifest's and states the claim (section 8.7). With no corpus, one case, which fails
-/// and says where the corpus is looked for.
-let casesFor (host: Host) (roles: (string * Subject) list) : Case list =
+/// The cases of a profile for each role a host claims, each run through that role's rules: one per vector the role
+/// runs, and one that holds the count to the manifest's and states the claim (section 8.7). With no corpus, one case,
+/// which fails and says where the corpus is looked for.
+let private casesIn (profile: string) (host: Host) (roles: (string * (Corpus -> Vector -> Ran)) list) : Case list =
     match load host with
     | Error why -> [ case "the corpus is present" (fun expect -> expect why false) ]
     | Ok c -> [
-        for role, subject in roles do
-            let outcome = lazy (runRole subject c role)
+        for role, run in roles do
+            let outcome = lazy (runRole profile run c role)
 
-            case $"{role}: every vector the manifest lists for the core profile ran"
+            case $"{role}: every vector the manifest lists for the {profile} profile ran"
             <| fun expect ->
                 let o = outcome.Force()
                 let ran = ranCount o
@@ -567,7 +819,7 @@ let casesFor (host: Host) (roles: (string * Subject) list) : Case list =
                     $"the computed identity {c.Contract.Identity} is not the manifest's"
                     (Some(JStr c.Contract.Identity) = (required "contract" c.Manifest |> memberOf "identity"))
 
-            for v in forRole c role do
+            for v in forRoleIn profile c role do
                 case $"{role}: {v.Id}"
                 <| fun expect ->
                     match outcome.Force().Results |> List.tryFind (fun (id, _) -> id = v.Id) with
@@ -579,6 +831,18 @@ let casesFor (host: Host) (roles: (string * Subject) list) : Case list =
                     | None -> expect "the vector did not run" false
       ]
 
-/// The runtime's cases, in both roles.
+/// The core profile's cases for each role a host claims, each run through that role's subject.
+let casesFor (host: Host) (roles: (string * Subject) list) : Case list =
+    casesIn Profile host [ for role, subject in roles -> role, run subject noBinarySubject ]
+
+/// The binary profile's cases for each role a host claims, each run through that role's subject.
+let binaryCasesFor (host: Host) (roles: (string * BinarySubject) list) : Case list =
+    casesIn BinaryProfile host [ for role, subject in roles -> role, run noSubject subject ]
+
+/// The runtime's cases, in both roles: the core profile, then the binary profile.
 let cases (host: Host) : Case list =
-    casesFor host [ "caller", runtime host; "server", runtime host ]
+    let core = casesFor host [ "caller", runtime host; "server", runtime host ]
+
+    match load host with
+    | Ok _ -> core @ binaryCasesFor host [ "caller", runtimeBinary; "server", runtimeBinary ]
+    | Error _ -> core

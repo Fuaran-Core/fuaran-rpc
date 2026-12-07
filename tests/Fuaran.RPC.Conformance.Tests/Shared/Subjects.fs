@@ -87,6 +87,51 @@ let client: Subject =
         Choose = Some(fun spoken served -> Client.resendVersion spoken [] served)
     }
 
+/// The client, in the caller's role, in the binary encoding (section 10.5). It frames a request as `sendBinary`
+/// does, from the canonical text a call holds, and reads a reply as `sendBinary` does.
+let binaryClient: BinarySubject =
+    let c =
+        Client.create Base (HttpTransport.ofSend (fun _ -> failwith "the harness sends nothing"))
+
+    {
+        WriteRequest =
+            Some(fun d schema arguments ->
+                Request.write d arguments
+                |> Result.bind (fun text -> Request.binaryOfText d text |> Result.mapError DecodeError.render)
+                |> Result.bind (fun body ->
+                    let r = Client.binaryRequest c d schema body
+
+                    if not (r.Url.StartsWith(Base + "/")) then
+                        Error $"the request is sent to {r.Url}, not below {Base}"
+                    else
+                        Ok {
+                            Route = r.Url.Substring(Base.Length + 1)
+                            Headers = r.Headers
+                            Body = r.Body
+                        }))
+        ReadRequest = None
+        WriteReply = None
+        ReadReply =
+            Some(fun d bytes ->
+                let call: Call<IdlValue> = {
+                    Method = d
+                    Body = Ok ""
+                    Read = resultReader d
+                }
+
+                let response: BinaryHttpResponse = {
+                    StatusCode = 200
+                    Headers = [ "Content-Type", Encoding.mediaType Encoding.Binary ]
+                    Body = bytes
+                }
+
+                match Client.readBinary call response with
+                | Ok value -> Ok value
+                | Error(CallError.Decode(DecodeSubject.Reply, [ refusal ])) -> Error refusal
+                | Error other -> Error(mismatch (sprintf "a 200 reply ended as %A" other)))
+        Encoding = None
+    }
+
 /// A dispatch entry over a method's arguments at their declared types: what a generated entry reads, for the fixture
 /// contract, which has no generated code. `run` answers the call.
 let entryOf (d: MethodDescriptor) (run: Arguments -> Async<Result<string option, CallError>>) : DispatchEntry<unit> = {
@@ -130,40 +175,46 @@ let private framed (reply: ServerReply) : bool =
     field "Cache-Control" reply.Headers = [ "no-store" ]
     && (reply.Body.IsNone || field "Content-Type" reply.Headers = [ Server.MediaType ])
 
+/// What the server core answers a request it is to read and not run, served by `serve` to a table of the whole
+/// fixture contract. A request that reads reaches the host's admission, which keeps what it was handed and admits
+/// nothing; one that does not is answered with the envelope, whose one refusal is the answer.
+let private readBy
+    (serve: ServerHost<unit, unit> -> ServerTable<unit> -> ServerRequest -> ServerReply)
+    (d: MethodDescriptor)
+    (route: string)
+    (headers: (string * string) list)
+    (bytes: byte[])
+    : Result<Arguments, DecodeError> =
+    let admitted = ref None
+
+    let host: ServerHost<unit, unit> = {
+        MaxBodyBytes = None
+        Admit =
+            fun () admission ->
+                admitted.Value <- Some admission
+                async { return Error(CallError.Refused(RefusalReason.Policy, "the harness runs nothing")) }
+    }
+
+    let table =
+        tableOf d.Document (fun _ -> async { return Error(CallError.Cancelled) })
+
+    let reply = serve host table (post route headers bytes)
+
+    match admitted.Value with
+    | Some admission when MethodDescriptor.name admission.Method <> MethodDescriptor.name d ->
+        Error(mismatch $"the server admitted {MethodDescriptor.name admission.Method}")
+    | Some admission when Server.statedVersion headers <> Some admission.Version ->
+        Error(mismatch $"the server read the request under version {admission.Version}")
+    | Some admission -> Ok admission.Arguments
+    | None ->
+        match reply.Status, reply.Body |> Option.map Envelope.read with
+        | 400, Some(Ok(CallError.Decode(DecodeSubject.Arguments, [ refusal ]))) when framed reply -> Error refusal
+        | status, body -> Error(mismatch $"the server answered {status} with {body}")
+
 /// The server core, in the server's role.
 let server: Subject = {
     WriteRequest = None
-    // Served to a table of the whole fixture contract. A request that reads reaches the host's admission, which keeps
-    // what it was handed and admits nothing; one that does not is answered with the envelope, whose one refusal is the
-    // answer.
-    ReadRequest =
-        Some(fun d route headers bytes ->
-            let admitted = ref None
-
-            let host: ServerHost<unit, unit> = {
-                MaxBodyBytes = None
-                Admit =
-                    fun () admission ->
-                        admitted.Value <- Some admission
-                        async { return Error(CallError.Refused(RefusalReason.Policy, "the harness runs nothing")) }
-            }
-
-            let table =
-                tableOf d.Document (fun _ -> async { return Error(CallError.Cancelled) })
-
-            let reply = now (Server.serve host table () (post route headers bytes))
-
-            match admitted.Value with
-            | Some admission when MethodDescriptor.name admission.Method <> MethodDescriptor.name d ->
-                Error(mismatch $"the server admitted {MethodDescriptor.name admission.Method}")
-            | Some admission when Server.statedVersion headers <> Some admission.Version ->
-                Error(mismatch $"the server read the request under version {admission.Version}")
-            | Some admission -> Ok admission.Arguments
-            | None ->
-                match reply.Status, reply.Body |> Option.map Envelope.read with
-                | 400, Some(Ok(CallError.Decode(DecodeSubject.Arguments, [ refusal ]))) when framed reply ->
-                    Error refusal
-                | status, body -> Error(mismatch $"the server answered {status} with {body}"))
+    ReadRequest = Some(readBy (fun host table request -> now (Server.serve host table () request)))
     WriteReply =
         Some(fun d value ->
             let answer () = async {
@@ -222,4 +273,118 @@ let server: Subject = {
     ReadError = None
     StatedVersion = Some(fun value -> Server.statedVersion [ Negotiation.Header, value ])
     Choose = None
+}
+
+/// A reply of a server of the binary profile whose body is text, as the reply the core profile's rules read: an
+/// error envelope is JSON whatever the request's encoding (section 10.5).
+let private asText (reply: BinaryServerReply) : ServerReply = {
+    Status = reply.Status
+    Headers = reply.Headers
+    Body =
+        reply.Body
+        |> Option.map (fun bytes -> Utf8.decode bytes |> Option.defaultValue "")
+}
+
+let private binaryMedia = Encoding.mediaType Encoding.Binary
+
+/// The server core serving the binary profile, in the server's role (section 10.5).
+let binaryServer: BinarySubject = {
+    WriteRequest = None
+    ReadRequest = Some(readBy (fun host table request -> asText (now (Server.serveBinary host table () request))))
+    WriteReply =
+        Some(fun d value ->
+            // The method with its arguments taken away, so that the empty arguments document is a request it admits:
+            // what is under test is the reply, which is written at the method's own result type.
+            let bare = {
+                d with
+                    Method = { d.Method with Arguments = [] }
+            }
+
+            let entry: DispatchEntry<unit> = {
+                Method = bare
+                Read =
+                    fun _ ->
+                        Ok {
+                            Arguments = []
+                            Run =
+                                fun () -> async {
+                                    return
+                                        Reply.write d value
+                                        |> Result.map Some
+                                        |> Result.mapError (fun reason -> CallError.Rejected(Category.System, reason))
+                                }
+                        }
+            }
+
+            match Server.register [ entry ] with
+            | Error faults -> Error(sprintf "the method does not register: %A" faults)
+            | Ok table ->
+                let version = Negotiation.first d.Method.Serves |> Option.defaultValue 1 |> string
+
+                let reply =
+                    now (
+                        Server.serveBinary
+                            admitAll
+                            table
+                            ()
+                            (post (MethodDescriptor.route d) [
+                                "Content-Type", binaryMedia
+                                Negotiation.Header, version
+                            ] [| 0xA0uy |])
+                    )
+
+                match reply.Status, reply.Body with
+                | 200, Some body when
+                    field "Cache-Control" reply.Headers = [ "no-store" ]
+                    && field "Content-Type" reply.Headers = [ binaryMedia ]
+                    ->
+                    Ok body
+                | status, _ -> Error $"the server answered {status} with {(asText reply).Body}")
+    ReadReply = None
+    // A request to a method that takes nothing and answers an int, with the case's two fields, served by a server
+    // that serves the profile or by one that does not. The encoding is the one the call ran and was answered in; a
+    // refusal is the envelope of a request that is not of this binding, in JSON, at its status.
+    Encoding =
+        Some(fun d serves contentType accept ->
+            let version = Negotiation.first d.Method.Serves |> Option.defaultValue 1 |> string
+
+            let headers =
+                (contentType |> Option.map (fun v -> "Content-Type", v) |> Option.toList)
+                @ (accept |> Option.map (fun v -> "Accept", v) |> Option.toList)
+                @ [ Negotiation.Header, version ]
+
+            let inBinary =
+                contentType
+                |> Option.exists (fun v -> v.Trim().ToLowerInvariant().StartsWith binaryMedia)
+
+            let request =
+                post (MethodDescriptor.route d) headers (if inBinary then [| 0xA0uy |] else Hash.utf8Bytes "{}")
+
+            let table = tableOf d.Document (fun _ -> async { return Ok(Some "3") })
+
+            let reply =
+                if serves then
+                    now (Server.serveBinary admitAll table () request)
+                else
+                    let r = now (Server.serve admitAll table () request)
+
+                    {
+                        Status = r.Status
+                        Headers = r.Headers
+                        Body = r.Body |> Option.map Hash.utf8Bytes
+                    }
+
+            let body = reply.Body |> Option.map List.ofArray
+
+            match reply.Status, field "Content-Type" reply.Headers with
+            | 200, [ "application/json" ] when body = Some(List.ofArray (Hash.utf8Bytes "3")) -> Ok Encoding.Json
+            | 200, [ media ] when media = binaryMedia && body = Some [ 3uy ] -> Ok Encoding.Binary
+            | (415 | 406), _ when
+                framed (asText reply)
+                && (match (asText reply).Body |> Option.map Envelope.read with
+                    | Some(Ok(CallError.Rejected(Category.User, _))) -> true
+                    | _ -> false)
+                ->
+                Error reply.Status
+            | status, _ -> failwith $"the server answered {status} with {(asText reply).Body}")
 }

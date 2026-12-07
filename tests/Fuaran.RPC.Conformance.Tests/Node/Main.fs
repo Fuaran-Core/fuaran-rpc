@@ -13,6 +13,8 @@ open Fuaran.RPC.Conformance.Tests
 let private failed =
     runAll "client corpus" (Corpus.casesFor host [ "caller", Subjects.client ])
     + runAll "server corpus" (Corpus.casesFor host [ "server", Subjects.server ])
+    + runAll "client corpus, binary profile" (Corpus.binaryCasesFor host [ "caller", Subjects.binaryClient ])
+    + runAll "server corpus, binary profile" (Corpus.binaryCasesFor host [ "server", Subjects.binaryServer ])
     + runAll "client" ClientTests.cases
     + runAll "server" ServerTests.cases
     + runAll "end to end" (EndToEndTests.cases host)

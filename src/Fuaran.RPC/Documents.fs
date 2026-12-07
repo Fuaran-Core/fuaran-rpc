@@ -89,6 +89,17 @@ module internal Typed =
         | Some fault -> Error(RenderFault.describe fault)
         | None -> Ok(Canonical.write Rendering.CrossHost j)
 
+    /// The wire value a binary document is the image of, at a type of the vocabulary (section 10.1).
+    let ofBinary (vocabulary: Idl) (t: IdlType) (body: byte[]) : Result<JVal, DecodeError> =
+        Cbor.read body |> Result.bind (BinaryImage.toWire vocabulary t)
+
+    /// The binary document of a wire value at a type of the vocabulary. A string that holds an unpaired surrogate has
+    /// no UTF-8 bytes, so it has no binary document, as it has no canonical text (section 2.4).
+    let toBinary (vocabulary: Idl) (t: IdlType) (j: JVal) : Result<byte[], string> =
+        match Json.firstRenderFault true j with
+        | Some fault -> Error(RenderFault.describe fault)
+        | None -> BinaryImage.ofWire vocabulary t j |> Result.map Cbor.write
+
     /// Whether a value lies inside an argument's declared constraint (section 3.4): both ends inclusive, a string's
     /// length counted in UTF-16 code units.
     let inside (c: ArgumentConstraint) (v: IdlValue) : bool =
@@ -148,15 +159,52 @@ module Request =
     let read (d: MethodDescriptor) (text: string) : Result<Arguments, DecodeError> =
         Reading.parse text |> Result.bind (ofJson d)
 
+    /// The arguments as the arguments document's wire value, as it is written: an `omitDefault` argument at its
+    /// default left out, a set in its canonical order.
+    let private written (d: MethodDescriptor) (arguments: Arguments) : Result<JVal, string> =
+        match constraints d arguments with
+        | Error refusal -> Error(DecodeError.render refusal)
+        | Ok _ -> Typed.toJson (Typed.vocabulary d Typed.argumentsType) (VRecord arguments)
+
     /// Write a request's body in canonical text. Arguments a server would refuse (an absent `required` argument, a name
     /// the method does not declare, a value its type or constraint does not admit) are refused with the reason. An
     /// `omitDefault` argument at its default is left out.
     let write (d: MethodDescriptor) (arguments: Arguments) : Result<string, string> =
-        match constraints d arguments with
-        | Error refusal -> Error(DecodeError.render refusal)
-        | Ok _ ->
-            Typed.toJson (Typed.vocabulary d Typed.argumentsType) (VRecord arguments)
-            |> Result.bind Typed.render
+        written d arguments |> Result.bind Typed.render
+
+    /// The wire value a binary arguments document is the image of (section 10.1): the bytes read as one item in its
+    /// one spelling, and each item taken to the wire value its type's text spells. It is not yet judged: `ofJson`
+    /// judges it, as it judges a text's.
+    let ofBinary (d: MethodDescriptor) (body: byte[]) : Result<JVal, DecodeError> =
+        Typed.ofBinary (Typed.vocabulary d Typed.argumentsType) Typed.argumentsType body
+
+    /// The binary document of an arguments document's wire value, as `ofJson` admitted it or as the encoder wrote it.
+    let toBinary (d: MethodDescriptor) (body: JVal) : Result<byte[], string> =
+        Typed.toBinary (Typed.vocabulary d Typed.argumentsType) Typed.argumentsType body
+
+    /// Read a request's body in the binary encoding (section 10.4): the same arguments, and for a fault sections 4 and
+    /// 5.3 describe the same refusal, as `read` gives the text the bytes are the image of.
+    let readBinary (d: MethodDescriptor) (body: byte[]) : Result<Arguments, DecodeError> =
+        ofBinary d body |> Result.bind (ofJson d)
+
+    /// Write a request's body in the binary encoding: the one binary document of the arguments `write` writes the
+    /// canonical text of, and refused where `write` refuses.
+    let writeBinary (d: MethodDescriptor) (arguments: Arguments) : Result<byte[], string> =
+        written d arguments |> Result.bind (toBinary d)
+
+    /// The canonical text of the arguments a binary document holds.
+    let textOfBinary (d: MethodDescriptor) (body: byte[]) : Result<string, DecodeError> =
+        readBinary d body
+        |> Result.bind (fun arguments ->
+            write d arguments
+            |> Result.mapError (DecodeError.make DecodeCode.OutOfRange "arguments that have a canonical text"))
+
+    /// The binary document of the arguments a text holds.
+    let binaryOfText (d: MethodDescriptor) (text: string) : Result<byte[], DecodeError> =
+        read d text
+        |> Result.bind (fun arguments ->
+            writeBinary d arguments
+            |> Result.mapError (DecodeError.make DecodeCode.OutOfRange "arguments that have a binary document"))
 
 /// The body of a successful reply: the result, bare (specification section 5.4). A method that declares `nothing`
 /// answers no document, so neither direction has one to read or write for it.
@@ -177,8 +225,47 @@ module Reply =
     let read (d: MethodDescriptor) (text: string) : Result<IdlValue, DecodeError> =
         Reading.parse text |> Result.bind (ofJson d)
 
-    /// Write a successful reply's body in canonical text: the result value itself, with no wrapper.
-    let write (d: MethodDescriptor) (result: IdlValue) : Result<string, string> =
+    /// The result as its wire value, as it is written.
+    let private written (d: MethodDescriptor) (result: IdlValue) : Result<JVal, string> =
         match d.Method.Result with
         | None -> Error nothing
-        | Some t -> Typed.toJson (Typed.vocabulary d t) result |> Result.bind Typed.render
+        | Some t -> Typed.toJson (Typed.vocabulary d t) result
+
+    /// Write a successful reply's body in canonical text: the result value itself, with no wrapper.
+    let write (d: MethodDescriptor) (result: IdlValue) : Result<string, string> =
+        written d result |> Result.bind Typed.render
+
+    /// The wire value a binary result is the image of (section 10.1), not yet judged: `ofJson` judges it.
+    let ofBinary (d: MethodDescriptor) (body: byte[]) : Result<JVal, DecodeError> =
+        match d.Method.Result with
+        | None -> Error(DecodeError.make DecodeCode.SchemaFault "a declared result type" nothing)
+        | Some t -> Typed.ofBinary (Typed.vocabulary d t) t body
+
+    /// The binary document of a result's wire value, as `ofJson` admitted it or as the encoder wrote it.
+    let toBinary (d: MethodDescriptor) (body: JVal) : Result<byte[], string> =
+        match d.Method.Result with
+        | None -> Error nothing
+        | Some t -> Typed.toBinary (Typed.vocabulary d t) t body
+
+    /// Read a successful reply's body in the binary encoding (section 10.4). No bytes are `InvalidJson` at the empty
+    /// path, as an empty text is.
+    let readBinary (d: MethodDescriptor) (body: byte[]) : Result<IdlValue, DecodeError> =
+        ofBinary d body |> Result.bind (ofJson d)
+
+    /// Write a successful reply's body in the binary encoding: the result's item, with no wrapper.
+    let writeBinary (d: MethodDescriptor) (result: IdlValue) : Result<byte[], string> =
+        written d result |> Result.bind (toBinary d)
+
+    /// The canonical text of the result a binary document holds.
+    let textOfBinary (d: MethodDescriptor) (body: byte[]) : Result<string, DecodeError> =
+        readBinary d body
+        |> Result.bind (fun result ->
+            write d result
+            |> Result.mapError (DecodeError.make DecodeCode.OutOfRange "a result that has a canonical text"))
+
+    /// The binary document of the result a text holds.
+    let binaryOfText (d: MethodDescriptor) (text: string) : Result<byte[], DecodeError> =
+        read d text
+        |> Result.bind (fun result ->
+            writeBinary d result
+            |> Result.mapError (DecodeError.make DecodeCode.OutOfRange "a result that has a binary document"))

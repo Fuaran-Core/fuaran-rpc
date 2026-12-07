@@ -3,8 +3,25 @@
 
 namespace Fuaran.RPC
 
-/// Version negotiation (specification section 7): the header a request states its schema version in, what a server
-/// answers, and what a caller sends.
+/// The encoding of a call's two documents, its arguments and its result: the text of the core profile, or the binary
+/// encoding of the binary profile (specification sections 5.2 and 10).
+[<RequireQualifiedAccess>]
+type Encoding =
+    | Json
+    | Binary
+
+/// The media type that names each encoding.
+[<RequireQualifiedAccess>]
+module Encoding =
+
+    /// `application/json` (section 5.2) or `application/cbor` (section 10.5).
+    let mediaType (encoding: Encoding) : string =
+        match encoding with
+        | Encoding.Json -> "application/json"
+        | Encoding.Binary -> "application/cbor"
+
+/// Negotiation: the schema version a request states, what a server answers and what a caller sends (specification
+/// section 7), and the encoding a request chooses (sections 5.6 and 10.5).
 [<RequireQualifiedAccess>]
 module Negotiation =
 
@@ -51,3 +68,62 @@ module Negotiation =
     /// chosen version for this call does not send it again.
     let choose (spoken: int list) (served: int list) : int option =
         spoken |> List.filter (fun v -> List.contains v served) |> first
+
+    /// A media type and its parameters: the type in lower case, each parameter as a lower-case name and its value.
+    let private mediaType (value: string) : string * (string * string) list =
+        match value.Split(';') |> List.ofArray with
+        | [] -> "", []
+        | first :: parameters ->
+            first.Trim().ToLowerInvariant(),
+            parameters
+            |> List.map (fun p ->
+                match p.IndexOf '=' with
+                | -1 -> p.Trim().ToLowerInvariant(), ""
+                | at -> p.Substring(0, at).Trim().ToLowerInvariant(), p.Substring(at + 1).Trim())
+
+    /// The encoding a request is read and answered in, or the status it is refused with: checks 3 and 4 of section
+    /// 5.6, as section 10.5 reads them for a server that serves the binary profile and as section 5.6 states them for
+    /// one that does not. `contentType` and `accept` are the values of the request's fields of those names, one per
+    /// field line.
+    ///
+    /// Check 3: exactly one `Content-Type`, which is `application/json` with `charset=utf-8` and no other parameter,
+    /// or, when the binary profile is served, `application/cbor` with no parameter; otherwise `Error 415`. Check 4:
+    /// an `Accept` field, when present, admits the media type of that encoding: a media range of it, of every
+    /// `application` type or of every type, whose weight is not zero; otherwise `Error 406`. Several fields are read
+    /// as one list, as HTTP joins them.
+    let encoding (servesBinary: bool) (contentType: string list) (accept: string list) : Result<Encoding, int> =
+        let sent =
+            match contentType with
+            | [ value ] ->
+                match mediaType value with
+                | "application/json", parameters when
+                    parameters
+                    |> List.forall (fun (name, v) ->
+                        name = "charset"
+                        && System.String.Equals(v.Trim('"'), "utf-8", System.StringComparison.OrdinalIgnoreCase))
+                    ->
+                    Some Encoding.Json
+                | "application/cbor", [] when servesBinary -> Some Encoding.Binary
+                | _ -> None
+            | _ -> None
+
+        match sent with
+        | None -> Error 415
+        | Some encoding ->
+            let media = Encoding.mediaType encoding
+
+            let admitted =
+                List.isEmpty accept
+                || accept
+                   |> List.collect (fun v -> v.Split(',') |> List.ofArray)
+                   |> List.exists (fun range ->
+                       let t, parameters = mediaType range
+
+                       let weightZero =
+                           parameters
+                           |> List.exists (fun (name, v) ->
+                               name = "q" && v.Length > 0 && v |> Seq.forall (fun c -> c = '0' || c = '.'))
+
+                       not weightZero && (t = media || t = "application/*" || t = "*/*"))
+
+            if admitted then Ok encoding else Error 406

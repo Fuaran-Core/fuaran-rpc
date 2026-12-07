@@ -153,6 +153,83 @@ module MethodBinding =
             |> Result.bind (fun reply -> Reply.ofJson b.Method reply |> Result.bind (fun _ -> decode reply))
         | _ -> Error(DecodeError.make DecodeCode.SchemaFault "a binding that agrees with its method" (mismatch b))
 
+    /// The request's body for these arguments in the binary encoding (section 10.4): the binary document of the
+    /// arguments `writeArguments` writes the text of, refused where it refuses.
+    let writeBinaryArguments
+        (b: MethodBinding<'Arguments, 'Result>)
+        (arguments: 'Arguments)
+        : Result<byte[], DecodeError> =
+        b.EncodeArguments arguments
+        |> Request.ofJson b.Method
+        |> Result.bind (fun admitted ->
+            Request.writeBinary b.Method admitted
+            |> Result.mapError (DecodeError.make DecodeCode.OutOfRange "arguments that have a binary document"))
+
+    /// Read a request's body in the binary encoding: what `readArguments` reads from the text the bytes are the image
+    /// of, with the same refusals.
+    let readBinaryArguments
+        (b: MethodBinding<'Arguments, 'Result>)
+        (bytes: byte[])
+        : Result<Arguments * 'Arguments, DecodeError> =
+        Request.ofBinary b.Method bytes
+        |> Result.bind (fun body ->
+            Request.ofJson b.Method body
+            |> Result.bind (fun admitted -> b.DecodeArguments body |> Result.map (fun typed -> admitted, typed)))
+
+    /// The body of a reply that answers this result in the binary encoding: `Some` binary document, or `None` for a
+    /// method that answers nothing.
+    let writeBinaryResult (b: MethodBinding<'Arguments, 'Result>) (result: 'Result) : Result<byte[] option, string> =
+        match b.Result, b.Method.Method.Result with
+        | ResultBinding.Nothing _, None -> Ok None
+        | ResultBinding.Value(encode, _), Some _ ->
+            encode result
+            |> Reply.ofJson b.Method
+            |> Result.mapError DecodeError.render
+            |> Result.bind (Reply.writeBinary b.Method)
+            |> Result.map Some
+        | _ -> Error(mismatch b)
+
+    /// Read a reply to a call that ran, in the binary encoding: `Some` body of a 200, `None` for a 204. No body, for a
+    /// method that answers a value, is `InvalidJson` at the empty path, as no bytes are.
+    let readBinaryResult (b: MethodBinding<'Arguments, 'Result>) (body: byte[] option) : Result<'Result, DecodeError> =
+        match b.Result, b.Method.Method.Result with
+        | ResultBinding.Nothing value, None -> Ok value
+        | ResultBinding.Value(_, decode), Some _ ->
+            Reply.ofBinary b.Method (defaultArg body [||])
+            |> Result.bind (fun reply -> Reply.ofJson b.Method reply |> Result.bind (fun _ -> decode reply))
+        | _ -> Error(DecodeError.make DecodeCode.SchemaFault "a binding that agrees with its method" (mismatch b))
+
+/// One method's two documents in the binary encoding (specification section 10), at the host's types: what a
+/// generator writes beside each method's binding. Each function goes between the host's value and the bytes through
+/// the wire value alone; no text is written or read on the way.
+type BinaryCodec<'Arguments, 'Result> = {
+    /// The method.
+    Method: MethodDescriptor
+    /// The binary document of these arguments, or the refusal a server would give them.
+    EncodeArguments: 'Arguments -> Result<byte[], DecodeError>
+    /// The arguments a binary document holds: by name, as a gate judges them, and at the host's types.
+    DecodeArguments: byte[] -> Result<Arguments * 'Arguments, DecodeError>
+    /// The body of a reply that answers this result: `Some` binary document, or `None` for a method that answers
+    /// nothing.
+    EncodeResult: 'Result -> Result<byte[] option, string>
+    /// The result of a reply to a call that ran: `Some` body of a 200, `None` for a 204.
+    DecodeResult: byte[] option -> Result<'Result, DecodeError>
+}
+
+/// Building a method's binary codec.
+[<RequireQualifiedAccess>]
+module BinaryCodec =
+
+    /// The binary codec of a bound method: its documents are the images of the ones the binding writes and reads as
+    /// text, so a value has one meaning and a fault one refusal in both encodings (section 10.1).
+    let ofBinding (b: MethodBinding<'Arguments, 'Result>) : BinaryCodec<'Arguments, 'Result> = {
+        Method = b.Method
+        EncodeArguments = MethodBinding.writeBinaryArguments b
+        DecodeArguments = MethodBinding.readBinaryArguments b
+        EncodeResult = MethodBinding.writeBinaryResult b
+        DecodeResult = MethodBinding.readBinaryResult b
+    }
+
 /// Building a call from a bound method.
 [<RequireQualifiedAccess>]
 module Call =
