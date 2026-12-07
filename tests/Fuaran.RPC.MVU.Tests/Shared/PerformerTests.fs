@@ -85,7 +85,7 @@ let private effects: Case list = [
         equal expect "no path" "http://localhost" (Performer.originOf "http://localhost")
         equal expect "no scheme" "stock" (Performer.originOf "stock")
 
-    case "the kinds: one per call and one per query, each listing the one reply kind it may produce"
+    case "the kinds: one per call, query and stream, two per job, each listing the one reply kind it may produce"
     <| fun expect ->
         let kinds = InventoryEffects.kinds (Untrusted "stock.test")
 
@@ -99,6 +99,9 @@ let private effects: Case list = [
                 "fuaran.rpc/Inventory.put"
                 "fuaran.rpc/Inventory.reserve"
                 "fuaran.rpc/Inventory.get/query"
+                "fuaran.rpc/Inventory.watch"
+                "fuaran.rpc/Inventory.export"
+                "fuaran.rpc/Inventory.export/watch"
             ]
             (kinds |> List.map _.Id)
 
@@ -112,10 +115,17 @@ let private effects: Case list = [
                 [ "Inventory.put" ]
                 [ "Inventory.reserve" ]
                 [ "Inventory.get" ]
+                [ "Inventory.watch" ]
+                [ "Inventory.export" ]
+                [ "Inventory.export" ]
             ]
             (kinds |> List.map _.Replies)
 
-        equal expect "the shapes" [ Call; Call; Call; Call; Call; Stream ] (kinds |> List.map _.Shape)
+        equal
+            expect
+            "the shapes"
+            [ Call; Call; Call; Call; Call; Stream; Stream; Call; Stream ]
+            (kinds |> List.map _.Shape)
 
         for kind in kinds do
             equal expect $"whose content {kind.Id} answers with" (Untrusted "stock.test") kind.Answers

@@ -696,3 +696,71 @@ served request. A subject that lacks a direction its role needs fails the count,
 
 `<FuaranRpcSpecificationCommit>` moves to the commit that holds the specification 0.2.0, in this change. The
 `<Version>` stays 0.1.0: the slot is an untagged draft, and everything this change adds is an addition (STABILITY).
+
+## D33 — The three further profiles sit beside the core one: `serve` and `register` are unchanged (2026-12-07, fuaran-core#775)
+
+**Decided.** The specification 0.3.0 adds batching, streaming and jobs (its sections 11 to 13), each JSON only. The
+runtime gains their documents (`Batch`, `Stream`, `Job`), pure and host-neutral. The server core answers them in a
+new function, `Server.serveProfiles`, over a table `Server.registerProfiles` builds from call and job entries and
+stream entries; its answer is a `ServerAnswer`, a whole reply or a streaming one whose body the host writes as the
+frames are handed over. `Server.serve` and `Server.register` answer and refuse what they did before, so a host that
+serves the core profile alone is unchanged, and a server without the profiles answers `$batch` with `refused`,
+`unknownMethod`, as section 11.1 requires. The pin moves to the commit that holds the specification 0.3.0, and the
+`<Version>` stays 0.1.0: the slot is an untagged draft (STABILITY).
+
+## D34 — A server keeps no idempotency keys; the host's admission is handed each call's key (2026-12-07, fuaran-core#775)
+
+**Decided.** Section 11.4 lets a server keep keys and does not require it. The server core keeps none: `Admission`
+gains `Key`, the call's key from the batch or from `Fuaran-Rpc-Idempotency-Key`, and a host that keeps keys does so
+in its admission, where it already judges the call. Keeping them in the core would be a store with a lifetime and a
+size the core has no ground to choose.
+
+## D35 — A job runs under a store the host supplies; its work is a plain dispatch entry (2026-12-07, fuaran-core#775)
+
+**Decided.** `JobStore` holds each job under a handle from a source the host gives it, with its owner, and begins
+its work through a scheduler the host gives it; a watch by another principal is answered as one of a handle the
+store does not hold. A job's work is an ordinary `DispatchEntry`, so the generator writes it as it writes a call's;
+progress is reported through `JobStore.Progress`, and a host that ends a job by other means calls
+`JobStore.Complete`. There is no cancel request (section 13.6), so the store has no cancel. `JobStore.Forget` drops a
+finished job; when to drop it is the host's.
+
+## D36 — The client reads a stream to the end of its body; a stream is never sent again (2026-12-07, fuaran-core#775)
+
+**Decided.** A terminal frame decides the outcome only once the body has ended with nothing after it: the
+vector `stream/reject-after-end` refuses bytes after `end`, so a reader that stopped at the frame would miss the
+refusal. The streaming request is negotiated as a call is, so a `versionUnsupported` before the stream began is
+sent once more; otherwise a stream is not sent again, since calling it again begins it again. A body that ends with
+no terminal frame is `transport` with no status (section 12.5). The bytes arrive through a `StreamEgress` the
+caller supplies, beside its transport: `Fuaran.Transport` carries whole bodies, and it is not changed here.
+
+## D37 — `Client.sendBatch` chunks at 32, sends one call alone, and falls back to single sends (2026-12-07, fuaran-core#775)
+
+**Decided.** A run of more than 32 calls goes as several batches, one after another; one call goes alone with its
+key in the header field, as section 11.8 suggests. A server that answers the batch `refused`, `unknownMethod` ran
+nothing, and each call is then sent alone. A call answered `versionUnsupported` inside a batch is sent once more,
+under the version negotiation chooses, in a later batch. A batch answered 200 is not sent again for any one call in
+it: each reply is that call's outcome. A batch whose outcome is unknown is sent again only when every call in it is
+declared idempotent.
+
+## D38 — The MVU performer sends a drain as one batch by default; streams and jobs are resources (2026-12-07, fuaran-core#775)
+
+**Decided.** `BatchSender.batched` sends a drain's calls as one request, and `Performer.optionsOver` chooses it;
+`BatchSender.singly` remains for a server that should not see the keys. A stream is a resource the model lists, and
+disposing it stops it, which abandons its request. A job's start is a handled effect sent when the drain ends, with
+a key of its own, and its watch is a resource keyed by the job's handle, so the model is where the handle lives: a
+session restored from the model watches the job again, and stopping the watch never cancels the job.
+`PerformerOptions` gains `Client` and `Egress`, the client the performer's own requests are made with and the egress
+streams and watches are read through; `optionsOver` sets the client it is given and no egress. A stream or a watch
+hands the application a `StreamEvent`, each item and then the outcome, and nothing after the model stopped listing
+it.
+
+## D39 — The generator writes streams and jobs (2026-12-07, fuaran-core#775)
+
+**Decided.** In F#, every method gets a call in `<Contract>.Calls` and a slot in `<Contract>.Server`: a job's slot
+is a call's, and a stream's hands each result to a function that answers `false` once the caller has gone.
+`entries` stays the core profile's, one per call; a job's entry is in `jobs` and a stream's in `streams`, and a host
+registers them with `Server.registerProfiles`. No binary codec is written for a stream or a job. `Effects.fs` gains a
+stream type and its event type, and per job a job type, its started type, a watch type keyed by the handle and its
+event type, with their kinds and lines; a contract with streams or jobs and no call now gets the file. The six new
+type names join the names `NameTaken` refuses a contract to take. The TypeScript client gives a stream or a job its
+types and no member: the TypeScript runtime has no streaming reader yet.

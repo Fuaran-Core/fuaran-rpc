@@ -354,7 +354,8 @@ let cases: Case list = [
             Sample.Stock.Declaration.Identity
             ("sha256:" + Fuaran.Core.Hash.sha256Hex Sample.Stock.Declaration.Text)
 
-    case "a method of shape stream or job gets no call and no entry in either client"
+    case
+        "a method of shape stream or job gets an F# call and server slot, and no binary codec, core entry or TypeScript call"
     <| fun expect ->
         let generated = files sample.Value
         let manifest = readJson generated.[Generate.ManifestName]
@@ -372,13 +373,30 @@ let cases: Case list = [
         let fsharp = generated.["Contract.fs"]
         let typescript = generated.["client.ts"]
 
+        // The core entries: the list `entries` builds, up to its end.
+        let entries =
+            let from =
+                fsharp.IndexOf("    let entries (server: Server<'Context>)", StringComparison.Ordinal)
+
+            fsharp.Substring(from, fsharp.IndexOf("    ]", from, StringComparison.Ordinal) - from)
+
         for id in [ "watch"; "export" ] do
-            expect $"the F# client has a call for {id}" (not (fsharp.Contains $"        let {id} ("))
-            expect $"the F# server has a slot for {id}" (not (fsharp.Contains $"        {id}: 'Context"))
+            expect $"the F# client has no call for {id}" (fsharp.Contains $"        let {id} (")
+            expect $"the F# server has no slot for {id}" (fsharp.Contains $"        {id}: 'Context")
+            expect $"the F# binary codec of {id} is written" (not (fsharp.Contains $"        let {id}: BinaryCodec<"))
+            expect $"the F# core entry of {id} is written" (not (entries.Contains $"Methods.{id} "))
             expect $"the F# binding of {id} is missing" (fsharp.Contains $"        let {id}: MethodBinding<")
             expect $"the TypeScript client has a call for {id}" (not (typescript.Contains $"  {id}: ("))
 
-        // The check above would pass on a text that held no call at all.
+        expect
+            "the job's entry"
+            (fsharp.Contains "    let jobs (server: Server<'Context>) : DispatchEntry<'Context> list = [")
+
+        expect "the stream's entry" (fsharp.Contains "        StreamEntry.ofBinding Methods.watch server.watch")
+
+        // The checks above would pass on a text that held no binary codec at all.
+        expect "the F# binary codec of get" (fsharp.Contains "        let get: BinaryCodec<")
+        expect "the core entry of get" (entries.Contains "Methods.get ")
         expect "the F# client has a call for get" (fsharp.Contains "        let get (")
         expect "the F# server has a slot for get" (fsharp.Contains "        get: 'Context")
         expect "the TypeScript client has a call for get" (typescript.Contains "  get: (")
@@ -402,14 +420,31 @@ let cases: Case list = [
             ] do
             expect $"Effects.fs does not hold: {declared}" (effects.Contains declared)
 
-        // A method of shape stream or job is no call, so it has no case; and only a method that declares a cache
-        // lifetime is a query.
+        // A method of shape stream or job is no call, so the call type has no case for it; and only a method that
+        // declares a cache lifetime is a query.
+        let callType =
+            let from = effects.IndexOf("type InventoryCall =", StringComparison.Ordinal)
+            effects.Substring(from, effects.IndexOf("type InventoryReply =", StringComparison.Ordinal) - from)
+
         for id in [ "Watch"; "Export" ] do
-            expect $"Effects.fs has a case for {id}" (not (effects.Contains $"    | {id}"))
+            expect $"the call type has a case for {id}" (not (callType.Contains $"    | {id}"))
+
+        for declared in
+            [
+                "type InventoryStream ="
+                "    | Watch of arguments: Types.InventoryWatchArguments"
+                "type InventoryJob ="
+                "type InventoryWatch ="
+                "    | Export of handle: string"
+                "    let stream"
+                "    let startJob"
+                "    let watch"
+            ] do
+            expect $"Effects.fs does not hold: {declared}" (effects.Contains declared)
 
         let queries =
             let from = effects.IndexOf("type InventoryQuery =", StringComparison.Ordinal)
-            effects.Substring(from, effects.IndexOf("module InventoryEffects =", StringComparison.Ordinal) - from)
+            effects.Substring(from, effects.IndexOf("type InventoryStream =", StringComparison.Ordinal) - from)
 
         expect
             "the query type has no case for get"
@@ -425,7 +460,7 @@ let cases: Case list = [
 
         equal expect "the files of the projection mvu-effects" [ [ "Effects.fs" ] ] projection
 
-    case "a contract with no cached method has no query type, and one with no call has no effects at all"
+    case "a contract with no cached method has no query type, and one with no call has effects for its job alone"
     <| fun expect ->
         let withMethod (method: string) =
             """{"version":1,"contracts":[{"name":"Clock","methods":["""
@@ -458,7 +493,9 @@ let cases: Case list = [
 
         let job = names (withMethod (tick ",\"shape\":\"job\""))
         expect "Contract.fs is written for a contract with no call" (job.ContainsKey "Contract.fs")
-        expect "Effects.fs is written for a contract with no call" (not (job.ContainsKey "Effects.fs"))
+        expect "Effects.fs is not written for a contract whose one method is a job" (job.ContainsKey "Effects.fs")
+        expect "the job's case" (job.["Effects.fs"].Contains "type ClockJob =")
+        expect "a call type with no call" (not (job.["Effects.fs"].Contains "ClockCall"))
 
         // The names the effects add are refused where the document already has them: a second contract named as
         // the first's reply type, and two methods whose cases would have one name.
@@ -476,6 +513,18 @@ let cases: Case list = [
             (nameOf (
                 two.Replace("]}],\"enums\"", "]},{\"name\":\"ClockReply\",\"methods\":[" + tick "" + "]}],\"enums\"")
             ))
+
+        for suffix in [ "Stream"; "StreamEvent"; "Job"; "Started"; "Watch"; "JobEvent" ] do
+            equal
+                expect
+                $"a contract named as another's {suffix} type"
+                "NameTaken"
+                (nameOf (
+                    two.Replace(
+                        "]}],\"enums\"",
+                        "]},{\"name\":\"Clock" + suffix + "\",\"methods\":[" + tick "" + "]}],\"enums\""
+                    )
+                ))
 
         equal
             expect

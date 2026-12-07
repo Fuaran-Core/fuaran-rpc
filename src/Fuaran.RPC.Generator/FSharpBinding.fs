@@ -15,12 +15,10 @@ open Fuaran.RPC
 ///   * `Codec.fs`: the encoder and the strict decoder of each of those records, as `Gen.fsharpCodecModule` writes
 ///     them over those types.
 ///   * `Contract.fs`: what this generator adds. The document's text and identity; per method a binding of its
-///     descriptor to those codecs; per method of shape `call` a client proxy member and a slot in the record a host
-///     implements, with the dispatch entries built from it; and every method's registration in the capability
+///     descriptor to those codecs; per method a client proxy member and a slot in the record a host implements;
+///     per method of shape `call` a binary codec and a dispatch entry, per job a dispatch entry its server runs
+///     under a job store, and per stream a stream entry; and every method's registration in the capability
 ///     registry.
-///
-/// A method of shape `stream` or `job` gets its binding and its registration and nothing more: how such a method
-/// travels is not part of the core profile, and nothing here anticipates it.
 module internal FSharpBinding =
 
     /// The words F# keeps or reserves: an identifier that is one is written between double backticks.
@@ -350,13 +348,16 @@ module internal FSharpBinding =
             | None -> [ $"{i}    Result = ResultBinding.Nothing()" ]
 
         methodDoc i m
-        @ (if isCall m then
-               []
-           else
-               [
-                   $"{i}/// How a {Text.shape d.Method} travels is not part of the core profile: the method is bound and registered, and"
-                   $"{i}/// no call and no dispatch entry is generated for it."
-               ])
+        @ (match d.Method.Shape with
+           | MethodShape.Call -> []
+           | MethodShape.Stream -> [
+               $"{i}/// A stream travels by the streaming profile (specification section 12): a caller sends it with"
+               $"{i}/// `Client.stream`, and a server serves it with `Server.serveProfiles`."
+             ]
+           | MethodShape.Job -> [
+               $"{i}/// A job travels by the jobs profile (specification section 13): a caller starts it with"
+               $"{i}/// `Client.startJob` and watches it with `Client.watch`, and a server serves it with `Server.serveProfiles`."
+             ])
         @ [
             $"{i}let {ident d.Method.Id}: MethodBinding<{arguments}, {result}> = {{"
             $"{i}    Method = Declaration.find {literal d.Contract} {literal d.Method.Id}"
@@ -369,13 +370,19 @@ module internal FSharpBinding =
     let private contractModule (contract: IdlContract) (methods: (MethodPlan * string * string) list) : string list =
         let calls = methods |> List.filter (fun (m, _, _) -> isCall m)
 
+        let shaped (shape: MethodShape) =
+            methods |> List.filter (fun (m, _, _) -> m.Descriptor.Method.Shape = shape)
+
+        let streams = shaped MethodShape.Stream
+        let jobs = shaped MethodShape.Job
+
         let said =
             match contract.Doc with
             | Some doc -> ": " + xml (Text.oneLine doc)
             | None -> "."
 
         let proxy = [
-            for m, arguments, result in calls do
+            for m, arguments, result in methods do
                 let id = ident m.Descriptor.Method.Id
                 yield! methodDoc "        " m
 
@@ -387,19 +394,11 @@ module internal FSharpBinding =
                 ""
         ]
 
-        let served =
+        let binary =
             if List.isEmpty calls then
                 []
             else
                 [
-                    "    /// The calls a caller makes: one member per method of shape `call`. Each answers a value, the call"
-                    "    /// ready to send; building it sends nothing. A reply is `Result<'Result, CallError>`, one level deep."
-                    "    [<RequireQualifiedAccess>]"
-                    "    module Calls ="
-                    ""
-                ]
-                @ proxy
-                @ [
                     "    /// The binary encoding of each call's two documents (specification section 10): one codec per method"
                     "    /// of shape `call`, between the host's types and the bytes of a request or of a reply in that encoding."
                     "    /// Each document is the image of the one the method's binding writes as text. A caller that sends with"
@@ -416,17 +415,51 @@ module internal FSharpBinding =
                         $"        let {id}: BinaryCodec<{arguments}, {result}> = BinaryCodec.ofBinding Methods.{id}"
                         ""
                 ]
+
+        let listed (doc: string list) (name: string) (entry: string) (constructor: string) members =
+            if List.isEmpty members then
+                []
+            else
+                doc
+                @ [ $"    let {name} (server: Server<'Context>) : {entry}<'Context> list = [" ]
                 @ [
-                    "    /// What a host implements to serve the contract: one function per method of shape `call`, given the"
-                    "    /// host's context and the arguments. Each answers its result, or the one error the call ends in:"
-                    "    /// `CallError.Declined` for an error of the method's own, `CallError.Rejected` for one a category names."
+                    for m, _, _ in members do
+                        let id = ident m.Descriptor.Method.Id
+                        $"        {constructor} Methods.{id} server.{id}"
+                ]
+                @ [ "    ]"; "" ]
+
+        let served =
+            if List.isEmpty methods then
+                []
+            else
+                [
+                    "    /// The calls a caller makes: one member per method. Each answers a value, the call ready to send;"
+                    "    /// building it sends nothing. A reply is `Result<'Result, CallError>`, one level deep. A call of a"
+                    "    /// method of shape `stream` is sent with `Client.stream`, and one of shape `job` with `Client.startJob`."
+                    "    [<RequireQualifiedAccess>]"
+                    "    module Calls ="
+                    ""
+                ]
+                @ proxy
+                @ binary
+                @ [
+                    "    /// What a host implements to serve the contract: one function per method, given the host's context and"
+                    "    /// the arguments. A call or a job answers its result, or the one error it ends in: `CallError.Declined`"
+                    "    /// for an error of the method's own, `CallError.Rejected` for one a category names. A stream hands each"
+                    "    /// result to the function it is given, which answers `false` once the caller has gone, and answers the"
+                    "    /// outcome the stream ends in."
                     "    type Server<'Context> = {"
                 ]
                 @ [
-                    for m, arguments, result in calls do
+                    for m, arguments, result in methods do
                         yield! methodDoc "        " m
+                        let id = ident m.Descriptor.Method.Id
 
-                        $"        {ident m.Descriptor.Method.Id}: 'Context -> {arguments} -> Async<Result<{result}, CallError>>"
+                        match m.Descriptor.Method.Shape with
+                        | MethodShape.Stream ->
+                            $"        {id}: 'Context -> {arguments} -> ({result} -> Async<bool>) -> Async<Result<unit, CallError>>"
+                        | _ -> $"        {id}: 'Context -> {arguments} -> Async<Result<{result}, CallError>>"
                 ]
                 @ [
                     "    }"
@@ -440,6 +473,23 @@ module internal FSharpBinding =
                         $"        DispatchEntry.ofBinding Methods.{id} server.{id}"
                 ]
                 @ [ "    ]"; "" ]
+                @ listed
+                    [
+                        "    /// The work of each method of shape `job`, as dispatch entries a server runs under its job store:"
+                        "    /// `Server.registerProfiles (entries server @ jobs server) (streams server)`."
+                    ]
+                    "jobs"
+                    "DispatchEntry"
+                    "DispatchEntry.ofBinding"
+                    jobs
+                @ listed
+                    [
+                        "    /// The server's stream entries: one per method of shape `stream`, in the order of the method ids."
+                    ]
+                    "streams"
+                    "StreamEntry"
+                    "StreamEntry.ofBinding"
+                    streams
 
         [
             $"/// The contract `{contract.Name}`{said}"

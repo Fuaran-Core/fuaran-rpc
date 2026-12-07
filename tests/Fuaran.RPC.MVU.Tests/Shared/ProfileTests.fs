@@ -228,23 +228,24 @@ let private run (incarnation: int) (handle: string) (boot: Model) : Running =
                 Egress = Some pipes.Egress
         }
 
-    let kinds = [
-        MethodKind.stream FirstParty Inventory.Methods.watch.Method
-        MethodKind.job FirstParty exportMethod
-        MethodKind.watch FirstParty exportMethod
-    ]
-
+    // The generated lines: the kinds, the start of a job, a stream and a job's watch.
     let interpreter: Interpreter<Msg, Effect, Resource> = {
-        Interpreter.create kinds (fun StartExport -> performer.StartJob(exported, Started)) (fun _ resource ->
-            match resource with
-            | Lines ->
-                performer.Stream(
-                    Call.ofBinding
-                        Inventory.Methods.watch
-                        ({ Filter = Types.Filter.All }: Types.InventoryWatchArguments),
-                    Line
-                )
-            | Watching h -> performer.Watch(exportMethod, exported.Read, h, State)) with
+        Interpreter.create
+            (InventoryEffects.kinds FirstParty)
+            (fun StartExport ->
+                InventoryEffects.startJob performer (fun (InventoryStarted.Export r) -> Started r) InventoryJob.Export)
+            (fun _ resource ->
+                match resource with
+                | Lines ->
+                    InventoryEffects.stream
+                        performer
+                        (fun (InventoryStreamEvent.Watch event) -> Line event)
+                        (InventoryStream.Watch { Filter = Types.Filter.All })
+                | Watching h ->
+                    InventoryEffects.watch
+                        performer
+                        (fun (InventoryJobEvent.Export event) -> State event)
+                        (InventoryWatch.Export h)) with
             DrainEnded = performer.DrainEnded
     }
 

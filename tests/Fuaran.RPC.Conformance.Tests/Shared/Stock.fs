@@ -38,6 +38,12 @@ let implementation: Inventory.Server<string> = {
                     Error(CallError.Rejected(Category.NotFound, "no such stock line"))
         }
     put = fun _ _ -> async { return Ok() }
+    export = fun _ () -> async { return Ok [| 1uy; 2uy; 3uy |] }
+    watch =
+        fun _ _ deliver -> async {
+            let! _ = deliver line
+            return Ok()
+        }
     reserve =
         fun caller arguments -> async {
             return

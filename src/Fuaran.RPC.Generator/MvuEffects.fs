@@ -7,12 +7,12 @@ open Fuaran.Core.Idl
 open Fuaran.RPC
 
 /// The effect for `Fuaran.MVU` (projection 3): one source, `Effects.fs`, compiled after `Contract.fs`. Per contract
-/// that has a method of shape `call` it holds a call type and a reply type with one case per such method, a query
-/// type with one case per method that declares a cache lifetime, and a module with the kinds to register, the
-/// projection from a reply to its error, and the two functions an interpreter calls. Everything behind them is
+/// that has a method of shape `call` it holds a call type and a reply type with one case per such method, and a query
+/// type with one case per method that declares a cache lifetime; per contract that has a stream, a stream type and
+/// the type of what a stream hands over; per contract that has a job, a job type, the type of a job's start, a watch
+/// type keyed by a job's handle and the type of what a watch hands over; and a module with the kinds to register,
+/// the projection from a reply to its error, and the functions an interpreter calls. Everything behind them is
 /// `Fuaran.RPC.MVU`'s performer, which the application builds and passes in.
-///
-/// A method of shape `stream` or `job` gets nothing here, as it gets no call in the binding.
 module internal MvuEffects =
 
     open FSharpBinding
@@ -24,9 +24,15 @@ module internal MvuEffects =
 
     let private literal (s: string) : string = "\"" + s + "\""
 
-    /// One contract's types and module; nothing for a contract with no method of shape `call`.
+    /// One contract's types and module; nothing for a contract with no method.
     let private section (contract: IdlContract) (methods: (MethodPlan * string * string) list) : string list =
         let calls = methods |> List.filter (fun (m, _, _) -> isCall m)
+
+        let shaped (shape: MethodShape) =
+            methods |> List.filter (fun (m, _, _) -> m.Descriptor.Method.Shape = shape)
+
+        let streams = shaped MethodShape.Stream
+        let jobs = shaped MethodShape.Job
         let queries = calls |> List.filter (fun (m, _, _) -> isQuery m)
         let c = contract.Name
         let name (m: MethodPlan) = MethodDescriptor.name m.Descriptor
@@ -115,49 +121,220 @@ module internal MvuEffects =
                 ]
                 @ handed (c + "Query") "query"
 
-        if List.isEmpty calls then
-            []
-        else
-            callType
-            @ [ "" ]
-            @ replyType
-            @ queryType
-            @ [
-                ""
-                $"/// The contract `{c}` in a `Fuaran.MVU` interpreter: the kinds to register, and one line for its calls"
-                + (if List.isEmpty queries then "." else " and one")
-            ]
-            @ (if List.isEmpty queries then
+        let union (doc: string list) (typeName: string) (cases: string list) =
+            [ "" ] @ doc @ [ "[<RequireQualifiedAccess>]"; $"type {typeName} =" ] @ cases
+
+        let profileTypes =
+            (if List.isEmpty streams then
+                 []
+             else
+                 union
+                     [
+                         $"/// A stream of the contract `{c}` as a resource: one case per method of shape `stream`. While the model"
+                         "/// lists it, each result is handed over as it arrives, then the outcome the stream ended in; when the"
+                         "/// model stops listing it, its request is abandoned."
+                     ]
+                     (c + "Stream")
+                     [
+                         for m, arguments, _ in streams do
+                             yield! methodDoc "    " m
+                             carrying m arguments
+                     ]
+                 @ union
+                     [
+                         $"/// What a stream of the contract `{c}` hands over: the case of the method streamed."
+                     ]
+                     (c + "StreamEvent")
+                     [
+                         for m, _, result in streams do
+                             $"    /// What `{name m}` hands over."
+                             $"    | {m.CaseName} of Fuaran.RPC.MVU.StreamEvent<{result}>"
+                     ])
+            @ (if List.isEmpty jobs then
                    []
                else
-                   [ "/// for its queries." ])
+                   union
+                       [
+                           $"/// The start of a job of the contract `{c}` as an effect value: one case per method of shape `job`."
+                       ]
+                       (c + "Job")
+                       [
+                           for m, arguments, _ in jobs do
+                               yield! methodDoc "    " m
+                               carrying m arguments
+                       ]
+                   @ union
+                       [
+                           $"/// The answer to the start of a job of the contract `{c}`: the job as the server started it, its"
+                           "/// handle among it. Keep the handle in the model: a watch is keyed by it."
+                       ]
+                       (c + "Started")
+                       [
+                           for m, _, result in jobs do
+                               $"    /// The start of `{name m}`."
+                               $"    | {m.CaseName} of Result<Job<{result}>, CallError>"
+                       ]
+                   @ union
+                       [
+                           $"/// A watch of a job of the contract `{c}` as a resource, keyed by the job's handle. Stopping it never"
+                           "/// cancels the job."
+                       ]
+                       (c + "Watch")
+                       [
+                           for m, _, _ in jobs do
+                               $"    /// A watch of a job of `{name m}`."
+                               $"    | {m.CaseName} of handle: string"
+                       ]
+                   @ union
+                       [
+                           $"/// What a watch of a job of the contract `{c}` hands over: the job as it stands, as it changes."
+                       ]
+                       (c + "JobEvent")
+                       [
+                           for m, _, result in jobs do
+                               $"    /// What a watch of `{name m}` hands over."
+                               $"    | {m.CaseName} of Fuaran.RPC.MVU.StreamEvent<Job<{result}>>"
+                       ])
+
+        let line (doc: string list) (fn: string) (toMsg: string) (input: string) (output: string) (cases: string list) =
+            [ "" ]
+            @ doc
             @ [
+                $"    let {fn}"
+                "        (performer: Fuaran.RPC.MVU.Performer)"
+                $"        (toMsg: {toMsg} -> 'msg)"
+                $"        ({input})"
+                $"        : Fuaran.MVU.{output}<'msg> ="
+            ]
+            @ cases
+
+        let built' (union: string) (m: MethodPlan) (arguments: string) =
+            let case, call = built union m arguments
+            case, call
+
+        let profileLines =
+            (if List.isEmpty streams then
+                 []
+             else
+                 line
+                     [
+                         "    /// The interpreter's line for the contract's streams: the resource a stream starts."
+                     ]
+                     "stream"
+                     (c + "StreamEvent")
+                     $"stream: {c}Stream"
+                     "Started"
+                     [
+                         "        match stream with"
+                         for m, arguments, _ in streams do
+                             let case, call = built' (c + "Stream") m arguments
+                             case
+
+                             $"            Fuaran.RPC.MVU.Performer.stream performer ({call}) ({c}StreamEvent.{m.CaseName} >> toMsg)"
+                     ])
+            @ (if List.isEmpty jobs then
+                   []
+               else
+                   line
+                       [
+                           "    /// The interpreter's line for the start of the contract's jobs: the start as a handled effect."
+                       ]
+                       "startJob"
+                       (c + "Started")
+                       $"job: {c}Job"
+                       "Handled"
+                       [
+                           "        match job with"
+                           for m, arguments, _ in jobs do
+                               let case, call = built' (c + "Job") m arguments
+                               case
+
+                               $"            Fuaran.RPC.MVU.Performer.startJob performer ({call}) ({c}Started.{m.CaseName} >> toMsg)"
+                       ]
+                   @ line
+                       [
+                           "    /// The interpreter's line for the watches of the contract's jobs: the resource a watch starts."
+                       ]
+                       "watch"
+                       (c + "JobEvent")
+                       $"watch: {c}Watch"
+                       "Started"
+                       [
+                           "        match watch with"
+                           for m, _, _ in jobs do
+                               let method = $"{ident c}.Methods.{id m}"
+                               $"        | {c}Watch.{m.CaseName} handle ->"
+
+                               $"            Fuaran.RPC.MVU.Performer.watch performer {method}.Method (fun body -> MethodBinding.readResult {method} body |> Result.mapError (fun refusal -> CallError.Decode(DecodeSubject.Reply, [ refusal ]))) handle ({c}JobEvent.{m.CaseName} >> toMsg)"
+                       ])
+
+        let callTypes =
+            if List.isEmpty calls then
+                []
+            else
+                callType @ [ "" ] @ replyType @ queryType
+
+        let callLines =
+            if List.isEmpty calls then
+                []
+            else
+                [
+                    "    /// The kind of a reply: the name of the method it answers. A method's kind lists it, and the performer"
+                    "    /// delivers a reply of no other kind."
+                    $"    let replyKind (reply: {c}Reply) : string ="
+                    "        match reply with"
+                ]
+                @ [
+                    for m, _, _ in calls do
+                        $"        | {c}Reply.{m.CaseName} _ -> {literal (name m)}"
+                ]
+                @ [
+                    ""
+                    "    /// The error a reply carries, when its call ended in one."
+                    $"    let error (reply: {c}Reply) : CallError option ="
+                    "        match reply with"
+                ]
+                @ [
+                    for m, _, _ in calls do
+                        $"        | {c}Reply.{m.CaseName} outcome -> CallError.ofReply outcome"
+                ]
+                @ [ "" ]
+
+        let performLine =
+            if List.isEmpty calls then
+                []
+            else
+                [
+                    ""
+                    "    /// The interpreter's line for the contract's calls: the call as a handled effect, its one reply as the"
+                    "    /// application's message `toMsg` makes of it. The performer carries the transport."
+                    "    let perform"
+                    "        (performer: Fuaran.RPC.MVU.Performer)"
+                    $"        (toMsg: {c}Reply -> 'msg)"
+                    $"        (call: {c}Call)"
+                    "        : Fuaran.MVU.Handled<'msg> ="
+                    "        match call with"
+                ]
+                @ handed (c + "Call") "call"
+
+        if List.isEmpty methods then
+            []
+        else
+            (match callTypes with
+             | [] -> List.tail profileTypes
+             | _ -> callTypes @ profileTypes)
+            @ [
+                ""
+                $"/// The contract `{c}` in a `Fuaran.MVU` interpreter: the kinds to register, and the lines an interpreter"
+                "/// writes."
                 "[<RequireQualifiedAccess>]"
                 $"module {c}Effects ="
                 ""
-                "    /// The kind of a reply: the name of the method it answers. A method's kind lists it, and the performer"
-                "    /// delivers a reply of no other kind."
-                $"    let replyKind (reply: {c}Reply) : string ="
-                "        match reply with"
             ]
+            @ callLines
             @ [
-                for m, _, _ in calls do
-                    $"        | {c}Reply.{m.CaseName} _ -> {literal (name m)}"
-            ]
-            @ [
-                ""
-                "    /// The error a reply carries, when its call ended in one."
-                $"    let error (reply: {c}Reply) : CallError option ="
-                "        match reply with"
-            ]
-            @ [
-                for m, _, _ in calls do
-                    $"        | {c}Reply.{m.CaseName} outcome -> CallError.ofReply outcome"
-            ]
-            @ [
-                ""
-                "    /// The kinds an interpreter registers: one per call, and one per query. `answers` says whose content a"
-                "    /// reply is, which is the host's to say."
+                "    /// The kinds an interpreter registers: one per call, one per query, one per stream, and two per job, its"
+                "    /// start and its watch. `answers` says whose content a reply is, which is the host's to say."
                 "    let kinds (answers: Fuaran.MVU.Trust) : Fuaran.MVU.EffectKind list = ["
             ]
             @ [
@@ -165,23 +342,18 @@ module internal MvuEffects =
                     $"        Fuaran.RPC.MVU.MethodKind.call answers {ident c}.Methods.{id m}.Method"
                 for m, _, _ in queries do
                     $"        Fuaran.RPC.MVU.MethodKind.query answers {ident c}.Methods.{id m}.Method"
+                for m, _, _ in streams do
+                    $"        Fuaran.RPC.MVU.MethodKind.stream answers {ident c}.Methods.{id m}.Method"
+                for m, _, _ in jobs do
+                    $"        Fuaran.RPC.MVU.MethodKind.job answers {ident c}.Methods.{id m}.Method"
+                    $"        Fuaran.RPC.MVU.MethodKind.watch answers {ident c}.Methods.{id m}.Method"
             ]
-            @ [
-                "    ]"
-                ""
-                "    /// The interpreter's line for the contract's calls: the call as a handled effect, its one reply as the"
-                "    /// application's message `toMsg` makes of it. The performer carries the transport."
-                "    let perform"
-                "        (performer: Fuaran.RPC.MVU.Performer)"
-                $"        (toMsg: {c}Reply -> 'msg)"
-                $"        (call: {c}Call)"
-                "        : Fuaran.MVU.Handled<'msg> ="
-                "        match call with"
-            ]
-            @ handed (c + "Call") "call"
+            @ [ "    ]" ]
+            @ performLine
             @ start
+            @ profileLines
 
-    /// `Effects.fs`, or nothing when no contract has a method of shape `call`.
+    /// `Effects.fs`, or nothing when no contract has a method.
     let files (plan: Plan) : Result<GeneratedFile list, Refusal> =
         let signed =
             (Ok [], plan.Methods)
@@ -209,7 +381,7 @@ module internal MvuEffects =
                             Text.header
                                 "//"
                                 plan
-                                "Each contract's calls as effects of a Fuaran.MVU application: the call, reply and query types, the kinds, and the lines an interpreter writes."
+                                "Each contract's methods as effects of a Fuaran.MVU application: the call, reply, query, stream and job types, the kinds, and the lines an interpreter writes."
                             @ [ $"namespace {plan.Namespace}"; ""; "open Fuaran.RPC"; "" ]
                             @ (sections |> List.reduce (fun a b -> a @ [ "" ] @ b))
                         )

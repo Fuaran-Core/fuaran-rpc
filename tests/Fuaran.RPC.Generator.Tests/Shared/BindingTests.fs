@@ -40,6 +40,12 @@ let private server: Inventory.Server<string> = {
                     Error(CallError.Rejected(Category.NotFound, "no such stock line"))
         }
     put = fun _ _ -> async { return Ok() }
+    export = fun _ () -> async { return Ok [| 1uy; 2uy; 3uy |] }
+    watch =
+        fun _ _ deliver -> async {
+            let! _ = deliver line
+            return Ok()
+        }
     reserve =
         fun _ arguments -> async {
             return
@@ -411,7 +417,7 @@ let cases: Case list = [
         | Error(CallError.Rejected(Category.System, _)) -> ()
         | other -> expect $"an unwritable result ended as {other}" false
 
-    case "a stream and a job are bound and registered, and have no dispatch entry"
+    case "a stream and a job are bound and registered, and apart from the entries of the core profile"
     <| fun expect ->
         let calls = declared |> List.filter (fun d -> d.Method.Shape = MethodShape.Call)
         let others = declared |> List.filter (fun d -> d.Method.Shape <> MethodShape.Call)
@@ -433,6 +439,45 @@ let cases: Case list = [
 
         equal expect "the stream is bound" "Inventory.watch" (MethodDescriptor.name Inventory.Methods.watch.Method)
         equal expect "the job is bound" "Inventory.export" (MethodDescriptor.name Inventory.Methods.export.Method)
+
+        equal
+            expect
+            "the job's work, an entry run under a job store"
+            [ "Inventory.export" ]
+            (Inventory.jobs server |> List.map _.Method |> names)
+
+        equal expect "the stream entries" [ "Inventory.watch" ] (Inventory.streams server |> List.map _.Method |> names)
+
+        equal expect "a call of each, built" [ "Inventory.watch"; "Inventory.export" ] [
+            MethodDescriptor.name (Inventory.Calls.watch { Filter = Types.Filter.All }).Method
+            MethodDescriptor.name (Inventory.Calls.export ()).Method
+        ]
+
+    case "a generated stream entry hands over each result the host's function streams, in canonical text"
+    <| fun expect ->
+        let entry =
+            match Inventory.streams server with
+            | [ one ] -> one
+            | all -> failwithf "%d stream entries" all.Length
+
+        match
+            (Inventory.Calls.watch { Filter = Types.Filter.All }).Body
+            |> Result.bind entry.Read
+        with
+        | Error e -> expect $"the call was refused: {e}" false
+        | Ok read ->
+            let handed = ResizeArray<string>()
+
+            let outcome =
+                now (
+                    read.Run "clerk" (fun text -> async {
+                        handed.Add text
+                        return true
+                    })
+                )
+
+            equal expect "the outcome" (Ok()) outcome
+            equal expect "what was handed over" [ lineText ] (List.ofSeq handed)
 
     case "every registration carries the declared result, effect class and authority, and registers"
     <| fun expect ->

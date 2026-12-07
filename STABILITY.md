@@ -124,6 +124,38 @@ whose change is the binary profile (its section 10), an addition a 0.1.0 caller 
 No decode theorem is instantiated for the binary reader, and the repository gains no proof stage: D30 says what was
 found and what the reader does instead.
 
+Added to the draft by fuaran-core#775, which requests the release of 0.1.0 for all five packages again; the slot
+stays a draft until the tag is pushed. The specification pin moves to the Fuaran.RPC specification 0.3.0, whose
+change is the batching, streaming and jobs profiles (its sections 11 to 13), additions a 0.2.0 caller and server are
+unchanged by. Some of what follows would be breaking against a released 0.1.0, and is listed as such: no 0.1.0 has
+been tagged, so the draft carries it (D33).
+
+- In `Fuaran.RPC`, added: `BatchCall`, `CallReply`, `Frame`, `JobState`, `Job`; `Batch.Route`, `.MaxCalls`,
+  `.KeyHeader`, `.isKey`, `.isMethodName`, `.toJson`, `.write`, `.ofJson`, `.read`, `.writeReplies`, `.readReplies` and
+  `.outcomes`; `FrameReader` and `Stream.MediaType`, `.frameValue`, `.writeFrame`, `.itemValue`, `.reader`,
+  `.position`, `.ended`, `.feed`, `.finish`, `.read` and `.items`; `Job.WatchRoute`, `.Accepted`, `.isHandle`,
+  `.isTerminal`, `.toJson`, `.write`, `.ofJson`, `.read`, `.writeHandle`, `.handleOfJson` and `.readHandle`;
+  `ReadStream`, `StreamEntry` and `StreamEntry.ofBinding`; and `Negotiation.admits` (D33).
+- In `Fuaran.RPC.Client`, added: `BatchItem`, `StreamResponse`, `StreamEgress`, `StreamStop`, and `Client.batchRequest`,
+  `.readBatch`, `.sendBatch`, `.streamRequest`, `.watchRequest`, `.readStream`, `.stream`, `.watch`, `.readJob` and
+  `.startJob` (D36, D37). `Client.send` and `Client.sendBinary` send what they sent.
+- In `Fuaran.RPC.Server`, added: `StreamingReply`, `ServerAnswer`, `JobStore`, and `Server.registerProfiles`,
+  `.tryStream`, `.statedKey`, `.jobReply` and `.serveProfiles` (D33, D35). Breaking against a released 0.1.0:
+  `Admission` gains the field `Key` (D34), and `RegistrationFault` the case `NotAStream`. `Server.serve` and
+  `Server.register` answer and refuse what they did before.
+- In `Fuaran.RPC.MVU`, added: `BatchSender.batched`; `MethodKind.WatchSuffix`, `.watchId`, `.stream`, `.job` and
+  `.watch`; `StreamEvent`; `Performer.Stream`, `.StartJob` and `.Watch`, with `Performer.stream`, `.startJob` and
+  `.watch` (D38). Breaking against a released 0.1.0: `PerformerOptions` gains the fields `Client` and `Egress`, and
+  `Performer.optionsOver` chooses `BatchSender.batched`, so a performer built from it sends a drain as one batch
+  request where it sent each call alone.
+- In `Fuaran.RPC.Generator` (D39): `Contract.fs` gains a call and a server slot per stream and per job, and the
+  lists `<Contract>.jobs` and `<Contract>.streams`; a host's `<Contract>.Server` record therefore has a slot per
+  stream and per job to fill, which is breaking for a host of a contract that declares either. `Effects.fs` gains
+  the types `<Contract>Stream`, `<Contract>StreamEvent`, `<Contract>Job`, `<Contract>Started`, `<Contract>Watch` and
+  `<Contract>JobEvent`, their kinds in `kinds`, and the lines `stream`, `startJob` and `watch`; a contract with no
+  call and a stream or a job now gets the file. `NameTaken` now refuses a contract named as another's name followed
+  by any of those six suffixes. `client.ts` is unchanged.
+
 Dependencies of `Fuaran.RPC`: FSharp.Core, `Fuaran.Core.Wire`, `Fuaran.Core.Idl`, `Fuaran.Core.Function` and
 `Fuaran.Core.Text` (D1, D7). `Fuaran.RPC.Generator` is a tool package: it carries its closure and declares no
 dependency (D8). `Fuaran.RPC.Client`: FSharp.Core, `Fuaran.RPC` and `Fuaran.Transport`. `Fuaran.RPC.Server`:

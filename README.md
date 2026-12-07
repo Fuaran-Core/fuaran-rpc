@@ -34,6 +34,12 @@ Apache-2.0. See `LICENSE` and `NOTICE`.
   `BinaryCodec`, a method's two binary documents at the host's types. A binary document is the image of the JSON
   one: it is judged by the reader that judges the text, so a value has one meaning and a fault one refusal, at the
   same path, in both encodings. The contract document, its identity and the error envelope stay JSON.
+- The batching, streaming and jobs profiles (sections 11 to 13), all three JSON only: `Batch` reads and writes a
+  batch request (`BatchCall`, up to 32 calls, each with its version and its optional idempotency key) and its
+  replies, and answers each call's outcome; `Stream` writes and reads the frames of an `application/json-seq` body
+  (`Frame`: an item, `end`, or `error`), a piece at a time as it arrives; `Job` reads and writes the job document
+  (`Job`, `JobState`: queued, running with its progress, succeeded with its result, or failed) and the handle a watch
+  names. `StreamEntry` is what a server's table holds for a method of shape `stream`.
 
 ```fsharp
 open Fuaran.RPC
@@ -63,9 +69,9 @@ writes, from the one document:
 | Files | What they are |
 |---|---|
 | `Types.fs`, `Codec.fs` | The document's types and a record per method for its arguments and for its result, with the encoder and strict decoder of each, as `Fuaran.Core.Idl.Codegen` emits them. |
-| `Contract.fs` | The document's canonical text and identity; per method a `MethodBinding`; per method of shape `call` a client proxy member (`<Contract>.Calls.<method>`, answering a `Call`), its binary codec (`<Contract>.Binary.<method>`, a `BinaryCodec`) and a slot in the record a host implements (`<Contract>.Server`), with `<Contract>.entries` building the dispatch entries from it; and `<Contract>.registrations`, every method's registration in the capability registry, carrying the declared result, the effect class and the declared authority. |
-| `Effects.fs` | Each contract's calls as effects of a `Fuaran.MVU` application: per contract a call type, a reply type, a query type for the methods that declare a cache lifetime, and `<Contract>Effects`, with the kinds to register, the projection from any reply to its `CallError`, and the two lines an interpreter writes. It compiles against `Fuaran.RPC.MVU`; a build that does not use it leaves the file out. |
-| `client.ts`, `codec.js`, `codec.d.ts` | A TypeScript client: the types of each method's arguments and result, a member per method of shape `call` that builds the call, and `send`, which sends one through an HTTP function the caller supplies. |
+| `Contract.fs` | The document's canonical text and identity; per method a `MethodBinding`, a client proxy member (`<Contract>.Calls.<method>`, answering a `Call`) and a slot in the record a host implements (`<Contract>.Server`); per method of shape `call` its binary codec (`<Contract>.Binary.<method>`, a `BinaryCodec`) and its dispatch entry in `<Contract>.entries`; per job its entry in `<Contract>.jobs`, which a server runs under its job store; per stream its entry in `<Contract>.streams`; and `<Contract>.registrations`, every method's registration in the capability registry, carrying the declared result, the effect class and the declared authority. |
+| `Effects.fs` | Each contract's methods as effects of a `Fuaran.MVU` application: per contract a call type, a reply type, a query type for the methods that declare a cache lifetime, a stream type for its streams, a job type and a watch type for its jobs, and `<Contract>Effects`, with the kinds to register, the projection from any reply to its `CallError`, and the lines an interpreter writes. It compiles against `Fuaran.RPC.MVU`; a build that does not use it leaves the file out. |
+| `client.ts`, `codec.js`, `codec.d.ts` | A TypeScript client: the types of each method's arguments and result, a member per method of shape `call` that builds the call, and `send`, which sends one through an HTTP function the caller supplies. A stream or a job gets its types and no member. |
 | `contract.json`, `capabilities.json`, `schema.json`, `arguments.schema.json` | The evidence as documents: the canonical text whose SHA-256 is the contract identity, the capability each method projects to, and the JSON Schema of the declarations and of each method's arguments. |
 | `<Namespace>.Model.fst`, `<Namespace>.ModelProofs.fst` | The F* model of each method's arguments and result and the round-trip theorems over it, as `Fuaran.Core.Idl.Codegen` emits them. Checking them needs the proof kit of `Fuaran.Core`; this repository's gate holds their text and does not run a prover. |
 | `manifest.json` | Which document, which files, which methods are callable, and which kinds the F* model covers and which it refuses, with the reason. |
@@ -76,9 +82,10 @@ method whose own answer is "a value, or my own error" answers `CallError.Decline
 - **A method that declares no authority is refused**, by the name `NoAuthority`, and no file is written. Every
   refusal has a name (`Refusal.name`): `NoAuthority`, `Document`, `Namespace`, `NameTaken`, `UnsupportedType`,
   `Emitter`, `EmitterShape`.
-- **A method of shape `stream` or `job` is bound and registered, and nothing more.** It gets its types, its
-  `MethodBinding` and its registration; it gets no client proxy member and no dispatch entry in either language,
-  because how such a method travels is not part of the specification's core profile.
+- **A method of shape `stream` or `job` travels by its own profile.** In F# it gets a call, a slot in the server's
+  record, and an entry in `jobs` or `streams`, never in `entries`: the core profile does not carry it, and no binary
+  codec is written for it, because the three further profiles are JSON only. The TypeScript client gives it its
+  types and no member.
 - **Two spellings of one document generate the same bytes**: what is written is a function of the contract identity.
 - **The TypeScript client is not a conformance claim.** It writes arguments in canonical text and reads results at
   their declared types through the codec `Fuaran.Core.Idl.Codegen` emits, and it is more lenient than the
@@ -112,6 +119,13 @@ sends what it sent before.
 let! outcome = Client.sendBinary myByteSend client (Shop.Contracts.Catalogue.Calls.get { Id = "i-1" })
 ```
 
+`Client.sendBatch` sends several calls as one request of the batching profile, each with its key, and answers each
+call's outcome in their order; a run of more than 32 calls goes as several batches, one call goes alone, and a server
+that serves no batches is sent each call alone. `Client.stream` and `Client.watch` read a stream, or a job's watch,
+through a `StreamEgress` the caller supplies, whose response body is read piece by piece as it arrives, and hand each
+item over as its frame is read; a `StreamStop` abandons the request, and stopping a watch never cancels its job.
+`Client.startJob` starts a job and answers it with its handle.
+
 **`Fuaran.RPC.Server`** is the server core, with no web framework in it. A table is built from dispatch entries,
 and refuses a method that declares no authority, a method that is not a call and a duplicate route; `Server.serve`
 takes a request as data and answers a reply as data, running the specification's checks in their order (the route,
@@ -134,6 +148,14 @@ answers a `BinaryServerReply`, whose body is bytes. A request that asks in JSON 
 answers it; one whose `Content-Type` is `application/cbor` is read from its binary document and, when the method
 ran, answered in one. Every failure is the error envelope in JSON. `Server.serve` does not serve the profile, and
 answers such a request with status 415 before it runs anything, as it did before the profile existed.
+
+`Server.serveProfiles` answers the three further profiles beside the core one, from a table that
+`Server.registerProfiles` builds from call and job entries and stream entries: a batch is answered call by call, in
+order, as `Server.serve` answers each; a stream's frames are written as the host's function hands its results over;
+a job is started under a `JobStore` the host supplies with a source of handles and a scheduler, and answered 202 with
+its handle, and `$watch` streams its state. The store keeps a job's owner, and a watch by another principal is
+answered `rejected`, category `notFound`, as one of a handle the store does not hold. The host's admission is handed each call's idempotency key; whether to keep keys is
+the host's to decide. `Server.serve` and `Server.register` are unchanged.
 
 Both packages run on .NET and under Fable.
 
@@ -165,16 +187,15 @@ let interpreter: Interpreter<Msg, Effect, Resource> = {
 - **A drain is a batch.** The calls one drain emits are handed to the performer's sender together when the drain
   ends, and their replies are delivered in the order the calls were emitted, as one drain, whatever order they
   complete in. A method named in `Unbatched` is sent alone and delivered as soon as it is answered. The sender is a
-  parameter (`BatchSender`); the one this package provides sends each call singly through a `Client`, because the
-  specification defines no batch request yet, and a sender that sends one request for the batch replaces it without
-  a change to generated code.
+  parameter (`BatchSender`); the one `Performer.optionsOver` chooses, `BatchSender.batched`, sends a drain's calls as
+  one request of the batching profile. `BatchSender.singly` sends each call alone, for a server that serves no
+  batches.
 - **Only reads share an element.** Equal reads emitted since the last write of the drain are sent once and each
   receives the reply. A write is always sent on its own, and is never merged with an equal write.
 - **Every call has an idempotency key**: the session's nonce, the session's incarnation, the step and the call's
   position in it. The nonce comes from a source the host supplies, and `Session.reload` advances the incarnation, so
-  a reload reproduces no earlier key. The key is handed to the sender with the call; the sender this package
-  provides states it on the wire only when the host says how (`BatchSender.singlyWith`), because the specification
-  reserves its header for a later profile.
+  a reload reproduces no earlier key. The key is handed to the sender with the call; `BatchSender.batched` states it
+  in the batch, and `BatchSender.singlyWith` in the header field the host names.
 - **A cached read is held per identity.** A method that declares a cache lifetime is answered from the answer held
   under the caller's identity while that lifetime lasts, and never from one held under another. A call that the
   contract says makes a method's answers stale drops them when it ran or may have run. The same method is also a
@@ -182,6 +203,11 @@ let interpreter: Interpreter<Msg, Effect, Resource> = {
   after such a call.
 - **A kind lists the reply it may produce**, and the performer delivers no other: a reply of another kind is
   dropped and reported.
+- **Streams and jobs are resources.** A stream is a resource the model lists (`<Contract>Stream`): each item is
+  handed over as it arrives, and when the model stops listing it, its request is abandoned. A job is started as an
+  effect (`<Contract>Job`), and answered with its handle; the model keeps the handle, and a watch
+  (`<Contract>Watch`) is a resource keyed by it. Stopping a watch never cancels the job, and a session restored from
+  the model watches the job again by its handle. Both read through the `StreamEgress` the host sets in `Egress`.
 - **Threads.** The performer is not synchronised. A host with one thread, such as a browser, needs nothing; a host
   with several sets `Enter` so that a sender's answer runs under the lock that guards its runtime.
 

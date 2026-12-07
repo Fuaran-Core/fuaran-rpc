@@ -38,10 +38,22 @@ module Plan =
     /// The modules the generator writes into the namespace beside one module a contract.
     let reservedModules = [ "Types"; "Codec"; "Declaration" ]
 
-    /// What follows a contract's name in the names of its call type, its reply type and its query type, and of the
-    /// module that hands them to an interpreter: for `Inventory`, `InventoryCall`, `InventoryReply`, `InventoryQuery`
-    /// and `InventoryEffects`.
-    let effectSuffixes = [ "Call"; "Reply"; "Query"; "Effects" ]
+    /// What follows a contract's name in the names of the types its effects are written in, and of the module that
+    /// hands them to an interpreter: for `Inventory`, `InventoryCall`, `InventoryReply`, `InventoryQuery`,
+    /// `InventoryStream`, `InventoryStreamEvent`, `InventoryJob`, `InventoryStarted`, `InventoryWatch`,
+    /// `InventoryJobEvent` and `InventoryEffects`.
+    let effectSuffixes = [
+        "Call"
+        "Reply"
+        "Query"
+        "Stream"
+        "StreamEvent"
+        "Job"
+        "Started"
+        "Watch"
+        "JobEvent"
+        "Effects"
+    ]
 
     let private isIdentifier (s: string) : bool =
         s <> ""

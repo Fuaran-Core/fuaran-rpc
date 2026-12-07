@@ -54,8 +54,8 @@ module Generate =
             JObj [
                 "method", JStr(MethodDescriptor.name d)
                 "shape", JStr(Text.shape d.Method)
-                // A method of shape `call` gets a client proxy member and a dispatch entry. A stream or a job gets
-                // its types, its binding and its registration, and nothing that would guess how it travels.
+                // A method of shape `call` travels by the core profile: it gets a binary codec and a dispatch entry
+                // in `entries`. A stream or a job travels by a profile of its own, and is not callable by the core one.
                 "callable", JBool(d.Method.Shape = MethodShape.Call)
             ]
 

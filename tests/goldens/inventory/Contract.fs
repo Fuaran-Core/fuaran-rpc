@@ -57,8 +57,8 @@ module Inventory =
 
         /// `Inventory.export`, a job: Every stock line as one file.
         /// Authority: stock.export. Serves schema versions: 2.
-        /// How a job travels is not part of the core profile: the method is bound and registered, and
-        /// no call and no dispatch entry is generated for it.
+        /// A job travels by the jobs profile (specification section 13): a caller starts it with
+        /// `Client.startJob` and watches it with `Client.watch`, and a server serves it with `Server.serveProfiles`.
         let export: MethodBinding<unit, byte[]> = {
             Method = Declaration.find "Inventory" "export"
             EncodeArguments = (fun () -> JObj [])
@@ -124,8 +124,8 @@ module Inventory =
 
         /// `Inventory.watch`, a stream: Each change to the stock lines a filter admits, as it happens.
         /// Authority: stock.read. Serves schema versions: 2.
-        /// How a stream travels is not part of the core profile: the method is bound and registered, and
-        /// no call and no dispatch entry is generated for it.
+        /// A stream travels by the streaming profile (specification section 12): a caller sends it with
+        /// `Client.stream`, and a server serves it with `Server.serveProfiles`.
         let watch: MethodBinding<Types.InventoryWatchArguments, Types.StockLine> = {
             Method = Declaration.find "Inventory" "watch"
             EncodeArguments = Codec.encodeInventoryWatchArguments
@@ -138,14 +138,19 @@ module Inventory =
                     Codec.decodeInventoryWatchResultStrict
         }
 
-    /// The calls a caller makes: one member per method of shape `call`. Each answers a value, the call
-    /// ready to send; building it sends nothing. A reply is `Result<'Result, CallError>`, one level deep.
+    /// The calls a caller makes: one member per method. Each answers a value, the call ready to send;
+    /// building it sends nothing. A reply is `Result<'Result, CallError>`, one level deep. A call of a
+    /// method of shape `stream` is sent with `Client.stream`, and one of shape `job` with `Client.startJob`.
     [<RequireQualifiedAccess>]
     module Calls =
 
         /// `Inventory.count`, a call: How many stock lines the warehouse holds.
         /// Authority: stock.read. Serves schema versions: 1, 2.
         let count () : Call<int> = Call.ofBinding Methods.count ()
+
+        /// `Inventory.export`, a job: Every stock line as one file.
+        /// Authority: stock.export. Serves schema versions: 2.
+        let export () : Call<byte[]> = Call.ofBinding Methods.export ()
 
         /// `Inventory.find`, a call: The stock lines a filter admits, a page at a time.
         /// Authority: stock.read. Serves schema versions: 1, 2.
@@ -162,6 +167,10 @@ module Inventory =
         /// `Inventory.reserve`, a call: Set stock aside for an order. The method declines, in its own words, when the warehouse holds too little.
         /// Authority: stock.write. Serves schema versions: 2. A call makes stale the answers of: find, get.
         let reserve (arguments: Types.InventoryReserveArguments) : Call<Types.Reservation> = Call.ofBinding Methods.reserve arguments
+
+        /// `Inventory.watch`, a stream: Each change to the stock lines a filter admits, as it happens.
+        /// Authority: stock.read. Serves schema versions: 2.
+        let watch (arguments: Types.InventoryWatchArguments) : Call<Types.StockLine> = Call.ofBinding Methods.watch arguments
 
     /// The binary encoding of each call's two documents (specification section 10): one codec per method
     /// of shape `call`, between the host's types and the bytes of a request or of a reply in that encoding.
@@ -191,13 +200,18 @@ module Inventory =
         /// Authority: stock.write. Serves schema versions: 2. A call makes stale the answers of: find, get.
         let reserve: BinaryCodec<Types.InventoryReserveArguments, Types.Reservation> = BinaryCodec.ofBinding Methods.reserve
 
-    /// What a host implements to serve the contract: one function per method of shape `call`, given the
-    /// host's context and the arguments. Each answers its result, or the one error the call ends in:
-    /// `CallError.Declined` for an error of the method's own, `CallError.Rejected` for one a category names.
+    /// What a host implements to serve the contract: one function per method, given the host's context and
+    /// the arguments. A call or a job answers its result, or the one error it ends in: `CallError.Declined`
+    /// for an error of the method's own, `CallError.Rejected` for one a category names. A stream hands each
+    /// result to the function it is given, which answers `false` once the caller has gone, and answers the
+    /// outcome the stream ends in.
     type Server<'Context> = {
         /// `Inventory.count`, a call: How many stock lines the warehouse holds.
         /// Authority: stock.read. Serves schema versions: 1, 2.
         count: 'Context -> unit -> Async<Result<int, CallError>>
+        /// `Inventory.export`, a job: Every stock line as one file.
+        /// Authority: stock.export. Serves schema versions: 2.
+        export: 'Context -> unit -> Async<Result<byte[], CallError>>
         /// `Inventory.find`, a call: The stock lines a filter admits, a page at a time.
         /// Authority: stock.read. Serves schema versions: 1, 2.
         find: 'Context -> Types.InventoryFindArguments -> Async<Result<Types.StockLine list, CallError>>
@@ -210,6 +224,9 @@ module Inventory =
         /// `Inventory.reserve`, a call: Set stock aside for an order. The method declines, in its own words, when the warehouse holds too little.
         /// Authority: stock.write. Serves schema versions: 2. A call makes stale the answers of: find, get.
         reserve: 'Context -> Types.InventoryReserveArguments -> Async<Result<Types.Reservation, CallError>>
+        /// `Inventory.watch`, a stream: Each change to the stock lines a filter admits, as it happens.
+        /// Authority: stock.read. Serves schema versions: 2.
+        watch: 'Context -> Types.InventoryWatchArguments -> (Types.StockLine -> Async<bool>) -> Async<Result<unit, CallError>>
     }
 
     /// The server's dispatch entries: one per method of shape `call`, in the order of the method ids.
@@ -219,6 +236,17 @@ module Inventory =
         DispatchEntry.ofBinding Methods.get server.get
         DispatchEntry.ofBinding Methods.put server.put
         DispatchEntry.ofBinding Methods.reserve server.reserve
+    ]
+
+    /// The work of each method of shape `job`, as dispatch entries a server runs under its job store:
+    /// `Server.registerProfiles (entries server @ jobs server) (streams server)`.
+    let jobs (server: Server<'Context>) : DispatchEntry<'Context> list = [
+        DispatchEntry.ofBinding Methods.export server.export
+    ]
+
+    /// The server's stream entries: one per method of shape `stream`, in the order of the method ids.
+    let streams (server: Server<'Context>) : StreamEntry<'Context> list = [
+        StreamEntry.ofBinding Methods.watch server.watch
     ]
 
     /// Every method's registration in the capability registry, whatever its shape: the capability, which
