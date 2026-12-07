@@ -151,6 +151,27 @@ let cases: Case list = [
         match ContractDocument.read "not a document" with
         | Error(DocumentFault.Unreadable _) -> ()
         | other -> expect $"read as {other}" false
+
+    case "two spellings of one declaration read to the same descriptors, sets in canonical order"
+    <| fun expect ->
+        let spelt (authority: string) (serves: string) =
+            $$"""{"version":1,"kinds":[],"unions":[],"enums":[],"records":[],"defaults":[],"nodeFields":[],"contracts":[{"name":"C","methods":[{"id":"m","arguments":[],"result":{"$type":"int"},"effect":{"determinism":"deterministic","host":"pure"},"authority":{{authority}},"serves":{{serves}}}]}]}"""
+
+        match
+            ContractDocument.read (spelt """["b","a"]""" "[2,1]"), ContractDocument.read (spelt """["a","b"]""" "[1,2]")
+        with
+        | Ok first, Ok second ->
+            equal expect "the identity" second.Identity first.Identity
+            equal expect "the declaration" second.Declaration first.Declaration
+
+            equal
+                expect
+                "the authority a host enforces"
+                [ "a"; "b" ]
+                (ContractDocument.methods first |> List.collect _.Method.Authority)
+
+            equal expect "the versions served" [ 1; 2 ] (ContractDocument.methods first |> List.collect _.Method.Serves)
+        | first, second -> expect (sprintf "a spelling did not read: %A, %A" first second) false
 ]
 
 /// The cases that read the fixture contract: the descriptor a host reads at run time, and the codecs' refusals of

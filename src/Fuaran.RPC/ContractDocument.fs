@@ -52,7 +52,9 @@ module ContractDocument =
 
     /// Read a contract document in any spelling section 2.6 reads. The document must declare a contract and be
     /// well-formed by its vocabulary's rules and by section 3.6; its identity is computed over the canonical text
-    /// written for the declaration, never over the text it was given (section 3.8).
+    /// written for the declaration, never over the text it was given (section 3.8). The declaration is the one the
+    /// canonical text reads to, so two spellings of one identity hold their sets in one order (section 3.7) and give
+    /// equal descriptors.
     let read (text: string) : Result<ContractDocument, DocumentFault> =
         match Artifact.parseDetailed (Reading.replaceUnpairedEscapes text) with
         | Error errors -> Error(DocumentFault.Unreadable errors)
@@ -65,11 +67,15 @@ module ContractDocument =
                 match Canonical.tryWrite Rendering.CrossHost (Artifact.json idl) with
                 | Error reason -> Error(DocumentFault.NoCanonicalText reason)
                 | Ok canonical ->
-                    Ok {
-                        Declaration = idl
-                        Text = canonical
-                        Identity = "sha256:" + Hash.sha256Hex canonical
-                    }
+                    // The canonical text was written from a declaration that read, so it reads too.
+                    match Artifact.parseDetailed canonical with
+                    | Error errors -> Error(DocumentFault.Unreadable errors)
+                    | Ok declaration ->
+                        Ok {
+                            Declaration = declaration
+                            Text = canonical
+                            Identity = "sha256:" + Hash.sha256Hex canonical
+                        }
 
     /// The identity of a contract the document declares, `<name>@<document identity>` (section 3.8), or `None` when
     /// it declares no contract of that name.
