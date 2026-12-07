@@ -48,6 +48,57 @@ type BinaryHttpResponse = {
 /// body is bytes, sent, and its response. A failure to get a response is raised as an exception, as a transport's is.
 type BinaryEgress = BinaryHttpRequest -> Async<BinaryHttpResponse>
 
+/// One call to send in a batch (specification section 11): the method, its arguments document in canonical text, and
+/// its idempotency key, when it has one.
+type BatchItem = {
+    /// The method called: of shape `call`.
+    Method: MethodDescriptor
+    /// The arguments document, in canonical text.
+    Body: string
+    /// The call's idempotency key (section 11.4): the same on every attempt, and no other call's.
+    Key: string option
+}
+
+/// The response to a request whose reply is read as it arrives: a stream (section 12) or a watch (section 13.5).
+type StreamResponse = {
+    StatusCode: int
+    /// Every header the host received.
+    Headers: (string * string) list
+    /// The next piece of the body as it arrives, or `None` at its end. A failure to read is raised as an exception,
+    /// as a transport's is.
+    Next: unit -> Async<byte[] option>
+    /// Abandon the response: close it, and the connection under it (section 12.6).
+    Abandon: unit -> unit
+}
+
+/// The egress a caller of the streaming and jobs profiles supplies beside its transport, whose replies are whole: one
+/// request sent, and its response, whose body is read piece by piece as it arrives. A failure to get a response is
+/// raised as an exception, as a transport's is.
+type StreamEgress = HttpRequest -> Async<StreamResponse>
+
+/// What stops a stream or a watch: the caller's side of abandoning it (section 12.6). Stopping abandons the request
+/// in flight; to the caller, the stream's outcome is then `cancelled`. Stopping a watch never cancels its job.
+[<Sealed>]
+type StreamStop() =
+    let mutable stopped = false
+    let mutable abandon: (unit -> unit) option = None
+
+    /// Whether the stream has been stopped.
+    member _.IsStopped = stopped
+
+    /// Stop the stream: abandon the request in flight, if there is one, and any that would follow.
+    member _.Stop() =
+        if not stopped then
+            stopped <- true
+            abandon |> Option.iter (fun f -> f ())
+
+    /// The response to abandon when the stream is stopped: at once, if it already has been.
+    member internal _.Attach(f: unit -> unit) =
+        abandon <- Some f
+
+        if stopped then
+            f ()
+
 /// Sending a call and reading its reply (specification sections 5.2, 5.7, 7.4 and 10.5).
 [<RequireQualifiedAccess>]
 module Client =
@@ -118,15 +169,12 @@ module Client =
     /// status.
     let private attempt
         (client: Client)
-        (call: Call<'Result>)
+        (idempotent: bool)
+        (readReply: HttpResponse -> Result<'Result, CallError>)
         (exchange: unit -> Async<HttpResponse * Result<'Result, CallError>>)
         : Async<Result<'Result, CallError>> =
         async {
-            let policy =
-                if call.Method.Method.Idempotent then
-                    client.Policy
-                else
-                    RetryPolicy.noRetry
+            let policy = if idempotent then client.Policy else RetryPolicy.noRetry
 
             let! sent =
                 RetryLoop.run client.Retry policy client.Deadline (fun _ -> async {
@@ -146,7 +194,7 @@ module Client =
                     | StopReason.Cancelled, _
                     | _, None -> Error CallError.Cancelled
                     | _, Some(TransportError.Transient(response, _))
-                    | _, Some(TransportError.Permanent response) -> read call.Read response
+                    | _, Some(TransportError.Permanent response) -> readReply response
                     | _, Some(TransportError.Network message) -> Error(CallError.Transport(message, None))
                     | _, Some(TransportError.Refused reason) -> Error(CallError.Transport(reason, None))
         }
@@ -155,11 +203,10 @@ module Client =
     /// `versionUnsupported` one more under `resendVersion`, the first request not having run; the answer to that
     /// second request is the outcome, whatever it is (section 7.4). `under` sends the call under a version.
     let private negotiated
-        (call: Call<'Result>)
+        (spoken: int list)
         (under: int -> Async<Result<'Result, CallError>>)
         : Async<Result<'Result, CallError>> =
         async {
-            let spoken = call.Method.Method.Serves
 
             match Negotiation.first spoken with
             | None -> return Error(CallError.VersionUnsupported(None, []))
@@ -184,12 +231,12 @@ module Client =
         | Error unsent -> return Error unsent
         | Ok body ->
             let under (version: int) =
-                attempt client call (fun () -> async {
+                attempt client call.Method.Method.Idempotent (read call.Read) (fun () -> async {
                     let! response = client.Transport.Send(request client call.Method version body)
                     return response, read call.Read response
                 })
 
-            return! negotiated call under
+            return! negotiated call.Method.Method.Serves under
     }
 
     /// The request of one call in the binary encoding (section 10.5): the request of section 5.2 with
@@ -261,15 +308,496 @@ module Client =
             let status = ref 0
 
             let under (version: int) =
-                attempt client call (fun () -> async {
+                attempt client call.Method.Method.Idempotent (read call.Read) (fun () -> async {
                     let! response = egress (binaryRequest client call.Method version body)
                     status.Value <- response.StatusCode
                     return asText response, readBinary call response
                 })
 
-            let! outcome = negotiated call under
+            let! outcome = negotiated call.Method.Method.Serves under
 
             match outcome with
             | Error(CallError.Rejected(Category.User, _)) when status.Value = 415 -> return! send client call
             | _ -> return outcome
+    }
+
+    // ---- the further profiles (sections 11 to 13), each JSON only ----
+
+    /// A call alone, under one version, with the header fields `extra` beside the client's own.
+    let private alone
+        (client: Client)
+        (extra: (string * string) list)
+        (call: Call<'Result>)
+        (body: string)
+        (version: int)
+        : Async<Result<'Result, CallError>> =
+        let withExtra = {
+            client with
+                Headers = client.Headers @ extra
+        }
+
+        attempt withExtra call.Method.Method.Idempotent (read call.Read) (fun () -> async {
+            let! response = client.Transport.Send(request withExtra call.Method version body)
+            return response, read call.Read response
+        })
+
+    /// The request of a batch (section 11.1): `POST` to `{Base}/$batch`, `Content-Type` and `Accept`
+    /// `application/json`, the caller's own fields, and the batch as the body; or why the calls are no batch.
+    let batchRequest (client: Client) (calls: BatchCall list) : Result<HttpRequest, string> =
+        Batch.write calls
+        |> Result.map (fun body ->
+            HttpRequest.post
+                (client.Base + "/" + Batch.Route)
+                (client.Headers
+                 @ [ "Content-Type", "application/json"; "Accept", "application/json" ])
+                body)
+
+    /// The outcome of each call of a batch of calls of these methods, from the reply that arrived (section 11.6): a
+    /// `200` read as a batch reply, a fault outside every reply being every call's `decode`; any other status read as
+    /// an error envelope, as `read` reads it, whose one outcome is every call's. `Error` is that one outcome.
+    let readBatch (methods: MethodDescriptor list) (response: HttpResponse) : Result<CallReply list, CallError> =
+        match response.StatusCode with
+        | 200 ->
+            match Batch.outcomes methods response.Body with
+            | Ok replies -> Ok replies
+            | Error refusal ->
+                Ok(
+                    methods
+                    |> List.map (fun _ -> Error(CallError.Decode(DecodeSubject.Reply, [ refusal ])))
+                )
+        | _ ->
+            match
+                read
+                    (fun _ ->
+                        Error(
+                            CallError.Decode(
+                                DecodeSubject.Reply,
+                                [
+                                    DecodeError.make DecodeCode.InvalidJson "a batch reply" "a reply with no body"
+                                ]
+                            )
+                        ))
+                    response
+            with
+            | Error e -> Error e
+            | Ok() -> Error(CallError.Transport("a batch was answered with no batch reply", Some response.StatusCode))
+
+    /// Whether the server said it serves no batches, and ran none of the calls (section 11.7).
+    let private noBatches (outcome: Result<CallReply list, CallError>) : bool =
+        match outcome with
+        | Error(CallError.Refused(RefusalReason.UnknownMethod, _)) -> true
+        | _ -> false
+
+    /// One batch of calls, each under its version, sent once and sent again under the retry loop only when its
+    /// outcome is unknown and every call in it is of a method declared idempotent (section 11.7).
+    let private batchOnce (client: Client) (items: (BatchItem * int) list) : Async<Result<CallReply list, CallError>> =
+        let calls = [
+            for item, version in items ->
+                {
+                    Method = MethodDescriptor.name item.Method
+                    Schema = version
+                    Arguments =
+                        match Decoder.parse ReadOptions.strict item.Body with
+                        | Ok j -> j
+                        | Error _ -> JObj []
+                    Key = item.Key
+                }
+        ]
+
+        let methods = items |> List.map (fun (item, _) -> item.Method)
+
+        match batchRequest client calls with
+        | Error reason -> async.Return(Error(CallError.Transport(reason, None)))
+        | Ok batchRequest ->
+            attempt
+                client
+                (items |> List.forall (fun (item, _) -> item.Method.Method.Idempotent))
+                (readBatch methods)
+                (fun () -> async {
+                    let! response = client.Transport.Send batchRequest
+                    return response, readBatch methods response
+                })
+
+    /// A call that reads a reply as its text: what a batch's call is sent alone as.
+    let private asCall (item: BatchItem) : Call<string option> = {
+        Method = item.Method
+        Body = Ok item.Body
+        Read = Ok
+    }
+
+    let private keyFields (item: BatchItem) : (string * string) list =
+        match item.Key with
+        | Some key -> [ Batch.KeyHeader, key ]
+        | None -> []
+
+    /// One call sent alone, with its key in `Fuaran-Rpc-Idempotency-Key` (section 11.4), its version negotiated as
+    /// `send` negotiates it.
+    let private sendItem (client: Client) (item: BatchItem) : Async<CallReply> =
+        let call = asCall item
+
+        negotiated item.Method.Method.Serves (alone client (keyFields item) call item.Body)
+
+    /// Send calls as batches and answer each call's outcome, in their order (section 11). A run of more than 32 calls
+    /// is sent as several batches, one after another; one call is sent alone, as section 11.8 says a lone call should
+    /// be. Each call is sent under the highest version its method serves and carries its key; a call answered
+    /// `versionUnsupported` is sent once more, under the version section 7.4 chooses, in a later batch. A batch whose
+    /// outcome is unknown is sent again only when every call in it may be. A server that answers `refused`, reason
+    /// `unknownMethod`, serves no batches and ran nothing: each call is then sent alone.
+    let rec sendBatch (client: Client) (items: BatchItem list) : Async<CallReply list> = async {
+        match items with
+        | [] -> return []
+        | [ one ] ->
+            let! reply = sendItem client one
+            return [ reply ]
+        | _ when items.Length > Batch.MaxCalls ->
+            let! first = sendBatch client (List.take Batch.MaxCalls items)
+            let! rest = sendBatch client (List.skip Batch.MaxCalls items)
+            return first @ rest
+        | _ ->
+            // Each call by its position, so that an answer finds its call whatever the calls hold.
+            let sendable =
+                items
+                |> List.indexed
+                |> List.choose (fun (at, item) ->
+                    Negotiation.first item.Method.Method.Serves
+                    |> Option.map (fun v -> (at, item), v))
+
+            let! outcome =
+                match sendable with
+                | [] -> async.Return(Ok [])
+                | [ (_, one), version ] -> async {
+                    let! reply = alone client (keyFields one) (asCall one) one.Body version
+                    return Ok [ reply ]
+                  }
+                | _ -> batchOnce client (sendable |> List.map (fun ((_, item), v) -> item, v))
+
+            if noBatches outcome && sendable.Length > 1 then
+                let replies = ResizeArray<CallReply>()
+
+                for item in items do
+                    let! reply = sendItem client item
+                    replies.Add reply
+
+                return List.ofSeq replies
+            else
+                let answered =
+                    match outcome with
+                    | Ok replies -> List.zip sendable replies
+                    | Error e -> sendable |> List.map (fun sent -> sent, Error e)
+
+                // The calls answered `versionUnsupported` that another version may serve, sent once more together.
+                let again =
+                    answered
+                    |> List.choose (fun (((at, item), version), reply) ->
+                        match reply with
+                        | Error(CallError.VersionUnsupported(_, served)) ->
+                            resendVersion item.Method.Method.Serves [ version ] served
+                            |> Option.map (fun next -> (at, item), next)
+                        | _ -> None)
+
+                let! resent =
+                    match again with
+                    | [] -> async.Return []
+                    | [ (at, item), version ] -> async {
+                        let! reply = alone client (keyFields item) (asCall item) item.Body version
+                        return [ at, reply ]
+                      }
+                    | _ -> async {
+                        let! outcome = batchOnce client (again |> List.map (fun ((_, item), v) -> item, v))
+
+                        return
+                            match outcome with
+                            | Ok replies -> List.zip (again |> List.map (fst >> fst)) replies
+                            | Error e -> again |> List.map (fun ((at, _), _) -> at, Error e)
+                      }
+
+                return
+                    items
+                    |> List.mapi (fun at _ ->
+                        match resent |> List.tryFind (fun (i, _) -> i = at) with
+                        | Some(_, reply) -> reply
+                        | None ->
+                            match answered |> List.tryFind (fun (((i, _), _), _) -> i = at) with
+                            | Some(_, reply) -> reply
+                            | None -> Error(CallError.VersionUnsupported(None, [])))
+    }
+
+    /// The request of a stream (section 12.1): the request of section 5.2 with `Accept: application/json-seq`.
+    let streamRequest (client: Client) (d: MethodDescriptor) (version: int) (body: string) : HttpRequest =
+        HttpRequest.post
+            (client.Base + "/" + MethodDescriptor.route d)
+            (client.Headers
+             @ [
+                 "Content-Type", "application/json"
+                 Negotiation.Header, string version
+                 "Accept", Stream.MediaType
+             ])
+            body
+
+    /// The request of a watch (section 13.5): `POST` to `{Base}/$watch` with the handle document as the body.
+    let watchRequest (client: Client) (handle: string) : Result<HttpRequest, string> =
+        Job.writeHandle handle
+        |> Result.map (fun body ->
+            HttpRequest.post
+                (client.Base + "/" + Job.WatchRoute)
+                (client.Headers
+                 @ [ "Content-Type", "application/json"; "Accept", Stream.MediaType ])
+                body)
+
+    /// The whole body of a response read as it arrives, for a reply that is not a stream.
+    let private drained (response: StreamResponse) : Async<byte[]> = async {
+        let pieces = ResizeArray<byte[]>()
+        let mutable reading = true
+
+        while reading do
+            let! piece = response.Next()
+
+            match piece with
+            | Some bytes -> pieces.Add bytes
+            | None -> reading <- false
+
+        return Array.concat pieces
+    }
+
+    let private refusalOf (e: CallError) : DecodeError =
+        match e with
+        | CallError.Decode(_, refusal :: _) -> refusal
+        | other -> DecodeError.make DecodeCode.SchemaFault "an item the caller's code reads" (sprintf "%A" other)
+
+    /// The outcome of a reply read as a stream (section 12.5), its items handed to `deliver` as each frame is read.
+    /// Status `200` with `Content-Type: application/json-seq` is read frame by frame to the end of the body: the
+    /// outcome is success at `end` and the envelope at `error`, the server having ended the body there; a refusal of section 12.4 abandons the response and is `decode`, subject
+    /// `reply`, but a body that ended with no terminal frame is `transport` with no status. `200` of another media
+    /// type is `decode`, subject `reply`, `InvalidJson` at the empty path; any other status is read as `read` reads
+    /// it. A stream stopped by the caller is `cancelled`.
+    let readStream
+        (itemOf: JVal -> Result<'Item, DecodeError>)
+        (stop: StreamStop)
+        (deliver: 'Item -> unit)
+        (response: StreamResponse)
+        : Async<Result<unit, CallError>> =
+        async {
+            let media =
+                response.Headers
+                |> Headers.tryFind "Content-Type"
+                |> Option.map (fun value -> value.Split(';').[0].Trim().ToLowerInvariant())
+
+            match response.StatusCode with
+            | 200 when media = Some Stream.MediaType ->
+                stop.Attach response.Abandon
+                let mutable reader = Stream.reader
+                let mutable outcome: Result<unit, CallError> option = None
+                // The outcome a terminal frame states: the stream's once the body has ended with nothing after it.
+                let mutable terminal: Result<unit, CallError> option = None
+
+                while outcome.IsNone do
+                    if stop.IsStopped then
+                        outcome <- Some(Error CallError.Cancelled)
+                    else
+                        let! piece = async {
+                            try
+                                let! piece = response.Next()
+                                return Ok piece
+                            with ex ->
+                                return Error ex.Message
+                        }
+
+                        match piece with
+                        | _ when stop.IsStopped -> outcome <- Some(Error CallError.Cancelled)
+                        | Error message -> outcome <- Some(Error(CallError.Transport(message, None)))
+                        | Ok None ->
+                            match Stream.finish reader with
+                            | Ok() -> outcome <- Some(terminal |> Option.defaultValue (Ok()))
+                            | Error refusal when refusal.Code = DecodeCode.MissingField ->
+                                outcome <-
+                                    Some(Error(CallError.Transport("the stream ended with no terminal frame", None)))
+                            | Error refusal ->
+                                outcome <- Some(Error(CallError.Decode(DecodeSubject.Reply, [ refusal ])))
+                        | Ok(Some bytes) ->
+                            match Stream.feed itemOf bytes reader with
+                            | Error refusal ->
+                                response.Abandon()
+                                outcome <- Some(Error(CallError.Decode(DecodeSubject.Reply, [ refusal ])))
+                            | Ok(next, frames) ->
+                                reader <- next
+
+                                for frame in frames do
+                                    if not stop.IsStopped then
+                                        match frame with
+                                        | Frame.Item item -> deliver item
+                                        | Frame.End -> terminal <- Some(Ok())
+                                        | Frame.Failed e -> terminal <- Some(Error e)
+
+                return outcome |> Option.defaultValue (Error CallError.Cancelled)
+            | 200 ->
+                response.Abandon()
+
+                return
+                    Error(
+                        CallError.Decode(
+                            DecodeSubject.Reply,
+                            [
+                                DecodeError.make
+                                    DecodeCode.InvalidJson
+                                    "a stream, application/json-seq"
+                                    "a reply of another media type"
+                            ]
+                        )
+                    )
+            | status ->
+                let! body = drained response
+
+                return
+                    read (fun _ -> Error(CallError.Transport("a stream was answered with no stream", Some status))) {
+                        StatusCode = status
+                        Headers = response.Headers
+                        Body = Utf8.decode body |> Option.defaultValue ""
+                    }
+        }
+
+    /// Send a call of a method of shape `stream` through `egress` and hand each result to `deliver` as its frame
+    /// arrives (section 12): `call.Read` reads one result. The outcome is success at the stream's `end`, the envelope
+    /// at an `error` frame, and `cancelled` once `stop` has stopped it, which abandons the request. A request
+    /// answered `versionUnsupported` before the stream began is sent once more, as `send` sends a call; a stream is
+    /// otherwise not sent again, since calling it again begins it again.
+    let stream
+        (egress: StreamEgress)
+        (client: Client)
+        (call: Call<'Item>)
+        (stop: StreamStop)
+        (deliver: 'Item -> unit)
+        : Async<Result<unit, CallError>> =
+        async {
+            match call.Body with
+            | Error unsent -> return Error unsent
+            | Ok body ->
+                let itemOf (j: JVal) =
+                    Stream.items call.Method j
+                    |> Result.bind (fun text -> call.Read(Some text) |> Result.mapError refusalOf)
+
+                let under (version: int) = async {
+                    if stop.IsStopped then
+                        return Error CallError.Cancelled
+                    else
+                        try
+                            let! response = egress (streamRequest client call.Method version body)
+                            return! readStream itemOf stop deliver response
+                        with ex ->
+                            return Error(CallError.Transport(ex.Message, None))
+                }
+
+                return! negotiated call.Method.Method.Serves under
+        }
+
+    /// Retype a job of a method whose result is held as its canonical text, with `read`, the call's reader.
+    let private typedJob
+        (readResult: string option -> Result<'Result, CallError>)
+        (job: Job<string option>)
+        : Result<Job<'Result>, CallError> =
+        match job.State with
+        | JobState.Queued ->
+            Ok {
+                Handle = job.Handle
+                State = JobState.Queued
+            }
+        | JobState.Running progress ->
+            Ok {
+                Handle = job.Handle
+                State = JobState.Running progress
+            }
+        | JobState.Failed e ->
+            Ok {
+                Handle = job.Handle
+                State = JobState.Failed e
+            }
+        | JobState.Succeeded result ->
+            readResult result
+            |> Result.map (fun r -> {
+                Handle = job.Handle
+                State = JobState.Succeeded r
+            })
+
+    /// Watch a job by its handle through `egress` (section 13.5), handing each state to `deliver` as it arrives: the
+    /// job as it stands, each change, then its terminal state. `read` reads the job's result, as the call that
+    /// started it reads one. The outcome is success at the watch's `end`; stopping it with `stop` abandons the watch
+    /// and never the job, which runs on under its handle, so watching again takes it up where it is.
+    let watch
+        (egress: StreamEgress)
+        (client: Client)
+        (d: MethodDescriptor)
+        (readResult: string option -> Result<'Result, CallError>)
+        (handle: string)
+        (stop: StreamStop)
+        (deliver: Job<'Result> -> unit)
+        : Async<Result<unit, CallError>> =
+        async {
+            match watchRequest client handle with
+            | Error reason ->
+                return
+                    Error(
+                        CallError.Decode(
+                            DecodeSubject.Arguments,
+                            [ DecodeError.make DecodeCode.OutOfRange "a handle" reason ]
+                        )
+                    )
+            | Ok request when stop.IsStopped -> return Error CallError.Cancelled
+            | Ok request ->
+                let itemOf (j: JVal) =
+                    Job.ofJson d j
+                    |> Result.bind (fun job -> typedJob readResult job |> Result.mapError refusalOf)
+
+                try
+                    let! response = egress request
+                    return! readStream itemOf stop deliver response
+                with ex ->
+                    return Error(CallError.Transport(ex.Message, None))
+        }
+
+    /// The outcome of a reply to the start of a job (section 13.1): a `202` read as the job document, a fault in it
+    /// being `decode` with subject `reply`; a `200` or a `204` is `decode`, subject `reply`, `InvalidJson` at the
+    /// empty path, since a job is answered 202; any other status is read as `read` reads it.
+    let readJob (call: Call<'Result>) (response: HttpResponse) : Result<Job<'Result>, CallError> =
+        match response.StatusCode with
+        | Job.Accepted ->
+            Job.read call.Method response.Body
+            |> Result.mapError (fun refusal -> CallError.Decode(DecodeSubject.Reply, [ refusal ]))
+            |> Result.bind (typedJob call.Read)
+        | _ ->
+            read
+                (fun _ ->
+                    Error(
+                        CallError.Decode(
+                            DecodeSubject.Reply,
+                            [
+                                DecodeError.make DecodeCode.InvalidJson "a job document, status 202" "another status"
+                            ]
+                        )
+                    ))
+                response
+
+    /// Start a job: send a call of a method of shape `job` and answer the job as the server started it, with its
+    /// handle (section 13.1). The call is sent as `send` sends one: its version negotiated, and sent again only when
+    /// its outcome is unknown and its method is declared idempotent. `key`, when given, is sent in
+    /// `Fuaran-Rpc-Idempotency-Key`, so that a server that keeps keys starts one job however many times it is sent.
+    let startJob (client: Client) (key: string option) (call: Call<'Result>) : Async<Result<Job<'Result>, CallError>> = async {
+        match call.Body with
+        | Error unsent -> return Error unsent
+        | Ok body ->
+            let withKey = {
+                client with
+                    Headers =
+                        client.Headers
+                        @ (key
+                           |> Option.filter Batch.isKey
+                           |> Option.map (fun k -> Batch.KeyHeader, k)
+                           |> Option.toList)
+            }
+
+            let under (version: int) =
+                attempt withKey call.Method.Method.Idempotent (readJob call) (fun () -> async {
+                    let! response = client.Transport.Send(request withKey call.Method version body)
+                    return response, readJob call response
+                })
+
+            return! negotiated call.Method.Method.Serves under
     }

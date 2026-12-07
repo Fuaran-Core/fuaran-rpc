@@ -22,6 +22,7 @@ let private tests =
 
     testList "Fuaran.RPC" [
         ofCases "Corpus" (Corpus.cases host)
+        ofCases "Corpus, further profiles" (Corpus.profileCases host)
         ofCases "Harness" (HarnessTests.cases host)
         ofCases "Runtime" RuntimeTests.cases
         ofCases "Contract" (RuntimeTests.fixtureCases host)

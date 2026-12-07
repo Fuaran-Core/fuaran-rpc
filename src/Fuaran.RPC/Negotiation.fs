@@ -81,6 +81,23 @@ module Negotiation =
                 | -1 -> p.Trim().ToLowerInvariant(), ""
                 | at -> p.Substring(0, at).Trim().ToLowerInvariant(), p.Substring(at + 1).Trim())
 
+    /// Whether `Accept` fields admit a media type (check 4 of section 5.6): no field admits every type; otherwise a
+    /// media range of it, of every `application` type or of every type, whose weight is not zero. Several fields are
+    /// read as one list, as HTTP joins them.
+    let admits (media: string) (accept: string list) : bool =
+        List.isEmpty accept
+        || accept
+           |> List.collect (fun v -> v.Split(',') |> List.ofArray)
+           |> List.exists (fun range ->
+               let t, parameters = mediaType range
+
+               let weightZero =
+                   parameters
+                   |> List.exists (fun (name, v) ->
+                       name = "q" && v.Length > 0 && v |> Seq.forall (fun c -> c = '0' || c = '.'))
+
+               not weightZero && (t = media || t = "application/*" || t = "*/*"))
+
     /// The encoding a request is read and answered in, or the status it is refused with: checks 3 and 4 of section
     /// 5.6, as section 10.5 reads them for a server that serves the binary profile and as section 5.6 states them for
     /// one that does not. `contentType` and `accept` are the values of the request's fields of those names, one per
@@ -110,20 +127,7 @@ module Negotiation =
         match sent with
         | None -> Error 415
         | Some encoding ->
-            let media = Encoding.mediaType encoding
-
-            let admitted =
-                List.isEmpty accept
-                || accept
-                   |> List.collect (fun v -> v.Split(',') |> List.ofArray)
-                   |> List.exists (fun range ->
-                       let t, parameters = mediaType range
-
-                       let weightZero =
-                           parameters
-                           |> List.exists (fun (name, v) ->
-                               name = "q" && v.Length > 0 && v |> Seq.forall (fun c -> c = '0' || c = '.'))
-
-                       not weightZero && (t = media || t = "application/*" || t = "*/*"))
-
-            if admitted then Ok encoding else Error 406
+            if admits (Encoding.mediaType encoding) accept then
+                Ok encoding
+            else
+                Error 406

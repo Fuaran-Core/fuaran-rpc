@@ -26,6 +26,8 @@ let private tests =
         ofCases "Server corpus" (Corpus.casesFor host [ "server", Subjects.server ])
         ofCases "Client corpus, binary profile" (Corpus.binaryCasesFor host [ "caller", Subjects.binaryClient ])
         ofCases "Server corpus, binary profile" (Corpus.binaryCasesFor host [ "server", Subjects.binaryServer ])
+        ofCases "Client corpus, further profiles" (Corpus.profileCasesOver host [ "caller", Subjects.profileClient ])
+        ofCases "Server corpus, further profiles" (Corpus.profileCasesOver host [ "server", Subjects.profileServer ])
         ofCases "Client" ClientTests.cases
         ofCases "Server" ServerTests.cases
         ofCases "End to end" (EndToEndTests.cases host)

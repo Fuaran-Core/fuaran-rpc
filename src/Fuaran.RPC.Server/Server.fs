@@ -4,6 +4,7 @@
 namespace Fuaran.RPC
 
 open System
+open System.Collections.Generic
 open Fuaran.Core
 
 
@@ -53,6 +54,10 @@ type Admission = {
     Version: int
     /// The arguments, by name, at their declared types.
     Arguments: Arguments
+    /// The call's idempotency key (section 11.4), when it carries one: a batch's member `key`, or the field
+    /// `Fuaran-Rpc-Idempotency-Key` of a call sent alone. A host that keeps keys keeps them here, for the principal;
+    /// one that keeps none ignores it.
+    Key: string option
 }
 
 /// The seam the host fills: everything the server core does not decide. The principal, who the caller is, is the
@@ -73,15 +78,153 @@ type ServerHost<'Principal, 'Context> = {
 type RegistrationFault =
     /// The method declares no authority, so no host could say who may call it (section 3.6).
     | NoAuthority of methodName: string
-    /// The method's shape is not `call`, which is the one shape the core profile serves (section 8.2).
+    /// The method's shape is not one the table serves through a dispatch entry: `call` for the core profile, and
+    /// `call` or `job` for a table of the further profiles (section 8.2).
     | NotACall of methodName: string
+    /// A stream entry whose method's shape is not `stream`.
+    | NotAStream of methodName: string
     /// A second entry for a route the table already holds.
     | Duplicate of methodName: string
 
-/// The methods a server serves, by route: built by `Server.register`, which refuses what it may not hold.
+/// The methods a server serves, by route: built by `Server.register` or `Server.registerProfiles`, which refuse what
+/// they may not hold.
 type ServerTable<'Context> = private {
     Entries: Map<string, DispatchEntry<'Context>>
+    Streams: Map<string, StreamEntry<'Context>>
 }
+
+/// A reply whose body is written as it is produced: a stream (section 12.2) or a watch (section 13.5). The host's
+/// adapter sends the status and the header fields, then runs `Body` with a function that writes one piece of the body
+/// and answers `false` once the caller has gone: the adapter closes the reply when `Body` finishes, and the server
+/// writes nothing after a `false`.
+type StreamingReply = {
+    /// The HTTP status.
+    Status: int
+    /// The header fields to send.
+    Headers: (string * string) list
+    /// Write the body, piece by piece, through the adapter's writer.
+    Body: (byte[] -> Async<bool>) -> Async<unit>
+}
+
+/// What a server of the further profiles answers: a reply whose body is whole, as the core profile's always is, or
+/// one whose body is written as it is produced.
+[<RequireQualifiedAccess>]
+type ServerAnswer =
+    | Reply of reply: ServerReply
+    | Streaming of reply: StreamingReply
+
+/// One job a store holds: its owner, its method and its state, and who waits for the state to change.
+[<Sealed>]
+type internal HeldJob<'Principal>(owner: 'Principal, d: MethodDescriptor, handle: string) =
+    let waiting = ResizeArray<unit -> unit>()
+    let mutable state: JobState<string option> = JobState.Queued
+
+    member _.Owner = owner
+    member _.Method = d
+    member _.Handle = handle
+    member _.State = state
+
+    member _.Job: Job<string option> = { Handle = handle; State = state }
+
+    /// Move the job to a new state, unless it has reached a terminal one, and wake whoever waits.
+    member _.Move(next: JobState<string option>) : unit =
+        if not (Job.isTerminal state) then
+            state <- next
+            let woken = List.ofSeq waiting
+            waiting.Clear()
+
+            for wake in woken do
+                wake ()
+
+    /// The job's state once it is other than `seen`: at once when it already is.
+    member _.After(seen: JobState<string option>) : Async<JobState<string option>> =
+        if state <> seen then
+            async.Return state
+        else
+            Async.FromContinuations(fun (resume, _, _) -> waiting.Add(fun () -> resume state))
+
+/// The jobs a server holds (specification section 13), by handle, each for the caller that started it. `mint` is the
+/// host's source of handles: each must be a handle (section 13.2) that cannot be guessed from the others, which one
+/// holding 128 bits drawn at random meets. `schedule` is handed a queued job's beginning and calls it when the host
+/// lets the job begin: `fun begin -> begin ()` begins each job at once. How long a job is held after it ends is the
+/// host's: `Forget` lets one go.
+[<Sealed>]
+type JobStore<'Principal when 'Principal: equality>(mint: unit -> string, schedule: (unit -> unit) -> unit) =
+    let jobs = Dictionary<string, HeldJob<'Principal>>()
+
+    /// Start a job for `owner`: hold it under a new handle, queued; when `schedule` begins it, move it to `running`
+    /// and run `work`, then move it to its end. Answers the job as it stands once it has been scheduled, or why it
+    /// could not be started.
+    member _.Start
+        (owner: 'Principal, d: MethodDescriptor, work: Async<Result<string option, CallError>>)
+        : Result<Job<string option>, string> =
+        let handle = mint ()
+
+        if not (Job.isHandle handle) then
+            Error $"the host minted '{handle}', which is not a handle"
+        elif jobs.ContainsKey handle then
+            Error "the host minted a handle it already holds"
+        else
+            let held = HeldJob<'Principal>(owner, d, handle)
+            jobs.[handle] <- held
+
+            schedule (fun () ->
+                Async.StartImmediate(
+                    async {
+                        held.Move(JobState.Running None)
+
+                        let! outcome = async {
+                            try
+                                return! work
+                            with _ ->
+                                return Error(CallError.Rejected(Category.System, "the host failed"))
+                        }
+
+                        held.Move(
+                            match outcome with
+                            | Ok result -> JobState.Succeeded result
+                            | Error e -> JobState.Failed e
+                        )
+                    }
+                ))
+
+            Ok held.Job
+
+    /// Say how much of a running job is done, from 0 to 1. A job that is not running is left as it is.
+    member _.Progress(handle: string, progress: float) : unit =
+        match jobs.TryGetValue handle with
+        | true, held when progress >= 0.0 && progress <= 1.0 ->
+            match held.State with
+            | JobState.Running _ -> held.Move(JobState.Running(Some progress))
+            | _ -> ()
+        | _ -> ()
+
+    /// End a job that has not ended, with the outcome its work reached: for a host whose work runs elsewhere and
+    /// reports here. A job that has ended keeps its end, and the outcome its own work answers later is ignored.
+    member _.Complete(handle: string, outcome: Result<string option, CallError>) : unit =
+        match jobs.TryGetValue handle with
+        | true, held ->
+            held.Move(
+                match outcome with
+                | Ok result -> JobState.Succeeded result
+                | Error e -> JobState.Failed e
+            )
+        | _ -> ()
+
+    /// The job held under a handle, for its owner; `None` for a handle the store does not hold and for another
+    /// caller's, which are not told apart (section 13.2).
+    member _.Find(owner: 'Principal, handle: string) : Job<string option> option =
+        match jobs.TryGetValue handle with
+        | true, held when held.Owner = owner -> Some held.Job
+        | _ -> None
+
+    /// Let a job go: its handle is then answered `notFound`.
+    member _.Forget(handle: string) : unit = jobs.Remove handle |> ignore
+
+    member internal _.Held(owner: 'Principal, handle: string) : HeldJob<'Principal> option =
+        match jobs.TryGetValue handle with
+        | true, held when held.Owner = owner -> Some held
+        | _ -> None
 
 /// The server core.
 [<RequireQualifiedAccess>]
@@ -97,33 +240,78 @@ module Server =
     let private fields (name: string) (headers: (string * string) list) : string list =
         headers |> List.filter (fun (n, _) -> sameName n name) |> List.map snd
 
-    /// A table of dispatch entries: every entry, or every fault. An entry whose method declares no authority, whose
-    /// shape is not `call`, or whose route the table already holds is refused by name; nothing is registered unless
-    /// everything is.
-    let register (entries: DispatchEntry<'Context> list) : Result<ServerTable<'Context>, RegistrationFault list> =
+    let private tabled
+        (admitsShape: Fuaran.Core.Idl.MethodShape -> bool)
+        (entries: DispatchEntry<'Context> list)
+        (streams: StreamEntry<'Context> list)
+        : Result<ServerTable<'Context>, RegistrationFault list> =
+        let authority (d: MethodDescriptor) =
+            if List.isEmpty d.Method.Authority then
+                Some(RegistrationFault.NoAuthority(MethodDescriptor.name d))
+            else
+                None
+
         let faults, table =
             (([], Map.empty), entries)
             ||> List.fold (fun (faults, table) entry ->
                 let name = MethodDescriptor.name entry.Method
                 let route = MethodDescriptor.route entry.Method
 
-                if List.isEmpty entry.Method.Method.Authority then
-                    RegistrationFault.NoAuthority name :: faults, table
-                elif entry.Method.Method.Shape <> Fuaran.Core.Idl.MethodShape.Call then
+                match authority entry.Method with
+                | Some fault -> fault :: faults, table
+                | None when not (admitsShape entry.Method.Method.Shape) ->
                     RegistrationFault.NotACall name :: faults, table
-                elif Map.containsKey route table then
-                    RegistrationFault.Duplicate name :: faults, table
-                else
-                    faults, Map.add route entry table)
+                | None when Map.containsKey route table -> RegistrationFault.Duplicate name :: faults, table
+                | None -> faults, Map.add route entry table)
+
+        let faults, streamTable =
+            ((faults, Map.empty), streams)
+            ||> List.fold (fun (faults, streamTable) entry ->
+                let name = MethodDescriptor.name entry.Method
+                let route = MethodDescriptor.route entry.Method
+
+                match authority entry.Method with
+                | Some fault -> fault :: faults, streamTable
+                | None when entry.Method.Method.Shape <> Fuaran.Core.Idl.MethodShape.Stream ->
+                    RegistrationFault.NotAStream name :: faults, streamTable
+                | None when Map.containsKey route table || Map.containsKey route streamTable ->
+                    RegistrationFault.Duplicate name :: faults, streamTable
+                | None -> faults, Map.add route entry streamTable)
 
         if List.isEmpty faults then
-            Ok { Entries = table }
+            Ok {
+                Entries = table
+                Streams = streamTable
+            }
         else
             Error(List.rev faults)
+
+    /// A table of dispatch entries: every entry, or every fault. An entry whose method declares no authority, whose
+    /// shape is not `call`, or whose route the table already holds is refused by name; nothing is registered unless
+    /// everything is.
+    let register (entries: DispatchEntry<'Context> list) : Result<ServerTable<'Context>, RegistrationFault list> =
+        tabled (fun shape -> shape = Fuaran.Core.Idl.MethodShape.Call) entries []
+
+    /// A table of the further profiles (sections 11 to 13): dispatch entries of methods of shape `call` or `job`,
+    /// and stream entries of methods of shape `stream`. Every entry, or every fault, as `register` says.
+    let registerProfiles
+        (entries: DispatchEntry<'Context> list)
+        (streams: StreamEntry<'Context> list)
+        : Result<ServerTable<'Context>, RegistrationFault list> =
+        tabled
+            (fun shape ->
+                shape = Fuaran.Core.Idl.MethodShape.Call
+                || shape = Fuaran.Core.Idl.MethodShape.Job)
+            entries
+            streams
 
     /// The entry a table holds at a route, compared exactly and case-sensitively (section 5.1), or `None`.
     let tryEntry (table: ServerTable<'Context>) (route: string) : DispatchEntry<'Context> option =
         Map.tryFind route table.Entries
+
+    /// The stream entry a table holds at a route, or `None`.
+    let tryStream (table: ServerTable<'Context>) (route: string) : StreamEntry<'Context> option =
+        Map.tryFind route table.Streams
 
     /// The schema version a request states (section 7.2): its `Fuaran-Rpc-Schema` field, when it carries exactly one.
     let statedVersion (headers: (string * string) list) : int option =
@@ -131,20 +319,31 @@ module Server =
         | [ value ] -> Negotiation.version value
         | _ -> None
 
+    /// The key a call sent alone carries (section 11.4): its `Fuaran-Rpc-Idempotency-Key` field, when it carries
+    /// exactly one and its value is of the form of a key. A value of any other form is no key.
+    let statedKey (headers: (string * string) list) : string option =
+        match fields Batch.KeyHeader headers with
+        | [ value ] when Batch.isKey value -> Some value
+        | _ -> None
+
+    /// The envelope a server can send for an error: the error itself, or, for one with no canonical text (a message
+    /// holding an unpaired surrogate), a `system` rejection with no message.
+    let private sendable (e: CallError) : CallError =
+        match Envelope.write e with
+        | Ok _ -> e
+        | Error _ -> CallError.Rejected(Category.System, "")
+
     /// The reply that carries an envelope (section 5.5), with the status section 6.8 gives it, `Content-Type`,
     /// `Cache-Control: no-store` (section 5.4) and, on a rate-limited rejection, `Retry-After`. An envelope with no
     /// canonical text (a message holding an unpaired surrogate) is sent as a `system` rejection with no message; a
     /// `decode` of a reply, which only a caller constructs, has no status of its own and is sent with 500.
     let errorReply (e: CallError) : ServerReply =
-        let e, body =
-            match Envelope.write e with
-            | Ok body -> e, body
-            | Error _ ->
-                let fallback = CallError.Rejected(Category.System, "")
+        let e = sendable e
 
-                match Envelope.write fallback with
-                | Ok body -> fallback, body
-                | Error reason -> failwith $"the system rejection has no canonical text: {reason}"
+        let body =
+            match Envelope.write e with
+            | Ok body -> body
+            | Error reason -> failwith $"the system rejection has no canonical text: {reason}"
 
         let retryAfter =
             match e with
@@ -168,38 +367,72 @@ module Server =
                 Headers = reply.Headers @ extra
         }
 
-    /// The reply to a call that ran (section 5.4), or the envelope of a run that ended in an error. An answer that
-    /// does not match what the method declares (a body for a method that answers nothing, none for one that answers a
-    /// value) is the host's fault, and so is a `decode` of a reply, which a server never sends (section 6.3): each is
-    /// answered `rejected`, category `system`.
-    let private ran (d: MethodDescriptor) (answer: Result<string option, CallError>) : ServerReply =
-        let noStore = "Cache-Control", "no-store"
-
+    /// What a run answered, as a reply carries it (section 5.4). An answer that does not match what the method declares
+    /// (a body for a method that answers nothing, none for one that answers a value) is the host's fault, and so is a
+    /// `decode` of a reply, which a server never sends (section 6.3): each is `rejected`, category `system`.
+    let private settled (d: MethodDescriptor) (answer: Result<string option, CallError>) : CallReply =
         match answer, d.Method.Result with
-        | Ok(Some body), Some _ -> {
-            Status = 200
-            Headers = [ "Content-Type", MediaType; noStore ]
-            Body = Some body
-          }
-        | Ok None, None -> {
-            Status = 204
-            Headers = [ noStore ]
-            Body = None
-          }
+        | Ok(Some body), Some _ -> Ok(Some body)
+        | Ok None, None -> Ok None
         | Ok _, _ ->
-            errorReply (
+            Error(
                 CallError.Rejected(
                     Category.System,
                     $"the answer of {MethodDescriptor.name d} does not match what the method declares it answers"
                 )
             )
         | Error(CallError.Decode(DecodeSubject.Reply, _)), _ ->
-            errorReply (CallError.Rejected(Category.System, "a reply the host relied on could not be read"))
-        | Error e, _ -> errorReply e
+            Error(CallError.Rejected(Category.System, "a reply the host relied on could not be read"))
+        | Error e, _ -> Error(sendable e)
+
+    /// The reply to a call that ran (section 5.4), or the envelope of a run that ended in an error.
+    let private ran (d: MethodDescriptor) (answer: Result<string option, CallError>) : ServerReply =
+        let noStore = "Cache-Control", "no-store"
+
+        match settled d answer with
+        | Ok(Some body) -> {
+            Status = 200
+            Headers = [ "Content-Type", MediaType; noStore ]
+            Body = Some body
+          }
+        | Ok None -> {
+            Status = 204
+            Headers = [ noStore ]
+            Body = None
+          }
+        | Error e -> errorReply e
 
     /// What the host's own code raised is the host's fault, and its text stays on the server.
     let private failed: ServerReply =
         errorReply (CallError.Rejected(Category.System, "the host failed"))
+
+    /// Check 2 of section 5.6: the request is a `POST`.
+    let private posted (request: ServerRequest) : Result<unit, ServerReply> =
+        if request.Method = "POST" then
+            Ok()
+        else
+            Error(notOfThisBinding 405 [ "Allow", "POST" ] "a call is sent with POST")
+
+    /// Check 6 then check 7's first step: the body is no larger than the host reads, and is UTF-8 text.
+    let private bodyText
+        (host: ServerHost<'Principal, 'Context>)
+        (request: ServerRequest)
+        : Result<string, DecodeError> =
+        match host.MaxBodyBytes with
+        | Some limit when request.Body.Length > limit ->
+            Error(
+                DecodeError.make
+                    DecodeCode.LimitExceeded
+                    $"a body of at most {limit} bytes"
+                    $"a body of {request.Body.Length} bytes"
+            )
+        | _ ->
+            match Utf8.decode request.Body with
+            | Some text -> Ok text
+            | None -> Error(DecodeError.make DecodeCode.InvalidJson "UTF-8 text" "the bytes are not UTF-8")
+
+    let private refusedAt (refusal: DecodeError) : ServerReply =
+        errorReply (CallError.Decode(DecodeSubject.Arguments, [ refusal ]))
 
     /// A reply as a server of the binary profile sends it (section 10.5). `ranIn` is the method of a call that ran in
     /// the binary encoding: its result is sent as its binary document under `Content-Type: application/cbor`. Every
@@ -234,6 +467,9 @@ module Server =
                 )
         | _ -> asText reply
 
+    let private unknown (route: string) : ServerReply =
+        errorReply (CallError.Refused(RefusalReason.UnknownMethod, $"no method is registered at {route}"))
+
     /// One request served in the encoding it chooses, by a server that serves the binary profile or does not. The
     /// reply is the text reply of the core profile, and, for a call that ran in the binary encoding, its method, so that
     /// the result can be sent as its binary document.
@@ -246,21 +482,12 @@ module Server =
         : Async<ServerReply * MethodDescriptor option> =
         async {
             match tryEntry table request.Route with
-            | None ->
-                return
-                    errorReply (
-                        CallError.Refused(RefusalReason.UnknownMethod, $"no method is registered at {request.Route}")
-                    ),
-                    None
-            | Some entry ->
+            | Some entry when entry.Method.Method.Shape = Fuaran.Core.Idl.MethodShape.Call ->
                 let d = entry.Method
 
-                let refusedAt (subject: DecodeError) : ServerReply * MethodDescriptor option =
-                    errorReply (CallError.Decode(DecodeSubject.Arguments, [ subject ])), None
-
-                if request.Method <> "POST" then
-                    return notOfThisBinding 405 [ "Allow", "POST" ] "a call is sent with POST", None
-                else
+                match posted request with
+                | Error reply -> return reply, None
+                | Ok() ->
                     match
                         Negotiation.encoding
                             servesBinary
@@ -287,60 +514,45 @@ module Server =
                         match Negotiation.serve d.Method.Serves (statedVersion request.Headers) with
                         | Error unsupported -> return errorReply unsupported, None
                         | Ok version ->
-                            match host.MaxBodyBytes with
-                            | Some limit when request.Body.Length > limit ->
-                                return
-                                    refusedAt (
-                                        DecodeError.make
-                                            DecodeCode.LimitExceeded
-                                            $"a body of at most {limit} bytes"
-                                            $"a body of {request.Body.Length} bytes"
-                                    )
-                            | _ ->
-                                // The arguments document's text: the body's, or the text a binary body is the image of.
-                                let text =
-                                    match encoding with
-                                    | Encoding.Binary -> Request.textOfBinary d request.Body
-                                    | Encoding.Json ->
-                                        match Utf8.decode request.Body with
-                                        | Some text -> Ok text
-                                        | None ->
-                                            Error(
-                                                DecodeError.make
-                                                    DecodeCode.InvalidJson
-                                                    "UTF-8 text"
-                                                    "the bytes are not UTF-8"
-                                            )
+                            // The arguments document's text: the body's, or the text a binary body is the image of.
+                            let text =
+                                match encoding with
+                                | Encoding.Binary ->
+                                    match host.MaxBodyBytes with
+                                    | Some limit when request.Body.Length > limit -> bodyText host request
+                                    | _ -> Request.textOfBinary d request.Body
+                                | Encoding.Json -> bodyText host request
 
-                                match text with
-                                | Error refusal -> return refusedAt refusal
-                                | Ok text ->
-                                    match entry.Read text with
-                                    | Error refused -> return errorReply refused, None
-                                    | Ok call ->
-                                        try
-                                            let! admitted =
-                                                host.Admit principal {
-                                                    Method = d
-                                                    Version = version
-                                                    Arguments = call.Arguments
-                                                }
+                            match text with
+                            | Error refusal -> return refusedAt refusal, None
+                            | Ok text ->
+                                match entry.Read text with
+                                | Error refused -> return errorReply refused, None
+                                | Ok call ->
+                                    try
+                                        let! admitted =
+                                            host.Admit principal {
+                                                Method = d
+                                                Version = version
+                                                Arguments = call.Arguments
+                                                Key = statedKey request.Headers
+                                            }
 
-                                            match admitted with
-                                            | Error refused -> return errorReply refused, None
-                                            | Ok context ->
-                                                let! answer = call.Run context
+                                        match admitted with
+                                        | Error refused -> return errorReply refused, None
+                                        | Ok context ->
+                                            let! answer = call.Run context
 
-                                                return
-                                                    ran d answer, (if encoding = Encoding.Binary then Some d else None)
-                                        with _ ->
-                                            return failed, None
+                                            return ran d answer, (if encoding = Encoding.Binary then Some d else None)
+                                    with _ ->
+                                        return failed, None
+            | _ -> return unknown request.Route, None
         }
 
     /// Serve one request (section 5.6). The checks run in the specification's order and the first that fails is the
-    /// answer: (1) the route names a method the table holds, else `refused`, reason `unknownMethod`, never a
-    /// fallthrough; (2) the HTTP method is `POST`, else 405 with `Allow: POST`; (3) the `Content-Type`, else 415;
-    /// (4) the `Accept`, else 406; (5) the schema version, by `Negotiation.serve`; (6) the body's size, else
+    /// answer: (1) the route names a method of shape `call` the table holds, else `refused`, reason `unknownMethod`,
+    /// never a fallthrough; (2) the HTTP method is `POST`, else 405 with `Allow: POST`; (3) the `Content-Type`, else
+    /// 415; (4) the `Accept`, else 406; (5) the schema version, by `Negotiation.serve`; (6) the body's size, else
     /// `LimitExceeded` at the empty path, 413; (7) the body as UTF-8 and then as the method's arguments document, by
     /// the entry; (8) the host's admission, then the method. Whatever the host's own code raises is answered
     /// `rejected`, category `system`, without its text.
@@ -372,4 +584,316 @@ module Server =
             let! reply, binary = answer true host table principal request
 
             return inBinary binary reply
+        }
+
+    // ---- the further profiles (sections 11 to 13) ----
+
+    /// Checks 2 to 4 of a request of the further profiles, which are JSON only (section 10.1): `POST`; a
+    /// `Content-Type` of `application/json`, else 415; an `Accept` that admits `media`, else 406.
+    let private framedFor (media: string) (request: ServerRequest) : Result<unit, ServerReply> =
+        posted request
+        |> Result.bind (fun () ->
+            match Negotiation.encoding false (fields "Content-Type" request.Headers) [] with
+            | Error status -> Error(notOfThisBinding status [] "a body of these profiles is application/json")
+            | Ok _ when not (Negotiation.admits media (fields "Accept" request.Headers)) ->
+                Error(notOfThisBinding 406 [] $"a reply here is {media}, which Accept excludes")
+            | Ok _ -> Ok())
+
+    /// The reply that starts a job (section 13.1): status 202 and the job document of the job as it stands.
+    let jobReply (d: MethodDescriptor) (job: Job<string option>) : ServerReply =
+        match Job.write d job with
+        | Ok body -> {
+            Status = Job.Accepted
+            Headers = [ "Content-Type", MediaType; "Cache-Control", "no-store" ]
+            Body = Some body
+          }
+        | Error reason ->
+            errorReply (
+                CallError.Rejected(
+                    Category.System,
+                    $"the job of {MethodDescriptor.name d} could not be written: {reason}"
+                )
+            )
+
+    /// A reply of frames (section 12.2): `produce` is handed a function that writes one frame at the next position
+    /// and answers `false` once the caller has gone, after which it writes nothing.
+    let private framed (produce: (Frame<JVal> -> Async<bool>) -> Async<unit>) : StreamingReply = {
+        Status = 200
+        Headers = [ "Content-Type", Stream.MediaType; "Cache-Control", "no-store" ]
+        Body =
+            fun write -> async {
+                let mutable position = 0
+                let mutable gone = false
+
+                let send (frame: Frame<JVal>) = async {
+                    if gone then
+                        return false
+                    else
+                        let bytes =
+                            match Stream.writeFrame position frame with
+                            | Ok bytes -> bytes
+                            | Error _ ->
+                                match
+                                    Stream.writeFrame
+                                        position
+                                        (Frame.Failed(
+                                            CallError.Rejected(Category.System, "a frame could not be written")
+                                        ))
+                                with
+                                | Ok bytes -> bytes
+                                | Error reason -> failwith reason
+
+                        let! open' = write bytes
+                        position <- position + 1
+
+                        if not open' then
+                            gone <- true
+
+                        return open'
+                }
+
+                do! produce send
+            }
+    }
+
+    /// Admit a call read from a request of a call-like route, then hand its context on; whatever the host raises is
+    /// `failed`.
+    let private admitted
+        (host: ServerHost<'Principal, 'Context>)
+        (principal: 'Principal)
+        (admission: Admission)
+        (next: 'Context -> Async<ServerAnswer>)
+        : Async<ServerAnswer> =
+        async {
+            try
+                let! decided = host.Admit principal admission
+
+                match decided with
+                | Error refused -> return ServerAnswer.Reply(errorReply refused)
+                | Ok context -> return! next context
+            with _ ->
+                return ServerAnswer.Reply failed
+        }
+
+    /// One call of a batch, answered as the same call alone would be (section 11.3).
+    let private batchCall
+        (host: ServerHost<'Principal, 'Context>)
+        (table: ServerTable<'Context>)
+        (principal: 'Principal)
+        (call: BatchCall)
+        : Async<CallReply> =
+        async {
+            match tryEntry table (call.Method.Replace('.', '/')) with
+            | Some entry when entry.Method.Method.Shape = Fuaran.Core.Idl.MethodShape.Call ->
+                let d = entry.Method
+
+                match Negotiation.serve d.Method.Serves (Some call.Schema) with
+                | Error unsupported -> return Error unsupported
+                | Ok version ->
+                    match entry.Read(Canonical.write Rendering.CrossHost call.Arguments) with
+                    | Error refused -> return Error(sendable refused)
+                    | Ok read ->
+                        try
+                            let! decided =
+                                host.Admit principal {
+                                    Method = d
+                                    Version = version
+                                    Arguments = read.Arguments
+                                    Key = call.Key
+                                }
+
+                            match decided with
+                            | Error refused -> return Error(sendable refused)
+                            | Ok context ->
+                                let! answer = read.Run context
+                                return settled d answer
+                        with _ ->
+                            return Error(CallError.Rejected(Category.System, "the host failed"))
+            | _ ->
+                return Error(CallError.Refused(RefusalReason.UnknownMethod, $"no method {call.Method} is registered"))
+        }
+
+    let private batch
+        (host: ServerHost<'Principal, 'Context>)
+        (table: ServerTable<'Context>)
+        (principal: 'Principal)
+        (request: ServerRequest)
+        : Async<ServerReply> =
+        async {
+            match framedFor MediaType request with
+            | Error reply -> return reply
+            | Ok() ->
+                match bodyText host request |> Result.bind Batch.read with
+                | Error refusal -> return refusedAt refusal
+                | Ok calls ->
+                    let replies = ResizeArray<CallReply>()
+
+                    for call in calls do
+                        let! reply = batchCall host table principal call
+                        replies.Add reply
+
+                    match Batch.writeReplies (List.ofSeq replies) with
+                    | Ok body ->
+                        return {
+                            Status = 200
+                            Headers = [ "Content-Type", MediaType; "Cache-Control", "no-store" ]
+                            Body = Some body
+                        }
+                    | Error _ -> return failed
+        }
+
+    /// The frames of a stream the host's method produces, ending with `end` or with an `error` frame.
+    let private streamOf (run: (string -> Async<bool>) -> Async<Result<unit, CallError>>) : StreamingReply =
+        framed (fun send -> async {
+            let mutable broken = false
+
+            let emit (text: string) = async {
+                match Stream.itemValue text with
+                | Ok value -> return! send (Frame.Item value)
+                | Error _ ->
+                    broken <- true
+                    return false
+            }
+
+            let! outcome = async {
+                try
+                    return! run emit
+                with _ ->
+                    return Error(CallError.Rejected(Category.System, "the host failed"))
+            }
+
+            let terminal =
+                match outcome with
+                | _ when broken -> Frame.Failed(CallError.Rejected(Category.System, "a result could not be written"))
+                | Ok() -> Frame.End
+                | Error(CallError.Decode(DecodeSubject.Reply, _)) ->
+                    Frame.Failed(CallError.Rejected(Category.System, "a reply the host relied on could not be read"))
+                | Error e -> Frame.Failed(sendable e)
+
+            let! _ = send terminal
+            return ()
+        })
+
+    /// The frames of a watch (section 13.5): the job as it stands, each change, the terminal state, then `end`.
+    let private watchOf (held: HeldJob<'Principal>) : StreamingReply =
+        framed (fun send ->
+            let rec follow (seen: JobState<string option> option) = async {
+                let state = held.State
+
+                let item =
+                    match Job.toJson held.Method { Handle = held.Handle; State = state } with
+                    | Ok value -> Frame.Item value
+                    | Error _ ->
+                        Frame.Failed(CallError.Rejected(Category.System, "the job's state could not be written"))
+
+                let! open' = if seen = Some state then async.Return true else send item
+
+                match item with
+                | Frame.Failed _ -> return ()
+                | _ when not open' -> return ()
+                | _ when Job.isTerminal state ->
+                    let! _ = send Frame.End
+                    return ()
+                | _ ->
+                    let! _ = held.After state
+                    return! follow (Some state)
+            }
+
+            follow None)
+
+    /// Serve one request as a server of the further profiles (sections 11 to 13), each JSON only: every call
+    /// `serve` serves, with the same answer, and as well a batch at `$batch`, a method of shape `stream`, a method of
+    /// shape `job` and a watch at `$watch`. Each request is checked as section 5.6 checks a call, with the
+    /// differences each profile states: a batch states its versions per call and is answered call by call, in
+    /// order; a stream and a watch are answered with frames once every check has passed; a job is started in
+    /// `jobs` for the principal and answered 202.
+    let serveProfiles
+        (host: ServerHost<'Principal, 'Context>)
+        (jobs: JobStore<'Principal>)
+        (table: ServerTable<'Context>)
+        (principal: 'Principal)
+        (request: ServerRequest)
+        : Async<ServerAnswer> =
+        async {
+            match request.Route, tryEntry table request.Route, tryStream table request.Route with
+            | Batch.Route, _, _ ->
+                let! reply = batch host table principal request
+                return ServerAnswer.Reply reply
+            | Job.WatchRoute, _, _ ->
+                match framedFor Stream.MediaType request with
+                | Error reply -> return ServerAnswer.Reply reply
+                | Ok() ->
+                    match bodyText host request |> Result.bind Job.readHandle with
+                    | Error refusal -> return ServerAnswer.Reply(refusedAt refusal)
+                    | Ok handle ->
+                        match jobs.Held(principal, handle) with
+                        | None ->
+                            return
+                                ServerAnswer.Reply(
+                                    errorReply (
+                                        CallError.Rejected(Category.NotFound, "no job is held under this handle")
+                                    )
+                                )
+                        | Some held -> return ServerAnswer.Streaming(watchOf held)
+            | _, Some entry, _ when entry.Method.Method.Shape = Fuaran.Core.Idl.MethodShape.Job ->
+                let d = entry.Method
+
+                match framedFor MediaType request with
+                | Error reply -> return ServerAnswer.Reply reply
+                | Ok() ->
+                    match Negotiation.serve d.Method.Serves (statedVersion request.Headers) with
+                    | Error unsupported -> return ServerAnswer.Reply(errorReply unsupported)
+                    | Ok version ->
+                        match bodyText host request with
+                        | Error refusal -> return ServerAnswer.Reply(refusedAt refusal)
+                        | Ok text ->
+                            match entry.Read text with
+                            | Error refused -> return ServerAnswer.Reply(errorReply refused)
+                            | Ok call ->
+                                return!
+                                    admitted
+                                        host
+                                        principal
+                                        {
+                                            Method = d
+                                            Version = version
+                                            Arguments = call.Arguments
+                                            Key = statedKey request.Headers
+                                        }
+                                        (fun context -> async {
+                                            match jobs.Start(principal, d, call.Run context) with
+                                            | Ok job -> return ServerAnswer.Reply(jobReply d job)
+                                            | Error _ -> return ServerAnswer.Reply failed
+                                        })
+            | _, _, Some entry ->
+                let d = entry.Method
+
+                match framedFor Stream.MediaType request with
+                | Error reply -> return ServerAnswer.Reply reply
+                | Ok() ->
+                    match Negotiation.serve d.Method.Serves (statedVersion request.Headers) with
+                    | Error unsupported -> return ServerAnswer.Reply(errorReply unsupported)
+                    | Ok version ->
+                        match bodyText host request with
+                        | Error refusal -> return ServerAnswer.Reply(refusedAt refusal)
+                        | Ok text ->
+                            match entry.Read text with
+                            | Error refused -> return ServerAnswer.Reply(errorReply refused)
+                            | Ok stream ->
+                                return!
+                                    admitted
+                                        host
+                                        principal
+                                        {
+                                            Method = d
+                                            Version = version
+                                            Arguments = stream.Arguments
+                                            Key = statedKey request.Headers
+                                        }
+                                        (fun context -> async {
+                                            return ServerAnswer.Streaming(streamOf (stream.Run context))
+                                        })
+            | _ ->
+                let! reply = serve host table principal request
+                return ServerAnswer.Reply reply
         }

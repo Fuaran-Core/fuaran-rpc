@@ -10,6 +10,7 @@ open Fuaran.RPC.Tests.NodeHost
 
 let private failed =
     runAll "corpus" (Corpus.cases host)
+    + runAll "corpus, further profiles" (Corpus.profileCases host)
     + runAll "harness" (HarnessTests.cases host)
     + runAll "runtime" RuntimeTests.cases
     + runAll "contract" (RuntimeTests.fixtureCases host)

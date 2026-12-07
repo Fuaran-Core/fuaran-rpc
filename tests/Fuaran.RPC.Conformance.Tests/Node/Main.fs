@@ -15,6 +15,8 @@ let private failed =
     + runAll "server corpus" (Corpus.casesFor host [ "server", Subjects.server ])
     + runAll "client corpus, binary profile" (Corpus.binaryCasesFor host [ "caller", Subjects.binaryClient ])
     + runAll "server corpus, binary profile" (Corpus.binaryCasesFor host [ "server", Subjects.binaryServer ])
+    + runAll "client corpus, further profiles" (Corpus.profileCasesOver host [ "caller", Subjects.profileClient ])
+    + runAll "server corpus, further profiles" (Corpus.profileCasesOver host [ "server", Subjects.profileServer ])
     + runAll "client" ClientTests.cases
     + runAll "server" ServerTests.cases
     + runAll "end to end" (EndToEndTests.cases host)

@@ -28,6 +28,7 @@
     <Compile Include="Cbor.fs" />
     <Compile Include="Documents.fs" />
     <Compile Include="Binding.fs" />
+    <Compile Include="Profiles.fs" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="FSharp.Core" />

@@ -41,7 +41,92 @@ let private failuresOf (host: Host) (id: string) : string list =
         | Some v -> (run (runtime host) runtimeBinary c v).Failures
         | None -> [ $"no vector {id}" ]
 
+/// What the runtime's subject in the further profiles fails on a vector.
+let private profileFailuresOf (host: Host) (id: string) : string list =
+    match load host with
+    | Error why -> [ why ]
+    | Ok c ->
+        match vectors c |> List.tryFind (fun v -> v.Id = id) with
+        | Some v -> (runProfiles (runtimeProfiles c.Contract) c v).Failures
+        | None -> [ $"no vector {id}" ]
+
+/// A file of the corpus as it stands.
+let private original (host: Host) (file: string) : byte[] =
+    match host.Specification with
+    | Ok spec -> host.ReadBytes(spec + "/corpus/" + file)
+    | Error why -> failwith why
+
+let private replaced (host: Host) (file: string) (before: string) (after: string) : byte[] =
+    match host.Utf8(original host file) with
+    | Some text when text.Contains before -> Hash.utf8Bytes (text.Replace(before, after))
+    | _ -> failwith $"{file} does not hold {before}"
+
 let cases (host: Host) : Case list = [
+    case "the harness fails on a stream whose frames changed, digest and all"
+    <| fun expect ->
+        let failures =
+            profileFailuresOf (changed host "stream/items.seq" (original host "stream/empty.seq") true) "stream/items"
+
+        expect "the changed copy of stream/items passed" (not (List.isEmpty failures))
+
+        expect
+            "the changed copy failed only on its digest"
+            (failures |> List.exists (fun f -> not (f.Contains "digest")))
+
+    case "the harness fails on a batch reply whose order changed, digest and all"
+    <| fun expect ->
+        let bytes =
+            replaced
+                host
+                "batch/reply-three.json"
+                "{\"$type\":\"done\"}"
+                "{\"$type\":\"error\",\"error\":{\"$type\":\"cancelled\"}}"
+
+        let failures =
+            profileFailuresOf (changed host "batch/reply-three.json" bytes true) "batch/reply-three"
+
+        expect "the changed copy of batch/reply-three passed" (not (List.isEmpty failures))
+
+    case "the harness fails on a job document whose progress changed, digest and all"
+    <| fun expect ->
+        let bytes = replaced host "job/running-progress.json" "0.25" "0.5"
+
+        let failures =
+            profileFailuresOf (changed host "job/running-progress.json" bytes true) "job/running-progress"
+
+        expect "the changed copy of job/running-progress passed" (not (List.isEmpty failures))
+
+    case "the harness fails on a refused batch that a reader would take"
+    <| fun expect ->
+        let failures =
+            profileFailuresOf
+                (changed host "batch/reject-request-too-long.json" (original host "batch/request-one.json") true)
+                "batch/reject-request-too-long"
+
+        expect "a batch the vector says is refused passed" (failures |> List.exists (fun f -> f.Contains "succeeded"))
+
+    case "the harness fails on a batch's call table whose answer changed, digest and all"
+    <| fun expect ->
+        let bytes = replaced host "batch/calls.json" "\"requested\":1" "\"requested\":2"
+
+        let failures =
+            profileFailuresOf (changed host "batch/calls.json" bytes true) "batch/calls"
+
+        expect "the changed copy of batch/calls passed" (not (List.isEmpty failures))
+
+    case "a subject that performs nothing in the further profiles runs no vector, and every count fails"
+    <| fun expect ->
+        let idle = profileCasesFor host [ "caller", noProfileSubject ]
+        expect "there are no cases" (not idle.IsEmpty)
+
+        let counts =
+            idle |> List.filter (fun c -> c.Name.Contains "every vector the manifest lists")
+
+        equal expect "the count cases, one per profile" FurtherProfiles.Length counts.Length
+
+        for c in counts do
+            expect $"the count case passed: {c.Name}" (not (c.Run().IsEmpty))
+
     case "the harness fails on a reply vector whose bytes changed, digest and all"
     <| fun expect ->
         let failures =

@@ -846,3 +846,638 @@ let cases (host: Host) : Case list =
     match load host with
     | Ok _ -> core @ binaryCasesFor host [ "caller", runtimeBinary; "server", runtimeBinary ]
     | Error _ -> core
+
+// ---- the further profiles: batching, streaming and jobs (sections 11 to 13) ----
+
+/// The profiles of sections 11 to 13, each run apart and counted apart.
+let FurtherProfiles = [ "batching"; "streaming"; "jobs" ]
+
+/// One call of a batch as the harness holds it: the method's name, the version, the arguments read at the method,
+/// and the key.
+type HeldCall = string * int * Arguments * string option
+
+/// What one role does on the wire in the further profiles, as one host performs it. `None` is a direction the subject
+/// does not perform.
+type ProfileSubject = {
+    /// Write a batch of these calls, each under its version with its key (a caller): the request it sends.
+    WriteBatch: ((MethodDescriptor * int * Arguments * string option) list -> Result<Sent, string>) option
+    /// Read a batch (a server): each call, or the refusal of the batch.
+    ReadBatch: (byte[] -> Result<HeldCall list, DecodeError>) option
+    /// How a server answers one call of a batch it has read, by its method's name, its version and its arguments
+    /// document (a server): the arguments it runs the call with, or the envelope it answers instead.
+    AnswerCall: (string -> int -> JVal -> Result<Arguments, CallError>) option
+    /// Write the batch reply to calls of these methods (a server).
+    WriteReplies: (MethodDescriptor list -> Result<IdlValue option, CallError> list -> Result<string, string>) option
+    /// Read a batch reply to calls of these methods (a caller): each call's reply, or the first refusal, at its path
+    /// from the root of the batch reply.
+    ReadReplies:
+        (MethodDescriptor list -> byte[] -> Result<Result<IdlValue option, CallError> list, DecodeError>) option
+    /// Write the body of a stream of a method of shape `stream` (a server).
+    WriteStream: (MethodDescriptor -> Frame<IdlValue> list -> Result<byte[], string>) option
+    /// Read the body of a stream (a caller): every frame, or the first refusal.
+    ReadStream: (MethodDescriptor -> byte[] -> Result<Frame<IdlValue> list, DecodeError>) option
+    /// Write the body of the watch of a job of a method of shape `job` (a server).
+    WriteWatch: (MethodDescriptor -> Frame<Job<IdlValue option>> list -> Result<byte[], string>) option
+    /// Read the body of a watch (a caller).
+    ReadWatch: (MethodDescriptor -> byte[] -> Result<Frame<Job<IdlValue option>> list, DecodeError>) option
+    /// Write a job document (a server).
+    WriteJob: (MethodDescriptor -> Job<IdlValue option> -> Result<string, string>) option
+    /// Read a job document (a caller).
+    ReadJob: (MethodDescriptor -> byte[] -> Result<Job<IdlValue option>, DecodeError>) option
+    /// Write the handle document a watch sends (a caller).
+    WriteHandle: (string -> Result<string, string>) option
+    /// Read a handle document (a server).
+    ReadHandle: (byte[] -> Result<string, DecodeError>) option
+}
+
+/// A subject that performs nothing in the further profiles.
+let noProfileSubject: ProfileSubject = {
+    WriteBatch = None
+    ReadBatch = None
+    AnswerCall = None
+    WriteReplies = None
+    ReadReplies = None
+    WriteStream = None
+    ReadStream = None
+    WriteWatch = None
+    ReadWatch = None
+    WriteJob = None
+    ReadJob = None
+    WriteHandle = None
+    ReadHandle = None
+}
+
+/// The method a name names in a contract document.
+let methodNamed (document: ContractDocument) (name: string) : MethodDescriptor =
+    match name.Split('.') with
+    | [| contract; methodId |] ->
+        match ContractDocument.tryMethod document contract methodId with
+        | Some d -> d
+        | None -> failwith $"the contract has no method {name}"
+    | _ -> failwith $"{name} is not a method name"
+
+let private canonicalText (j: JVal) : string = Canonical.write Rendering.CrossHost j
+
+/// A result's canonical text read back at its method's type.
+let resultValue (d: MethodDescriptor) (text: string) : Result<IdlValue, DecodeError> = Reply.read d text
+
+/// A result's canonical text at its method's type, from a value.
+let resultText (d: MethodDescriptor) (v: IdlValue) : Result<string, string> = Reply.write d v
+
+/// A frame's item at a method's result type, as the runtime's codecs carry it.
+let private itemValue (d: MethodDescriptor) (j: JVal) : Result<IdlValue, DecodeError> =
+    Stream.items d j |> Result.bind (resultValue d)
+
+/// A job whose result is a value, from one whose result is its canonical text.
+let jobValue (d: MethodDescriptor) (job: Job<string option>) : Result<Job<IdlValue option>, DecodeError> =
+    match job.State with
+    | JobState.Succeeded(Some text) ->
+        resultValue d text
+        |> Result.map (fun v -> {
+            Handle = job.Handle
+            State = JobState.Succeeded(Some v)
+        })
+    | JobState.Succeeded None ->
+        Ok {
+            Handle = job.Handle
+            State = JobState.Succeeded None
+        }
+    | JobState.Queued ->
+        Ok {
+            Handle = job.Handle
+            State = JobState.Queued
+        }
+    | JobState.Running p ->
+        Ok {
+            Handle = job.Handle
+            State = JobState.Running p
+        }
+    | JobState.Failed e ->
+        Ok {
+            Handle = job.Handle
+            State = JobState.Failed e
+        }
+
+/// A job whose result is its canonical text, from one whose result is a value.
+let jobText (d: MethodDescriptor) (job: Job<IdlValue option>) : Result<Job<string option>, string> =
+    match job.State with
+    | JobState.Succeeded(Some v) ->
+        resultText d v
+        |> Result.map (fun text -> {
+            Handle = job.Handle
+            State = JobState.Succeeded(Some text)
+        })
+    | JobState.Succeeded None ->
+        Ok {
+            Handle = job.Handle
+            State = JobState.Succeeded None
+        }
+    | JobState.Queued ->
+        Ok {
+            Handle = job.Handle
+            State = JobState.Queued
+        }
+    | JobState.Running p ->
+        Ok {
+            Handle = job.Handle
+            State = JobState.Running p
+        }
+    | JobState.Failed e ->
+        Ok {
+            Handle = job.Handle
+            State = JobState.Failed e
+        }
+
+let private allOk (results: Result<'T, 'E> list) : Result<'T list, 'E> =
+    List.foldBack (fun r acc -> acc |> Result.bind (fun xs -> r |> Result.map (fun x -> x :: xs))) results (Ok [])
+
+/// The runtime as its own subject in the further profiles, in both roles, over the methods of `document`: the codecs
+/// every host builds on, and the rule of section 11.3 by which a server answers a call of a batch.
+let runtimeProfiles (document: ContractDocument) : ProfileSubject =
+    let call (d: MethodDescriptor, schema: int, args: Arguments, key: string option) : Result<BatchCall, string> =
+        Request.write d args
+        |> Result.bind (fun text ->
+            Decoder.parse ReadOptions.strict text
+            |> Result.mapError DecodeError.render
+            |> Result.map (fun j -> {
+                Method = MethodDescriptor.name d
+                Schema = schema
+                Arguments = j
+                Key = key
+            }))
+
+    let reply (d: MethodDescriptor) (r: Result<IdlValue option, CallError>) : Result<CallReply, string> =
+        match r with
+        | Ok(Some v) -> resultText d v |> Result.map (Some >> Ok)
+        | Ok None -> Ok(Ok None)
+        | Error e -> Ok(Error e)
+
+    let frame (write: 'V -> Result<JVal, string>) (frames: Frame<'V> list) : Result<byte[], string> =
+        frames
+        |> List.mapi (fun position f ->
+            match f with
+            | Frame.Item v -> write v |> Result.bind (fun j -> Stream.writeFrame position (Frame.Item j))
+            | Frame.End -> Stream.writeFrame position Frame.End
+            | Frame.Failed e -> Stream.writeFrame position (Frame.Failed e))
+        |> allOk
+        |> Result.map Array.concat
+
+    {
+        WriteBatch =
+            Some(fun calls ->
+                calls
+                |> List.map call
+                |> allOk
+                |> Result.bind Batch.write
+                |> Result.map (fun body -> {
+                    Route = Batch.Route
+                    Headers = [ "Content-Type", "application/json" ]
+                    Body = body
+                }))
+        ReadBatch =
+            Some(fun bytes ->
+                match Utf8.decode bytes with
+                | None -> Error(DecodeError.make DecodeCode.InvalidJson "UTF-8 text" "the bytes are not UTF-8")
+                | Some text ->
+                    Batch.read text
+                    |> Result.bind (fun calls ->
+                        calls
+                        |> List.mapi (fun i c ->
+                            ContractDocument.methods document
+                            |> List.tryFind (fun d -> MethodDescriptor.name d = c.Method)
+                            |> Option.map (fun d ->
+                                Request.ofJson d c.Arguments
+                                |> Result.map (fun args -> c.Method, c.Schema, args, c.Key)
+                                |> Result.mapError (fun e -> {
+                                    e with
+                                        Path =
+                                            [
+                                                PathSegment.Key "calls"
+                                                PathSegment.Index i
+                                                PathSegment.Key "arguments"
+                                            ]
+                                            @ e.Path
+                                }))
+                            |> Option.defaultWith (fun () ->
+                                Error(DecodeError.make DecodeCode.SchemaFault "a method of the contract" c.Method)))
+                        |> allOk))
+        AnswerCall =
+            Some(fun name schema args ->
+                match
+                    ContractDocument.methods document
+                    |> List.tryFind (fun d -> MethodDescriptor.name d = name && d.Method.Shape = MethodShape.Call)
+                with
+                | None -> Error(CallError.Refused(RefusalReason.UnknownMethod, ""))
+                | Some d ->
+                    Negotiation.serve d.Method.Serves (Some schema)
+                    |> Result.bind (fun _ ->
+                        Request.ofJson d args
+                        |> Result.mapError (fun e -> CallError.Decode(DecodeSubject.Arguments, [ e ]))))
+        WriteReplies =
+            Some(fun methods replies -> List.map2 reply methods replies |> allOk |> Result.bind Batch.writeReplies)
+        ReadReplies =
+            Some(fun methods bytes ->
+                match Utf8.decode bytes with
+                | None -> Error(DecodeError.make DecodeCode.InvalidJson "UTF-8 text" "the bytes are not UTF-8")
+                | Some text ->
+                    Batch.readReplies methods text
+                    |> Result.bind (fun replies ->
+                        List.map2
+                            (fun d (r: CallReply) ->
+                                match r with
+                                | Ok(Some text) -> resultValue d text |> Result.map (Some >> Ok)
+                                | Ok None -> Ok(Ok None)
+                                | Error e -> Ok(Error e))
+                            methods
+                            replies
+                        |> allOk))
+        WriteStream = Some(fun d frames -> frame (fun v -> resultText d v |> Result.bind Stream.itemValue) frames)
+        ReadStream = Some(fun d bytes -> Stream.read (itemValue d) bytes)
+        WriteWatch = Some(fun d frames -> frame (fun job -> jobText d job |> Result.bind (Job.toJson d)) frames)
+        ReadWatch = Some(fun d bytes -> Stream.read (fun j -> Job.ofJson d j |> Result.bind (jobValue d)) bytes)
+        WriteJob = Some(fun d job -> jobText d job |> Result.bind (Job.write d))
+        ReadJob =
+            Some(fun d bytes ->
+                match Utf8.decode bytes with
+                | None -> Error(DecodeError.make DecodeCode.InvalidJson "UTF-8 text" "the bytes are not UTF-8")
+                | Some text -> Job.read d text |> Result.bind (jobValue d))
+        WriteHandle = Some Job.writeHandle
+        ReadHandle =
+            Some(fun bytes ->
+                match Utf8.decode bytes with
+                | None -> Error(DecodeError.make DecodeCode.InvalidJson "UTF-8 text" "the bytes are not UTF-8")
+                | Some text -> Job.readHandle text)
+    }
+
+/// An envelope with its sentences left free (section 8.6): the case and every member but a message, and of each
+/// refusal its code and path.
+let freeSentences (e: CallError) : CallError =
+    match e with
+    | CallError.Refused(reason, _) -> CallError.Refused(reason, "")
+    | CallError.Decode(subject, errors) ->
+        CallError.Decode(subject, errors |> List.map (fun d -> { d with Expected = ""; Message = "" }))
+    | CallError.Rejected(category, _) -> CallError.Rejected(category, "")
+    | CallError.Transport(_, status) -> CallError.Transport("", status)
+    | CallError.Declined _ -> CallError.Declined ""
+    | other -> other
+
+/// Run one vector of the further profiles through a subject.
+let runProfiles (p: ProfileSubject) (c: Corpus) (v: Vector) : Ran =
+    let failures = ResizeArray<string>()
+
+    let expect (what: string) (holds: bool) =
+        if not holds then
+            failures.Add what
+
+    let entry = v.Entry
+    let bytes = bytesOf c v.File
+    let host = c.Host
+    let idl = c.Contract.Declaration
+
+    let sameBytes (what: string) (written: byte[]) =
+        if not (bytesEqual written bytes) then
+            let shown (b: byte[]) =
+                host.Utf8 b |> Option.defaultValue (hex b)
+
+            failures.Add $"{what}: wrote {shown written}, the corpus holds {shown bytes}"
+
+    let refusal (what: string) (outcome: Result<'T, DecodeError>) =
+        match outcome with
+        | Ok _ -> failures.Add $"{what}: the decode succeeded"
+        | Error e ->
+            let expected = required "expected" entry
+            let written = DecodeError.toJson e
+
+            expect
+                $"{what}: refused {canonicalText written}, expected {canonicalText expected}"
+                (memberOf "code" written = memberOf "code" expected
+                 && memberOf "path" written = memberOf "path" expected)
+
+    let ok (what: string) (outcome: Result<'T, string>) : 'T option =
+        match outcome with
+        | Ok x -> Some x
+        | Error why ->
+            failures.Add $"{what}: {why}"
+            None
+
+    let read (what: string) (outcome: Result<'T, DecodeError>) : 'T option =
+        match outcome with
+        | Ok x -> Some x
+        | Error e ->
+            failures.Add $"{what}: refused, {DecodeError.render e}"
+            None
+
+    let methodOf () =
+        methodNamed c.Contract (text "method" entry)
+
+    let cases (j: JVal) : (string * JVal) list =
+        match j with
+        | JArr items ->
+            items
+            |> List.map (fun i ->
+                match required "case" i with
+                | JStr t -> t, required "fields" i
+                | _ -> failwith "a case is named by a string")
+        | _ -> failwith "the notation of frames is an array"
+
+    let resultOf (d: MethodDescriptor) (j: JVal) : IdlValue =
+        match d.Method.Result with
+        | Some t -> value idl t j
+        | None -> failwith $"{MethodDescriptor.name d} answers nothing"
+
+    let normalResult (d: MethodDescriptor) (v: IdlValue) : IdlValue =
+        match d.Method.Result with
+        | Some t -> normal idl t v
+        | None -> v
+
+    let jobOf (d: MethodDescriptor) (j: JVal) : Job<IdlValue option> =
+        let t, fs =
+            match required "case" j with
+            | JStr t -> t, required "fields" j
+            | _ -> failwith "a job's state is named by a string"
+
+        let handle =
+            match required "handle" fs with
+            | JStr h -> h
+            | _ -> failwith "a handle is a string"
+
+        let state =
+            match t with
+            | "queued" -> JobState.Queued
+            | "running" ->
+                JobState.Running(
+                    memberOf "progress" fs
+                    |> Option.map (fun p ->
+                        match p with
+                        | JFloat f -> f
+                        | JInt i -> float i
+                        | _ -> failwith "a progress is a number")
+                )
+            | "succeeded" ->
+                JobState.Succeeded(
+                    match d.Method.Result with
+                    | Some _ -> Some(resultOf d (required "result" fs))
+                    | None -> None
+                )
+            | "failed" -> JobState.Failed(callError (required "error" fs))
+            | other -> failwith $"no job state '{other}'"
+
+        { Handle = handle; State = state }
+
+    let normalJob (d: MethodDescriptor) (job: Job<IdlValue option>) : Job<IdlValue option> =
+        match job.State with
+        | JobState.Succeeded(Some v) -> {
+            job with
+                State = JobState.Succeeded(Some(normalResult d v))
+          }
+        | _ -> job
+
+    let framesOf (item: JVal -> 'V) (j: JVal) : Frame<'V> list =
+        cases j
+        |> List.map (fun (t, fs) ->
+            match t with
+            | "item" -> Frame.Item(item (required "value" fs))
+            | "end" -> Frame.End
+            | "error" -> Frame.Failed(callError (required "error" fs))
+            | other -> failwith $"no frame '{other}'")
+
+    let normalFrames (normalItem: 'V -> 'V) (frames: Frame<'V> list) : Frame<'V> list =
+        frames
+        |> List.map (fun f ->
+            match f with
+            | Frame.Item v -> Frame.Item(normalItem v)
+            | other -> other)
+
+    /// A round trip through a writer and a reader: the value written is the file, the file reads as the value,
+    /// and what was read writes the file again.
+    let roundTrip
+        (write: ('V -> Result<byte[], string>) option)
+        (readBytes: (byte[] -> Result<'V, DecodeError>) option)
+        (normalise: 'V -> 'V)
+        (expected: 'V)
+        : bool =
+        write
+        |> Option.iter (fun w -> ok "encode the value" (w expected) |> Option.iter (sameBytes "encode the value"))
+
+        readBytes
+        |> Option.iter (fun r ->
+            read "decode the file" (r bytes)
+            |> Option.iter (fun back ->
+                equal expect "the decoded value" (normalise expected) (normalise back)
+
+                write
+                |> Option.iter (fun w -> ok "re-encode" (w back) |> Option.iter (sameBytes "re-encode"))))
+
+        write.IsSome || readBytes.IsSome
+
+    let rejected (readBytes: (byte[] -> Result<'V, DecodeError>) option) : bool =
+        match readBytes with
+        | Some r ->
+            refusal "decode the file" (r bytes)
+            true
+        | None -> false
+
+    let ran =
+        try
+            expect $"the file's digest is not the manifest's {v.Sha256}" (Hash.sha256HexOfBytes bytes = v.Sha256)
+
+            match v.Family, v.Kind, memberOf "document" entry with
+            | "batch", "table", _ ->
+                match p.AnswerCall with
+                | None -> false
+                | Some answer ->
+                    let table =
+                        match decodeText host bytes |> Result.bind (Decoder.parse ReadOptions.strict) with
+                        | Ok(JArr rows) -> rows
+                        | _ -> failwith "the table is not an array"
+
+                    expect "the table has no cases" (not table.IsEmpty)
+
+                    for row in table do
+                        let call = required "call" row
+                        let name = text "method" call
+
+                        let schema =
+                            match required "schema" call with
+                            | JInt i -> i
+                            | _ -> failwith "a schema is an integer"
+
+                        let answered = answer name schema (required "arguments" call)
+
+                        match memberOf "arguments" row, memberOf "error" row, answered with
+                        | Some expected, None, Ok back ->
+                            let d = methodNamed c.Contract name
+
+                            equal
+                                expect
+                                $"the arguments {name} runs with"
+                                (normalArguments d (arguments d expected))
+                                (normalArguments d back)
+                        | None, Some expected, Error e ->
+                            equal
+                                expect
+                                $"the envelope {name} is answered with"
+                                (freeSentences (callError expected))
+                                (freeSentences e)
+                        | _, _, outcome ->
+                            failures.Add $"{name}: answered {outcome}, the table says {canonicalText row}"
+
+                    true
+            | "batch", kind, Some(JStr "batch") ->
+                let calls () =
+                    match required "calls" (required "value" entry) with
+                    | JArr items ->
+                        items
+                        |> List.map (fun i ->
+                            let d = methodNamed c.Contract (text "method" i)
+
+                            let schema =
+                                match required "schema" i with
+                                | JInt s -> s
+                                | _ -> failwith "a schema is an integer"
+
+                            let key =
+                                match memberOf "key" i with
+                                | Some(JStr k) -> Some k
+                                | _ -> None
+
+                            d, schema, arguments d (required "arguments" i), key)
+                    | _ -> failwith "a batch's calls are an array"
+
+                let held (calls: (MethodDescriptor * int * Arguments * string option) list) : HeldCall list =
+                    calls
+                    |> List.map (fun (d, schema, args, key) ->
+                        MethodDescriptor.name d, schema, normalArguments d args, key)
+
+                let normalHeld (calls: HeldCall list) : HeldCall list =
+                    calls
+                    |> List.map (fun (name, schema, args, key) ->
+                        name, schema, normalArguments (methodNamed c.Contract name) args, key)
+
+                let write =
+                    p.WriteBatch
+                    |> Option.map (fun w (calls: HeldCall list) ->
+                        calls
+                        |> List.map (fun (name, schema, args, key) -> methodNamed c.Contract name, schema, args, key)
+                        |> w
+                        |> Result.map (fun sent ->
+                            expect $"the batch is sent to {sent.Route}" (sent.Route = Batch.Route)
+                            Hash.utf8Bytes sent.Body))
+
+                match kind with
+                | "round-trip" -> roundTrip write p.ReadBatch normalHeld (held (calls ()))
+                | "reject" -> rejected p.ReadBatch
+                | _ -> false
+            | "batch", kind, Some(JStr "replies") ->
+                let methods =
+                    match required "methods" entry with
+                    | JArr names ->
+                        names
+                        |> List.map (fun n ->
+                            match n with
+                            | JStr name -> methodNamed c.Contract name
+                            | _ -> failwith "a method is named by a string")
+                    | _ -> failwith "'methods' is an array"
+
+                let normalReplies (replies: Result<IdlValue option, CallError> list) =
+                    List.map2
+                        (fun d (r: Result<IdlValue option, CallError>) ->
+                            match r with
+                            | Ok(Some v) -> Ok(Some(normalResult d v))
+                            | other -> other)
+                        methods
+                        replies
+
+                match kind with
+                | "round-trip" ->
+                    let expected =
+                        List.map2
+                            (fun d (t, fs) ->
+                                match t with
+                                | "result" -> Ok(Some(resultOf d (required "value" fs)))
+                                | "done" -> Ok None
+                                | _ -> Error(callError (required "error" fs)))
+                            methods
+                            (cases (required "replies" (required "value" entry)))
+
+                    roundTrip
+                        (p.WriteReplies
+                         |> Option.map (fun w replies -> w methods replies |> Result.map Hash.utf8Bytes))
+                        (p.ReadReplies |> Option.map (fun r -> r methods))
+                        normalReplies
+                        expected
+                | "reject" -> rejected (p.ReadReplies |> Option.map (fun r -> r methods))
+                | _ -> false
+            | "stream", kind, Some(JStr "stream") ->
+                let d = methodOf ()
+
+                match kind with
+                | "round-trip" ->
+                    roundTrip
+                        (p.WriteStream |> Option.map (fun w -> w d))
+                        (p.ReadStream |> Option.map (fun r -> r d))
+                        (normalFrames (normalResult d))
+                        (framesOf (resultOf d) (required "value" entry))
+                | "reject" -> rejected (p.ReadStream |> Option.map (fun r -> r d))
+                | _ -> false
+            | "stream", kind, Some(JStr "watch") ->
+                let d = methodOf ()
+
+                match kind with
+                | "round-trip" ->
+                    roundTrip
+                        (p.WriteWatch |> Option.map (fun w -> w d))
+                        (p.ReadWatch |> Option.map (fun r -> r d))
+                        (normalFrames (normalJob d))
+                        (framesOf (jobOf d) (required "value" entry))
+                | "reject" -> rejected (p.ReadWatch |> Option.map (fun r -> r d))
+                | _ -> false
+            | "job", kind, Some(JStr "job") ->
+                let d = methodOf ()
+
+                match kind with
+                | "round-trip" ->
+                    roundTrip
+                        (p.WriteJob |> Option.map (fun w job -> w d job |> Result.map Hash.utf8Bytes))
+                        (p.ReadJob |> Option.map (fun r -> r d))
+                        (normalJob d)
+                        (jobOf d (required "value" entry))
+                | "reject" -> rejected (p.ReadJob |> Option.map (fun r -> r d))
+                | _ -> false
+            | "job", kind, Some(JStr "handle") ->
+                match kind with
+                | "round-trip" ->
+                    let handle = text "handle" (required "value" entry)
+
+                    roundTrip
+                        (p.WriteHandle |> Option.map (fun w h -> w h |> Result.map Hash.utf8Bytes))
+                        p.ReadHandle
+                        id
+                        handle
+                | "reject" -> rejected p.ReadHandle
+                | _ -> false
+            | _ -> false
+        with ex ->
+            failures.Add $"raised: {ex.Message}"
+            true
+
+    {
+        Ran = ran
+        Failures = List.ofSeq failures
+    }
+
+/// The cases of the further profiles for each role a host claims: each profile run and counted apart.
+let profileCasesFor (host: Host) (roles: (string * ProfileSubject) list) : Case list =
+    FurtherProfiles
+    |> List.collect (fun profile -> casesIn profile host [ for role, subject in roles -> role, runProfiles subject ])
+
+/// The cases of the further profiles for each role a host claims, its subject built over the fixture contract.
+/// With no corpus, the one case that says where it is looked for.
+let profileCasesOver (host: Host) (roles: (string * (ContractDocument -> ProfileSubject)) list) : Case list =
+    match load host with
+    | Error why -> [ case "the corpus is present" (fun expect -> expect why false) ]
+    | Ok c -> profileCasesFor host [ for role, subject in roles -> role, subject c.Contract ]
+
+/// The runtime's cases in the further profiles, in both roles.
+let profileCases (host: Host) : Case list =
+    profileCasesOver host [ "caller", runtimeProfiles; "server", runtimeProfiles ]

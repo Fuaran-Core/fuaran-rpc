@@ -254,7 +254,7 @@ type Performer(options: PerformerOptions) =
             match slot.Body with
             | Error unsent -> slot.Settle(Error unsent) |> ignore
             | Ok body ->
-                let element = {
+                let element: BatchElement = {
                     Method = slot.Method
                     Body = body
                     Key = IdempotencyKey.make options.Session drain position
