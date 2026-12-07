@@ -138,13 +138,9 @@ const decodeError = (subject: "arguments" | "reply", refusal: DecodeRefusal): Ca
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const isInteger = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v);
-const isPositive = (v: unknown): v is number => isInteger(v) && v > 0;
 const has = (o: Record<string, unknown>, name: string): boolean => Object.prototype.hasOwnProperty.call(o, name);
 
 const decodeCodes = ["InvalidJson", "MissingField", "WrongKind", "UnknownTag", "OutOfRange", "UndeclaredMember", "LimitExceeded", "NotAdmitted", "SchemaFault"] as const;
-const isDecodeCode = (v: unknown): v is DecodeRefusal["code"] => (decodeCodes as readonly unknown[]).includes(v);
-const isReason = (v: unknown): v is RefusalReason => v === "unknownMethod" || v === "policy" || v === "approval";
-const isCategory = (v: unknown): v is Category => v === "user" || v === "validation" || v === "auth" || v === "notFound" || v === "rateLimit" || v === "system";
 
 /** A text read as one JSON value, or `undefined`. `JSON.parse` is more lenient than section 2.6 in two places: it reads a repeated member and an integer past 2^53. */
 const parsed = (text: string): { readonly value: unknown } | undefined => {
