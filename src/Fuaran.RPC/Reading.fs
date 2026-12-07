@@ -7,7 +7,7 @@ open Fuaran.Core
 
 /// Reading a text by section 2.6 of the specification: `Fuaran.Core.Wire`'s strict reader, after one step it does
 /// not take. The reader refuses an escape that names an unpaired surrogate, where the specification reads it as U+FFFD
-/// (DECISIONS.md D7).
+/// (DECISIONS.md D5).
 module internal Reading =
 
     let private hexDigit (c: char) : int =

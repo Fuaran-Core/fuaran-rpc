@@ -1,0 +1,15 @@
+{
+  "kind": "gateReads",
+  "_": "What this repository's gate reads and builds. The gate is verify.ps1, a pass-through to run.ps1: tool restore, the publication-boundary sweep, the corpus stage, a Fantomas check over src/ and tests/, the build of the solution, the library packed to artifacts/pack/ and the Expecto suite (whose corpus cases read the specification's corpus and whose package cases read that nupkg and the MSBuild files), and the shared suite transpiled by Fable and run under Node. The boundary sweep reads every tracked file and every untracked file git does not ignore, so `reads` claims every file (`**`) and nothing is gate-inert. The gate also reads one input outside this repository: the Fuaran.RPC specification checkout, found by FUARAN_RPC_SPEC or beside this repository at ../Fuaran-RPC-Specification, and held by the corpus stage to the commit <FuaranRpcSpecificationCommit> in Directory.Build.props pins, so a change to that input is a change to Directory.Build.props here. `builds` names the solution and the three projects it holds; the Fable stage transpiles the Node project, which reaches the library by project reference.",
+  "reads": [
+    "**"
+  ],
+  "notRead": [],
+  "builds": [
+    "Fuaran.RPC.slnx",
+    "src/Fuaran.RPC/Fuaran.RPC.fsproj",
+    "tests/Fuaran.RPC.Tests/Fuaran.RPC.Tests.fsproj",
+    "tests/Fuaran.RPC.Tests/Node/Fuaran.RPC.Tests.Node.fsproj"
+  ],
+  "notBuilt": []
+}
