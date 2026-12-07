@@ -90,7 +90,37 @@ let private sendOver (answers: Answer list) (call: Call<'R>) : Scripted * Result
     let script = Scripted answers
     script, now (Client.send (clientOver script) call)
 
+/// A call as an item of a batch, its method read as one whose contract declares `alone` or does not.
+let private item (call: Call<'R>) (alone: bool) : BatchItem = {
+    Method = { call.Method with Alone = alone }
+    Body =
+        match call.Body with
+        | Ok body -> body
+        | Error e -> failwithf "the call has no body: %A" e
+    Key = None
+}
+
+let private batchReply (replies: CallReply list) : Answer =
+    match Batch.writeReplies replies with
+    | Ok text -> Reply(200, text)
+    | Error reason -> failwith reason
+
 let cases: Case list = [
+    case "a call of a method declared alone is sent alone, never in a batch, and its outcome keeps its place"
+    <| fun expect ->
+        let script = Scripted [ batchReply [ Ok(Some "2"); Ok(Some "3") ]; Reply(200, "7") ]
+
+        let replies =
+            now (Client.sendBatch (clientOver script) [ item count false; item count true; item count false ])
+
+        equal
+            expect
+            "the requests: the batch of the others, then the call sent alone"
+            [ "https://stock.test/rpc/$batch"; "https://stock.test/rpc/Inventory/count" ]
+            (script.Sent |> List.map _.Url)
+
+        equal expect "each outcome in its call's place" [ Ok(Some "2"); Ok(Some "7"); Ok(Some "3") ] replies
+
     case "a call is framed as section 5.2 says"
     <| fun expect ->
         let script, outcome = sendOver [ Reply(200, lineText) ] get

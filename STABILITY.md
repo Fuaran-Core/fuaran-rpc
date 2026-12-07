@@ -7,10 +7,10 @@ first.
 ## How a change moves the version
 
 The public surface of `Fuaran.RPC` is every public type and module of the package: `RefusalReason`, `DecodeSubject`,
-`Category`, `CallError` (the type and the module), `Envelope`, `Negotiation`, `DocumentFault`, `ContractDocument` (the
-type and the module), `MethodDescriptor` (the type and the module), `Arguments`, `Request`, `Reply`, and the binding
-seam: `ResultBinding`, `MethodBinding`, `Call`, `ReadCall`, `DispatchEntry` and `MethodRegistration` (each the type
-and the module); and, for the binary profile, `CborItem`, `Cbor`, `Utf8`, `Encoding` (the type and the module) and
+`Category`, `CallError` (the type and the module), `Envelope`, `Negotiation`, `Author`, `DocumentFault`,
+`ContractDocument` (the type and the module), `MethodDescriptor` (the type and the module), `Arguments`, `Request`,
+`Reply`, and the binding seam: `ResultBinding`, `MethodBinding`, `Call`, `ReadCall`, `DispatchEntry` and
+`MethodRegistration` (each the type and the module); and, for the binary profile, `CborItem`, `Cbor`, `Utf8`, `Encoding` (the type and the module) and
 `BinaryCodec` (the type and the module).
 
 The public surface of `Fuaran.RPC.Generator` is what a build depends on: the command line of `fuaran-rpc`, its exit
@@ -31,8 +31,8 @@ module `BatchSender`; the type `ReadCache`; the module `MethodKind`; the union `
 `PerformerOptions`; and the type and the module `Performer`. The text of an idempotency key and the ids of the kinds
 are surface too: a host's stored grants and a server's records name them.
 
-- **A new case of a closed union** (`CallError`, `RefusalReason`, `DecodeSubject`, `Category`, `DocumentFault`,
-  `ResultBinding`, `CborItem`, `Encoding`, `RegistrationFault`, `PerformerReport`) breaks every exhaustive match over
+- **A new case of a closed union** (`CallError`, `RefusalReason`, `DecodeSubject`, `Category`, `Author`,
+  `DocumentFault`, `ResultBinding`, `CborItem`, `Encoding`, `RegistrationFault`, `PerformerReport`) breaks every exhaustive match over
   it, and **a new field of a record** (`ContractDocument`, `MethodDescriptor`, `MethodBinding`, `Call`, `ReadCall`,
   `DispatchEntry`, `MethodRegistration`, `BinaryCodec`, `Client`, `BinaryHttpRequest`, `BinaryHttpResponse`,
   `ServerRequest`, `ServerReply`, `BinaryServerReply`, `Admission`, `ServerHost`, `BatchElement`, `BatchSender`,
@@ -51,10 +51,37 @@ are surface too: a host's stored grants and a server's records name them.
 A draft slot (untagged, unpublished) carries an additive change without moving its number; a change of a higher class
 than the slot already holds advances it.
 
-## 0.1.1
+## 0.2.0
 
-A draft slot, opened by fuaran-core#787: additive under the rules above, against the same specification pin. It
-adds to `Fuaran.RPC.Generator`, whose generated `client.ts` gains, beside its existing exports:
+A draft slot: untagged and unpublished. fuaran-core#787 opened it at 0.1.1 with an additive change, and fuaran-core#788
+advanced it to 0.2.0 with a breaking one, against a moved specification pin. All five packages ship at it.
+
+### fuaran-core#788: the Fuaran.RPC specification 0.4.0
+
+Breaking under the rules above: records gain fields, a closed union gains a case, and a reader refuses documents it
+read before. The specification pin moves to the Fuaran.RPC specification 0.4.0, whose five additions this version
+follows (DECISIONS D46 to D50):
+
+- `Fuaran.RPC`: the union `Author` (`Unstated`, `Host`, `Party`). `ContractDocument` gains `Alone` and `Authors`, and
+  `MethodDescriptor` gains `Alone` and `Author`, read from a method's `alone` and `author` (D46). `DocumentFault` gains
+  `NoWireForm`: a document whose methods reach a type with no wire form in the specification, or that declares
+  `alone` beyond a call or a party author with no name, is refused (D49). A document that declares neither member
+  reads as before and keeps its identity.
+- `Fuaran.RPC.Client`: `Client.sendBatch` sends a call of a method declared `alone` alone, its outcome in its place
+  (D47).
+- `Fuaran.RPC.MVU`: the performer sends such a call alone, as it does a method named in `PerformerOptions.Unbatched`,
+  which stays the host's option (D47). `MethodKind.answersOf` is new, and every `MethodKind` function takes whose
+  content an answer is from the method's `author`, and from `answers` where it is unstated (D48).
+- `Fuaran.RPC.Generator`: the generated TypeScript `sendBatch` sends a call of a method its embedded contract declares
+  `alone` alone. The generated `kinds` keeps its signature; its comment says what `answers` now means. No generated
+  name is renamed or removed.
+- `Fuaran.RPC.Server`: unchanged in its surface; it answers a call of a method declared `alone` in a batch as any
+  other (section 11.8).
+
+### fuaran-core#787: the TypeScript client's further profiles
+
+Additive, against the specification pin it found, the Fuaran.RPC specification 0.3.0. It adds to `Fuaran.RPC.Generator`, whose generated `client.ts`
+gains, beside its existing exports:
 
 - Per method of shape `stream` a member answering a `StreamCall`, and per method of shape `job` a member answering a
   `JobCall`, in `<Contract>Calls`; and `<Contract>Jobs`, the reader of each job's result (DECISIONS D42).
@@ -64,8 +91,8 @@ adds to `Fuaran.RPC.Generator`, whose generated `client.ts` gains, beside its ex
   `BinaryHttpResponse` (D41, D44); and the readers and writers they are built on, `frameReader`, `FrameReader`,
   `readJob`, `handleText`, `batchText`, `readBatchReply`, `binaryArguments` and `binaryResult`.
 
-No export is renamed or removed, and what `send` sends and reads is unchanged. The other four packages are
-unchanged and ship at the one version.
+No export is renamed or removed, and what `send` sends and reads is unchanged. The other four packages were
+unchanged by it.
 
 ## 0.1.0
 

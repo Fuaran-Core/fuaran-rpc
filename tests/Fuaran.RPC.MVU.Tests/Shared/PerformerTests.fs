@@ -288,6 +288,66 @@ let private batches: Case list = [
         rig.Wire.AnswerAll()
         equal expect "the replies" [ counted; got "A-1" 3; got "B-2" 3 ] (replies rig)
 
+    case "a method its contract declares alone is sent alone, with no option naming it"
+    <| fun expect ->
+        // The fixture contract declares no method alone, so `count` is read here as a contract that declares it would
+        // read: the descriptor is the one `ContractDocument.read` gives such a method.
+        let rig =
+            build {
+                setup with
+                    Perform =
+                        fun performer call ->
+                            match call with
+                            | InventoryCall.Count ->
+                                let count = Inventory.Calls.count ()
+
+                                Performer.call
+                                    performer
+                                    {
+                                        count with
+                                            Method = { count.Method with Alone = true }
+                                    }
+                                    InventoryReply.Count
+                                    InventoryEffects.replyKind
+                                    Got
+                            | other -> InventoryEffects.perform performer Got other
+            }
+
+        emit rig [ get "A-1"; InventoryCall.Count; get "B-2" ]
+        equal expect "the sends" [ [ "Inventory.get"; "Inventory.get" ]; [ "Inventory.count" ] ] (batched rig)
+        rig.Wire.Answer 2
+        equal expect "the replies when only the call sent alone is answered" [ counted ] (replies rig)
+        rig.Wire.AnswerAll()
+        equal expect "the replies" [ counted; got "A-1" 3; got "B-2" 3 ] (replies rig)
+
+    case "whose content an answer is: the method's author, and the host's word where it is unstated"
+    <| fun expect ->
+        let count = (Inventory.Calls.count ()).Method
+
+        let answers (author: Author) =
+            MethodKind.answersOf FirstParty { count with Author = author }
+
+        equal expect "unstated: the host's word" FirstParty (answers Author.Unstated)
+        equal expect "unstated, another word" (Untrusted "feed") (MethodKind.answersOf (Untrusted "feed") count)
+
+        equal
+            expect
+            "the host's own"
+            FirstParty
+            (MethodKind.answersOf (Untrusted "feed") { count with Author = Author.Host })
+
+        equal expect "a party's" (Untrusted "supplier") (answers (Author.Party "supplier"))
+
+        equal
+            expect
+            "the kind of a call carries it"
+            (Untrusted "supplier")
+            (MethodKind.call FirstParty {
+                count with
+                    Author = Author.Party "supplier"
+            })
+                .Answers
+
     case "a call whose arguments cannot be written ends unsent, in its place among the replies"
     <| fun expect ->
         let rig = build setup

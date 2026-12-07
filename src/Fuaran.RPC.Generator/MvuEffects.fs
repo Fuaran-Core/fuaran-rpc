@@ -330,7 +330,8 @@ module internal MvuEffects =
             @ callLines
             @ [
                 "    /// The kinds an interpreter registers: one per call, one per query, one per stream, and two per job, its"
-                "    /// start and its watch. `answers` says whose content a reply is, which is the host's to say."
+                "    /// start and its watch. Whose content a reply is, a method's `author` says; `answers` says it, as the host's"
+                "    /// to say, for a method whose contract leaves it unstated."
                 "    let kinds (answers: Fuaran.MVU.Trust) : Fuaran.MVU.EffectKind list = ["
             ]
             @ [

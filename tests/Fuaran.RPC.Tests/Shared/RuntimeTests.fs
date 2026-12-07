@@ -152,6 +152,94 @@ let cases: Case list = [
         | Error(DocumentFault.Unreadable _) -> ()
         | other -> expect $"read as {other}" false
 
+    case "a method's alone and author are read beside the language, and at their defaults leave the identity"
+    <| fun expect ->
+        let spelt (own: string) =
+            $$"""{"version":1,"kinds":[],"unions":[],"enums":[],"records":[],"defaults":[],"nodeFields":[],"contracts":[{"name":"C","methods":[{"id":"m","arguments":[],"result":{"$type":"int"},"effect":{"determinism":"deterministic","host":"pure"},"authority":["a"],"serves":[1]{{own}}}]}]}"""
+
+        match
+            ContractDocument.read (spelt ""),
+            ContractDocument.read (spelt ""","alone":false,"author":{"$type":"unstated"}"""),
+            ContractDocument.read (spelt ""","author":{"name":"feed","$type":"party"},"alone":true""")
+        with
+        | Ok bare, Ok defaults, Ok declared ->
+            equal expect "the identity of the defaults written out" bare.Identity defaults.Identity
+            equal expect "the canonical text of the defaults written out" bare.Text defaults.Text
+            expect "a declaration that says more has an identity of its own" (bare.Identity <> declared.Identity)
+
+            expect
+                $"the canonical text holds both members in order: {declared.Text}"
+                (declared.Text.Contains
+                    "\"alone\":true,\"arguments\":[],\"author\":{\"$type\":\"party\",\"name\":\"feed\"}")
+
+            match ContractDocument.methods bare, ContractDocument.methods declared with
+            | [ b ], [ d ] ->
+                equal expect "unstated" (false, Author.Unstated) (b.Alone, b.Author)
+                equal expect "declared" (true, Author.Party "feed") (d.Alone, d.Author)
+            | b, d -> expect (sprintf "the methods: %A, %A" b d) false
+
+            match ContractDocument.read declared.Text with
+            | Ok again -> equal expect "the canonical text reads to itself" declared.Text again.Text
+            | Error fault -> expect (sprintf "the canonical text does not read: %A" fault) false
+        | bare, defaults, declared ->
+            expect (sprintf "a spelling did not read: %A, %A, %A" bare defaults declared) false
+
+        let refusedAt (own: string) (code: DecodeCode) (path: PathSegment list) =
+            match ContractDocument.read (spelt own) with
+            | Error(DocumentFault.Unreadable [ e ]) -> equal expect own (code, path) (e.Code, e.Path)
+            | other -> expect (sprintf "%s read as %A" own other) false
+
+        let at (rest: PathSegment list) =
+            [
+                PathSegment.Key "contracts"
+                PathSegment.Index 0
+                PathSegment.Key "methods"
+                PathSegment.Index 0
+            ]
+            @ rest
+
+        refusedAt ""","alone":"yes" """ DecodeCode.WrongKind (at [ PathSegment.Key "alone" ])
+
+        refusedAt
+            ""","author":{"$type":"model"}"""
+            DecodeCode.UnknownTag
+            (at [ PathSegment.Key "author"; PathSegment.Key "$type" ])
+
+        refusedAt
+            ""","author":{"$type":"host","name":"x"}"""
+            DecodeCode.UndeclaredMember
+            (at [ PathSegment.Key "author"; PathSegment.Key "name" ])
+
+        refusedAt ""","author":{"$type":"party"}""" DecodeCode.MissingField (at [ PathSegment.Key "author" ])
+
+        match ContractDocument.read (spelt ""","author":{"$type":"party","name":""}""") with
+        | Error(DocumentFault.NoWireForm [ path, _ ]) -> equal expect "an unnamed party, at its method" (at []) path
+        | other -> expect (sprintf "an unnamed party read as %A" other) false
+
+    case "a method that reaches a type the language writes in another wire form is refused"
+    <| fun expect ->
+        let spelt (records: string) (field: string) =
+            """{"version":1,"kinds":[],"unions":[],"enums":[],"records":[{"name":"R","fields":[{"name":"f","type":"""
+            + field
+            + ""","optionality":{"$type":"required"}}]}"""
+            + records
+            + """],"defaults":[],"nodeFields":[],"contracts":[{"name":"C","methods":[{"id":"m","arguments":[],"result":{"$type":"list","of":{"$type":"record","name":"R"}},"effect":{"determinism":"deterministic","host":"pure"},"authority":["a"],"serves":[1]}]}]}"""
+
+        match ContractDocument.read (spelt "" """{"$type":"int"}""") with
+        | Ok _ -> ()
+        | Error fault -> expect (sprintf "the control does not read: %A" fault) false
+
+        match
+            ContractDocument.read (
+                spelt
+                    """,{"name":"S","fields":[{"name":"g","type":{"$type":"str"},"optionality":{"$type":"required"}}],"inline":true}"""
+                    """{"$type":"record","name":"S"}"""
+            )
+        with
+        | Error(DocumentFault.NoWireForm [ _, what ]) ->
+            expect $"the fault names the inline record: {what}" (what.Contains "'S' is declared inline")
+        | other -> expect (sprintf "a reached inline record read as %A" other) false
+
     case "two spellings of one declaration read to the same descriptors, sets in canonical order"
     <| fun expect ->
         let spelt (authority: string) (serves: string) =

@@ -64,12 +64,20 @@ let client: Subject =
                         }))
         ReadRequest = None
         WriteReply = None
+        // Section 5.7, steps 2 and 3: a 200's body and a 204, each read by the call's reader, which is a generated
+        // binding's.
         ReadReply =
-            Some(fun d text ->
-                match Client.read (resultReader d) (response 200 text) with
+            Some(fun d body ->
+                let status = if body.IsSome then 200 else 204
+
+                let readBody (b: string option) =
+                    MethodBinding.readResult (resultBinding d) b
+                    |> Result.mapError (fun e -> CallError.Decode(DecodeSubject.Reply, [ e ]))
+
+                match Client.read readBody (response status (defaultArg body "")) with
                 | Ok value -> Ok value
                 | Error(CallError.Decode(DecodeSubject.Reply, [ refusal ])) -> Error refusal
-                | Error other -> Error(mismatch (sprintf "a 200 reply ended as %A" other)))
+                | Error other -> Error(mismatch (sprintf "a %d reply ended as %A" status other)))
         WriteError = None
         // Section 5.7, step 4: an envelope that reads is the outcome; bytes that do not read are `transport` with the
         // status. The refusal the harness compares is the envelope reader's, and the client is held to have acted on
@@ -219,8 +227,7 @@ let server: Subject = {
         Some(fun d value ->
             let answer () = async {
                 return
-                    Reply.write d value
-                    |> Result.map Some
+                    MethodBinding.writeResult (resultBinding d) value
                     |> Result.mapError (fun reason -> CallError.Rejected(Category.System, reason))
             }
 
@@ -254,7 +261,8 @@ let server: Subject = {
                     )
 
                 match reply.Status, reply.Body with
-                | 200, Some body when framed reply -> Ok body
+                | 200, Some body when framed reply -> Ok(Some body)
+                | 204, None when framed reply -> Ok None
                 | status, body -> Error $"the server answered {status} with {body}")
     ReadReply = None
     WriteError =

@@ -21,7 +21,9 @@ Apache-2.0. See `LICENSE` and `NOTICE`.
 - `Negotiation`: the `Fuaran-Rpc-Schema` header, what a server answers a version it does not serve, and what a caller
   sends.
 - `ContractDocument` and `MethodDescriptor`: a contract document read at run time, with its canonical text, its
-  identity and a descriptor per method.
+  identity and a descriptor per method. A method's `alone` and `author`, which the specification declares and the
+  interface-definition language does not yet, are read here; a document whose methods reach a type with no wire form
+  in the specification is refused.
 - The binding seam generated code is written against, and a client and a server are built over: `MethodBinding` (a
   method bound to host types), `Call` (one call as a caller holds it before it is sent), `DispatchEntry` and
   `ReadCall` (what a server's table holds for a method, and a call it has read and not yet run), and
@@ -120,8 +122,8 @@ let! outcome = Client.sendBinary myByteSend client (Shop.Contracts.Catalogue.Cal
 ```
 
 `Client.sendBatch` sends several calls as one request of the batching profile, each with its key, and answers each
-call's outcome in their order; a run of more than 32 calls goes as several batches, one call goes alone, and a server
-that serves no batches is sent each call alone. `Client.stream` and `Client.watch` read a stream, or a job's watch,
+call's outcome in their order; a run of more than 32 calls goes as several batches, one call goes alone, a call of a
+method declared `alone` goes alone, and a server that serves no batches is sent each call alone. `Client.stream` and `Client.watch` read a stream, or a job's watch,
 through a `StreamEgress` the caller supplies, whose response body is read piece by piece as it arrives, and hand each
 item over as its frame is read; a `StreamStop` abandons the request, and stopping a watch never cancels its job.
 `Client.startJob` starts a job and answers it with its handle.
@@ -186,10 +188,10 @@ let interpreter: Interpreter<Msg, Effect, Resource> = {
 
 - **A drain is a batch.** The calls one drain emits are handed to the performer's sender together when the drain
   ends, and their replies are delivered in the order the calls were emitted, as one drain, whatever order they
-  complete in. A method named in `Unbatched` is sent alone and delivered as soon as it is answered. The sender is a
-  parameter (`BatchSender`); the one `Performer.optionsOver` chooses, `BatchSender.batched`, sends a drain's calls as
-  one request of the batching profile. `BatchSender.singly` sends each call alone, for a server that serves no
-  batches.
+  complete in. A method its contract declares `alone`, or one named in `Unbatched`, is sent alone and delivered as
+  soon as it is answered. The sender is a parameter (`BatchSender`); the one `Performer.optionsOver` chooses,
+  `BatchSender.batched`, sends a drain's calls as one request of the batching profile. `BatchSender.singly` sends
+  each call alone, for a server that serves no batches.
 - **Only reads share an element.** Equal reads emitted since the last write of the drain are sent once and each
   receives the reply. A write is always sent on its own, and is never merged with an equal write.
 - **Every call has an idempotency key**: the session's nonce, the session's incarnation, the step and the call's

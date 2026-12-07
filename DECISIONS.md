@@ -840,3 +840,75 @@ fixture client is generated, never committed: it is a function of the pinned cor
 
 **This is not a conformance claim** in the sense of D12: the core profile's reading stays lenient, and its caller
 vectors are not run against the TypeScript client.
+
+## D46 — The runtime reads `alone` and `author` itself, and the language reads the rest (2026-12-07, fuaran-core#788)
+
+**Decided.** The Fuaran.RPC specification 0.4.0 gives a method two members of its own, `alone` and `author`, which
+`Fuaran.Core.Idl` does not declare and whose strict reader refuses. `ContractDocument.read` therefore reads the text
+once as JSON, takes the two members out of every method object (refusing a malformed one as `Unreadable`, at its
+path, with the codes of section 4), hands the rest to the language, and writes them back into the language's
+canonical value of the declaration, where they differ from their defaults, before it writes the canonical text. A
+document that declares neither is read exactly as before and keeps its identity, which the corpus's
+`contract/catalogue-unstated-written` holds. `ContractDocument` gains `Alone` and `Authors`, keyed by method name, and
+`MethodDescriptor` gains `Alone` and `Author`, with the new union `Author` (`Unstated`, `Host`, `Party of name`).
+
+**Why.** The contract is where a fact about a method is declared once (D21 and fuaran-core#774 each said a contract
+member would replace a host's parameter). Reading the members beside the language, rather than waiting for the
+language to declare them, lets this repository follow the text it certifies against now; when `IdlMethod` gains the
+two members, this reading becomes the language's and the descriptor's fields read from it. A record gaining fields
+and a closed union gaining a case are breaking under STABILITY, and the version moves.
+
+## D47 — A method declared `alone` is kept out of batches by every sender, and `Unbatched` stays the host's option (2026-12-07, fuaran-core#788)
+
+**Decided.** The performer sends each call of a method whose descriptor says `Alone` alone, as it does a method named
+in `PerformerOptions.Unbatched`; `Client.sendBatch` sends such a call alone after the batch of the others, with its
+outcome in its place; and the generated TypeScript `sendBatch` reads `alone` from the contract document it embeds and
+does the same. `Unbatched` remains, as a host's option for methods its contract does not declare alone.
+
+**Why.** Section 11.8 of 0.4.0 says a caller does not put such a call in a batch, whichever sender it uses, so the
+rule sits in each sender rather than only in the performer. The host's option keeps its use (D21): a host may have
+reasons of its own to keep a method out of batches that its contract does not state, and removing the option would
+break every host that sets it for no gain. The server is unchanged: it answers such a call in a batch as any other
+(section 11.8), since a caller of 0.3.0 may still send one.
+
+## D48 — A method's `author` decides whose content its kind answers, and the host's word fills an unstated one (2026-12-07, fuaran-core#788)
+
+**Decided.** `MethodKind.answersOf` maps a descriptor's `Author` to `Fuaran.MVU.Trust`: `Host` is `FirstParty`, `Party
+name` is `Untrusted name`, and `Unstated` is the `answers` the host passes, as before. Every `MethodKind` function
+applies it, so the generated `kinds (answers: Trust)` keeps its signature and a contract that states no author gives
+the kinds it gave.
+
+**Why.** fuaran-core#774 made `answers` a parameter "because the contract does not say"; 0.4.0 lets the contract say,
+and what it says outranks the host's default. `FromModel` is not reachable from a contract: which model answered is a
+fact of the call, not of the method (the specification's D33), so a host that wants it keeps passing it for an
+unstated author.
+
+## D49 — A type with no wire form in the specification is refused with the document, as `NoWireForm` (2026-12-07, fuaran-core#788)
+
+**Decided.** `ContractDocument.read` walks the types each method reaches (arguments, result, fields, cases, items,
+keys and type arguments) and refuses the document, with the new `DocumentFault.NoWireForm`, when one is a record
+declared inline, a union told apart by presence, one with a tag rule or a transparent case, a hosted case, a field or
+an enumeration with aliases, or a field with a presence rule, or when the document declares a wire shape. The same
+case carries 0.4.0's two other rules of its own: `alone` on a method that is not of shape `call`, and a party author
+with an empty name. Each fault is at its method's path, with a sentence.
+
+**Why.** Section 3.5 of 0.4.0 gives none of these a wire form, so a host that registered such a method would write
+values no other host reads (the inline-record encode refusal in `Documents.fs` was the symptom). The language reads
+these documents as well-formed (`contract/reject-inline-record` and `contract/reject-presence-keyed-union` are such
+documents), so the rule is this repository's to check. One case for the three rules keeps the union to one addition.
+
+## D50 — The specification pin moves to 0.4.0, and the version to 0.2.0 (2026-12-07, fuaran-core#788)
+
+**Decided.** `<FuaranRpcSpecificationCommit>` names the specification commit that is 0.4.0, and the harness runs its
+new vectors: a refused contract document passes when `ContractDocument.read` refuses it; the reply of a method that
+declares nothing is written as no body and read as a 204 and as a 200; an empty reply where a type is declared is
+refused as a 200 body and as a 204; and the field lines of `negotiation/field-lines` are read once the harness has
+removed the spaces and tabs HTTP's layer removes. The draft slot 0.1.1, which held an additive change, advances to
+0.2.0.
+
+**Why.** A move of the pin is of the class of the change it adopts (STABILITY), and this one comes with new record
+fields (`ContractDocument.Alone` and `Authors`, `MethodDescriptor.Alone` and `Author`), a new case of a closed union
+(`DocumentFault.NoWireForm`) and a reader that refuses documents it read before: each breaking, which moves the minor
+version on 0.x. The negative path index of
+section 6.9 needed no change here: `Envelope.read` already refused it at the item, as the specification now says
+(D2), and `negotiation/field-lines` needed none either: `Negotiation.version` already strips nothing (D15).

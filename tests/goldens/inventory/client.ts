@@ -497,7 +497,7 @@ const unbase64 = (text: string): Uint8Array | undefined => {
 
 type IdlType = { readonly $type: string; readonly name?: string; readonly of?: IdlType | readonly IdlType[]; readonly values?: IdlType; readonly keys?: IdlType };
 type IdlField = { readonly name: string; readonly type: IdlType; readonly optionality: { readonly $type: string } };
-type IdlMethod = { readonly id: string; readonly arguments: readonly IdlField[]; readonly result: IdlType };
+type IdlMethod = { readonly id: string; readonly arguments: readonly IdlField[]; readonly result: IdlType; readonly alone?: boolean };
 type IdlDocument = {
   readonly contracts: readonly { readonly name: string; readonly methods: readonly IdlMethod[] }[];
   readonly records: readonly { readonly name: string; readonly fields: readonly IdlField[] }[];
@@ -1115,6 +1115,12 @@ const batchOnce = async (http: Http, base: string, items: readonly { readonly it
   return { unbatched: false, replies: read.ok ? read.value.map(outcomeOf) : every(fail(decodeError("reply", read.refusal))) };
 };
 
+/** Whether a call's method declares `alone` (sections 3.3, 11.8): each call of it is sent alone, never in a batch. */
+const declaredAlone = (call: Call<unknown>): boolean =>
+  idl()
+    .contracts.find((c) => c.name === call.contract)
+    ?.methods.find((m) => m.id === call.method)?.alone === true;
+
 const sendBatchOf = async (http: Http, base: string, items: readonly BatchItem<unknown>[]): Promise<Reply<unknown>[]> => {
   if (items.length > MaxCalls) {
     const replies: Reply<unknown>[] = [];
@@ -1134,16 +1140,18 @@ const sendBatchOf = async (http: Http, base: string, items: readonly BatchItem<u
   const sendAlone = async (list: typeof sendable, version?: (s: (typeof sendable)[number]) => number) => {
     for (const s of list) outcomes[s.at] = await alone(http, base, s.item.call, s.item.key, version?.(s));
   };
-  if (sendable.length === 1) {
-    await sendAlone(sendable);
-  } else if (sendable.length > 1) {
-    const sent = await batchOnce(http, base, sendable);
+  // A call of a method that declares `alone` goes in no batch: it is sent alone, after the batch of the others.
+  const batchable = sendable.filter((s) => !declaredAlone(s.item.call));
+  if (batchable.length === 1) {
+    await sendAlone(batchable);
+  } else if (batchable.length > 1) {
+    const sent = await batchOnce(http, base, batchable);
     if (sent.unbatched) {
-      await sendAlone(sendable);
+      await sendAlone(batchable);
     } else {
-      sendable.forEach((s, i) => (outcomes[s.at] = sent.replies[i]));
+      batchable.forEach((s, i) => (outcomes[s.at] = sent.replies[i]));
       // The calls answered `versionUnsupported` that another version may serve, sent once more, together (section 11.7).
-      const again = sendable.flatMap((s) => {
+      const again = batchable.flatMap((s) => {
         const outcome = outcomes[s.at];
         if (outcome === undefined || outcome.ok || outcome.error.$type !== "versionUnsupported") return [];
         const served = outcome.error.served;
@@ -1158,6 +1166,7 @@ const sendBatchOf = async (http: Http, base: string, items: readonly BatchItem<u
       }
     }
   }
+  await sendAlone(sendable.filter((s) => declaredAlone(s.item.call)));
   return outcomes.map((o) => o ?? fail({ $type: "transport", message: "the call was not answered" }));
 };
 
@@ -1168,7 +1177,8 @@ const sendBatchOf = async (http: Http, base: string, items: readonly BatchItem<u
  * of the form of section 11.4 and no other call's: a call whose key is not is refused unsent, `decode` with subject
  * `arguments`. A call answered `versionUnsupported` is sent once more, under the version section 7.4 chooses, in a
  * later batch. A server that answers `refused`, reason `unknownMethod`, serves no batches and ran nothing: each
- * call is then sent alone. Nothing else is sent again, as `send` sends nothing again.
+ * call is then sent alone. A call of a method that declares `alone` is never put in a batch: it is sent alone, and
+ * its outcome keeps its place. Nothing else is sent again, as `send` sends nothing again.
  */
 export const sendBatch = async <const I extends readonly BatchItem<unknown>[]>(http: Http, base: string, items: I): Promise<BatchReplies<I>> =>
   (await sendBatchOf(http, base, items)) as BatchReplies<I>;

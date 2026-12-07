@@ -58,6 +58,11 @@ module Refusal =
             + (faults
                |> List.map (fun (path, f) -> DecodePath.render path + ": " + ContractFault.describe f)
                |> String.concat "; ")
+        | DocumentFault.NoWireForm faults ->
+            "a contract is not well-formed by this specification: "
+            + (faults
+               |> List.map (fun (path, what) -> DecodePath.render path + ": " + what)
+               |> String.concat "; ")
 
     /// The refusal in one sentence, led by its name.
     let describe (r: Refusal) : string =

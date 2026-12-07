@@ -174,10 +174,12 @@ type Subject = {
     /// refusal answered.
     ReadRequest:
         (MethodDescriptor -> string -> (string * string) list -> byte[] -> Result<Arguments, DecodeError>) option
-    /// Write a reply's body for this result (a server).
-    WriteReply: (MethodDescriptor -> IdlValue -> Result<string, string>) option
-    /// Read a 200 reply's body (a caller): the result, or the refusal.
-    ReadReply: (MethodDescriptor -> string -> Result<IdlValue, DecodeError>) option
+    /// Write a reply's body for this result (a server): `Some` text, the body of a 200, or `None`, no document, for
+    /// a method that declares nothing and so has no result (section 5.4).
+    WriteReply: (MethodDescriptor -> IdlValue option -> Result<string option, string>) option
+    /// Read a reply to a call that ran (a caller): `Some` body of a 200, or `None` for a 204. The result, `None` for a
+    /// method that declares nothing, or the refusal (section 5.7).
+    ReadReply: (MethodDescriptor -> string option -> Result<IdlValue option, DecodeError>) option
     /// Write an envelope (a server): its body and the status it is sent with, when it has one.
     WriteError: (CallError -> Result<string * int option, string>) option
     /// Read an error reply with this status and body (a caller): the envelope, or the refusal.
@@ -186,6 +188,27 @@ type Subject = {
     StatedVersion: (string -> int option) option
     /// The version a caller sends again, from what it speaks and what the envelope says is served (a caller).
     Choose: (int list -> int list -> int option) option
+}
+
+/// A method bound at its declared result type in the harness's value model, as a generated binding binds it: a
+/// reply is read and written by the runtime's `MethodBinding`, and `None` is the answer of a method that declares
+/// nothing (section 5.4).
+let resultBinding (d: MethodDescriptor) : MethodBinding<unit, IdlValue option> = {
+    Method = d
+    EncodeArguments = fun () -> JObj []
+    DecodeArguments = fun _ -> Ok()
+    Result =
+        match d.Method.Result with
+        | None -> ResultBinding.Nothing None
+        | Some _ ->
+            ResultBinding.Value(
+                (fun result ->
+                    // A value the type does not admit is written as one no reader takes, so `writeResult` refuses it.
+                    match result |> Option.map (Reply.write d) with
+                    | Some(Ok text) -> Decoder.parse ReadOptions.strict text |> Result.defaultValue (JStr "unwritable")
+                    | _ -> JStr "unwritable"),
+                (fun reply -> Reply.ofJson d reply |> Result.map Some)
+            )
 }
 
 /// The runtime as its own subject, in both roles: the codecs every host builds on, with both directions of each
@@ -200,8 +223,8 @@ let runtime (host: Host) : Subject = {
                 Body = body
             }))
     ReadRequest = Some(fun d _ _ bytes -> decodeText host bytes |> Result.bind (Request.read d))
-    WriteReply = Some Reply.write
-    ReadReply = Some Reply.read
+    WriteReply = Some(fun d result -> MethodBinding.writeResult (resultBinding d) result)
+    ReadReply = Some(fun d body -> MethodBinding.readResult (resultBinding d) body)
     WriteError = Some(fun e -> Envelope.write e |> Result.map (fun body -> body, CallError.defaultStatus e))
     ReadError = Some(fun _ text -> Envelope.read text)
     StatedVersion = Some Negotiation.version
@@ -394,6 +417,18 @@ let run (subject: Subject) (binary: BinarySubject) (c: Corpus) (v: Vector) : Ran
                 | Error why -> failures.Add $"the document does not read: {why}"
 
                 true
+            | "contract", "reject" ->
+                // A contract is refused whole, and the refusal does not cross the wire: the vector holds that the
+                // document is refused, with no code or path to compare (section 3.6).
+                match
+                    decodeText host bytes
+                    |> Result.mapError DecodeError.render
+                    |> Result.bind (fun t -> ContractDocument.read t |> Result.mapError string)
+                with
+                | Ok document -> failures.Add $"the document reads, with identity {document.Identity}"
+                | Error _ -> ()
+
+                true
             | "request", _ ->
                 let d = methodOf ()
 
@@ -479,30 +514,62 @@ let run (subject: Subject) (binary: BinarySubject) (c: Corpus) (v: Vector) : Ran
                 | _ -> false
             | "reply", "round-trip" ->
                 let d = methodOf ()
+                let idl = d.Document.Declaration
+                // `None` for a method that declares nothing: its reply is no document, and its file is empty (section
+                // 5.4).
+                let expected =
+                    d.Method.Result |> Option.map (fun t -> value idl t (required "value" entry))
 
-                match d.Method.Result with
-                | Some t ->
-                    let idl = d.Document.Declaration
-                    let expected = value idl t (required "value" entry)
+                let normalised (v: IdlValue option) =
+                    match d.Method.Result, v with
+                    | Some t, Some v -> Some(normal idl t v)
+                    | _ -> v
 
-                    subject.WriteReply
-                    |> Option.iter (fun write ->
-                        ok "encode the value" (write d expected)
-                        |> Option.iter (fun w -> sameText "encode the value" w bytes))
+                let written (what: string) (body: string option) =
+                    sameText what (defaultArg body "") bytes
 
-                    subject.ReadReply
-                    |> Option.iter (fun readReply ->
-                        read "decode the file" (withText (readReply d))
+                    if d.Method.Result.IsNone then
+                        expect $"{what}: wrote a document for a method that declares nothing" body.IsNone
+
+                subject.WriteReply
+                |> Option.iter (fun write ->
+                    ok "encode the value" (write d expected)
+                    |> Option.iter (written "encode the value"))
+
+                subject.ReadReply
+                |> Option.iter (fun readReply ->
+                    // A caller reads the file as the body of a 200; the empty reply of a method that declares nothing
+                    // also as a 204 (sections 5.7 and 8.6).
+                    let reads = [
+                        "the file as the body of a 200", withText (fun t -> readReply d (Some t))
+                        if d.Method.Result.IsNone then
+                            "a 204", readReply d None
+                    ]
+
+                    for what, outcome in reads do
+                        read what outcome
                         |> Option.iter (fun back ->
-                            equal expect "the decoded value" (normal idl t expected) (normal idl t back)
+                            equal expect $"{what}: the decoded value" (normalised expected) (normalised back)
 
                             subject.WriteReply
                             |> Option.iter (fun write ->
-                                ok "re-encode" (write d back)
-                                |> Option.iter (fun w -> sameText "re-encode" w bytes))))
-                | None -> failures.Add $"{MethodDescriptor.name d} answers nothing, and a reply vector names it"
+                                ok $"{what}: re-encode" (write d back)
+                                |> Option.iter (written $"{what}: re-encode"))))
 
                 subject.WriteReply.IsSome || subject.ReadReply.IsSome
+            | "reply", "reject" ->
+                let d = methodOf ()
+
+                match subject.ReadReply with
+                | Some readReply ->
+                    // Read as the body of a 200; an empty file also as a 204, with the same refusal (section 8.6).
+                    refusal "the file as the body of a 200" (withText (fun t -> readReply d (Some t)))
+
+                    if bytes.Length = 0 then
+                        refusal "a 204" (readReply d None)
+
+                    true
+                | None -> false
             | "error", _ ->
                 let status =
                     match memberOf "status" entry with
@@ -631,6 +698,26 @@ let run (subject: Subject) (binary: BinarySubject) (c: Corpus) (v: Vector) : Ran
 
                         true
                     | None -> false
+                | "negotiation/field-lines", Some stated, _ ->
+                    // The line as it arrived: HTTP's layer removes the spaces and horizontal tabs after the colon and
+                    // at the end, and nothing else (section 5.6); what is left is read as the field's value.
+                    let prefix = Negotiation.Header + ":"
+
+                    for case in cases do
+                        let line = text "line" case
+
+                        if not (line.StartsWith prefix) then
+                            failwith $"the field line \"{line}\" is not one of {Negotiation.Header}"
+
+                        let value = line.Substring(prefix.Length).Trim([| ' '; '\t' |])
+
+                        equal
+                            expect
+                            $"the version the field line \"{line}\" states"
+                            (optionalInt "version" case)
+                            (stated value)
+
+                    true
                 | "negotiation/header", Some stated, _ ->
                     for case in cases do
                         let field = text "field" case

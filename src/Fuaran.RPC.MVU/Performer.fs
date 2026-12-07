@@ -32,6 +32,14 @@ module MethodKind =
     /// it. A kind lists these, and the performer delivers no reply of any other kind.
     let replies (d: MethodDescriptor) : string list = [ MethodDescriptor.name d ]
 
+    /// Whose content a method's answer is: what its `author` declares (specification section 3.3), and `answers`, the
+    /// host's word, where the contract leaves it unstated.
+    let answersOf (answers: Fuaran.MVU.Trust) (d: MethodDescriptor) : Fuaran.MVU.Trust =
+        match d.Author with
+        | Author.Host -> Fuaran.MVU.Trust.FirstParty
+        | Author.Party name -> Fuaran.MVU.Trust.Untrusted name
+        | Author.Unstated -> answers
+
     let private kind (id: string) (shape: Fuaran.MVU.Shape) (answers: Fuaran.MVU.Trust) (d: MethodDescriptor) =
         let declared =
             d.Method.Effect.Determinism
@@ -49,13 +57,14 @@ module MethodKind =
             Classes = Set.ofList d.Method.Authority
             // What the method says its answer depends on, and the network, which every remote call reads.
             Determinism = Set.add Fuaran.MVU.DeterminismSource.Network declared
-            Answers = answers
+            Answers = answersOf answers d
             Replies = replies d
         }
 
         kind
 
-    /// The kind of a method's call: one answer. Whose content an answer is, the host says.
+    /// The kind of a method's call: one answer. Whose content an answer is, the method's `author` says, and `answers`
+    /// where it is unstated.
     let call (answers: Fuaran.MVU.Trust) (d: MethodDescriptor) : Fuaran.MVU.EffectKind =
         kind (callId d) Fuaran.MVU.Shape.Call answers d
 
@@ -111,8 +120,9 @@ type PerformerOptions = {
     Clock: unit -> int64
     /// The answers that may be reused.
     Cache: ReadCache
-    /// The methods (`<contract>.<method>`) that opt out of batching: each call of one is sent alone and delivered
-    /// as soon as it is answered, held behind no other call.
+    /// Further methods (`<contract>.<method>`) the host keeps out of batches, beside those whose contract declares
+    /// `alone` (specification section 11.8): each call of one is sent alone and delivered as soon as it is answered,
+    /// held behind no other call.
     Unbatched: Set<string>
     /// How a sender's answer re-enters the host: every change the performer makes when a batch is answered, and
     /// every delivery, runs inside it. A single-threaded host runs it at once; a host that guards the runtime with
@@ -285,7 +295,8 @@ type Performer(options: PerformerOptions) =
         | MethodReadPolicy.Invalidates methods -> methods |> List.map (fun id -> d.Contract + "." + id)
         | _ -> []
 
-    /// Send what the drain collected: the methods that opted out each alone, the rest as one batch.
+    /// Send what the drain collected: each call of a method declared `alone`, or kept out of batches by the host,
+    /// alone; the rest as one batch.
     let rec flush () =
         if pending.Count > 0 then
             let slots = pending |> Seq.filter _.Live |> Seq.indexed |> List.ofSeq
@@ -296,7 +307,9 @@ type Performer(options: PerformerOptions) =
 
             let alone, together =
                 slots
-                |> List.partition (fun (_, slot) -> options.Unbatched.Contains(MethodDescriptor.name slot.Method))
+                |> List.partition (fun (_, slot) ->
+                    slot.Method.Alone
+                    || options.Unbatched.Contains(MethodDescriptor.name slot.Method))
 
             if not together.IsEmpty then
                 send drain principal together
@@ -622,8 +635,8 @@ module Performer =
             (url.Substring(0, at + 3) + rest.Substring(0, stop)).ToLowerInvariant()
 
     /// Options over a client: a drain's calls sent through it as one batch (`BatchSender.batched`), the origin of the
-    /// client's base, a cache of its own, no method opted out, answers entered at once and reports dropped. A host
-    /// changes what it needs with a record copy.
+    /// client's base, a cache of its own, no method kept out of batches beyond those declared `alone`, answers entered
+    /// at once and reports dropped. A host changes what it needs with a record copy.
     let optionsOver
         (session: Session)
         (principal: unit -> string)

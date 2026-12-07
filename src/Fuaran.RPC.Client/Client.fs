@@ -444,10 +444,24 @@ module Client =
     /// be. Each call is sent under the highest version its method serves and carries its key; a call answered
     /// `versionUnsupported` is sent once more, under the version section 7.4 chooses, in a later batch. A batch whose
     /// outcome is unknown is sent again only when every call in it may be. A server that answers `refused`, reason
-    /// `unknownMethod`, serves no batches and ran nothing: each call is then sent alone.
+    /// `unknownMethod`, serves no batches and ran nothing: each call is then sent alone. A call of a method that
+    /// declares `alone` is never put in a batch: it is sent alone, after the batch of the others, and its outcome keeps
+    /// its place among theirs.
     let rec sendBatch (client: Client) (items: BatchItem list) : Async<CallReply list> = async {
         match items with
         | [] -> return []
+        | _ when items |> List.exists _.Method.Alone ->
+            let alone, together =
+                items |> List.indexed |> List.partition (fun (_, item) -> item.Method.Alone)
+
+            let! batched = sendBatch client (List.map snd together)
+            let replies = ResizeArray(List.zip (List.map fst together) batched)
+
+            for at, item in alone do
+                let! reply = sendItem client item
+                replies.Add((at, reply))
+
+            return replies |> List.ofSeq |> List.sortBy fst |> List.map snd
         | [ one ] ->
             let! reply = sendItem client one
             return [ reply ]
