@@ -1,6 +1,6 @@
 {
   "kind": "gateReads",
-  "_": "What this repository's gate reads and builds. The gate is verify.ps1, a pass-through to run.ps1: tool restore, the publication-boundary sweep, the corpus stage, a Fantomas check over src/ and tests/, the build of the solution, the library packed to artifacts/pack/ and the Expecto suite (whose corpus cases read the specification's corpus and whose package cases read that nupkg and the MSBuild files), and the shared suite transpiled by Fable and run under Node. The boundary sweep reads every tracked file and every untracked file git does not ignore, so `reads` claims every file (`**`) and nothing is gate-inert. The gate also reads one input outside this repository: the Fuaran.RPC specification checkout, found by FUARAN_RPC_SPEC or beside this repository at ../Fuaran-RPC-Specification, and held by the corpus stage to the commit <FuaranRpcSpecificationCommit> in Directory.Build.props pins, so a change to that input is a change to Directory.Build.props here. `builds` names the solution and the three projects it holds; the Fable stage transpiles the Node project, which reaches the library by project reference.",
+  "_": "What this repository's gate reads and builds. The gate is verify.ps1, a pass-through to run.ps1: tool restore, the publication-boundary sweep, the corpus stage, a Fantomas check over src/ and tests/, the build of the solution, the library packed to artifacts/pack/ and the Expecto suite (whose corpus cases read the specification's corpus and whose package cases read that nupkg and the MSBuild files), the shared suite transpiled by Fable and run under Node, and the generator stage. The generator stage runs the contract generator (src/Fuaran.RPC.Generator, the command `fuaran-rpc`) as a build would: its one input is the contract document tests/goldens/inventory.contract.json, and its outputs are the files under tests/goldens/inventory/, which the stage holds byte for byte to a fresh generation and never writes. It then packs the generator as a tool to artifacts/pack/, runs its Expecto suite (which compiles the golden F# into itself and reads that tool package), transpiles the same golden F# with Fable and runs it under Node, and type-checks and runs the golden TypeScript client with the TypeScript compiler that tests/Fuaran.RPC.Generator.Tests/ts/package-lock.json pins. The boundary sweep reads every tracked file and every untracked file git does not ignore, so `reads` claims every file (`**`) and nothing is gate-inert. The gate reads two inputs outside this repository. One is the Fuaran.RPC specification checkout, found by FUARAN_RPC_SPEC or beside this repository at ../Fuaran-RPC-Specification, and held by the corpus stage to the commit <FuaranRpcSpecificationCommit> in Directory.Build.props pins, so a change to that input is a change to Directory.Build.props here. The other is the TypeScript compiler, installed from the npm registry by `npm ci` at the exact version and integrity hash package-lock.json records, so a change to that input is a change to that file here. `builds` names the solution and the six projects it holds; the two Fable steps transpile the two Node projects, which reach the library by project reference.",
   "reads": [
     "**"
   ],
@@ -8,8 +8,11 @@
   "builds": [
     "Fuaran.RPC.slnx",
     "src/Fuaran.RPC/Fuaran.RPC.fsproj",
+    "src/Fuaran.RPC.Generator/Fuaran.RPC.Generator.fsproj",
     "tests/Fuaran.RPC.Tests/Fuaran.RPC.Tests.fsproj",
-    "tests/Fuaran.RPC.Tests/Node/Fuaran.RPC.Tests.Node.fsproj"
+    "tests/Fuaran.RPC.Tests/Node/Fuaran.RPC.Tests.Node.fsproj",
+    "tests/Fuaran.RPC.Generator.Tests/Fuaran.RPC.Generator.Tests.fsproj",
+    "tests/Fuaran.RPC.Generator.Tests/Node/Fuaran.RPC.Generator.Tests.Node.fsproj"
   ],
   "notBuilt": []
 }

@@ -1,13 +1,14 @@
 name: Publish packages
 
-# Pushes the Fuaran.RPC pack to nuget.org, the public, no-auth-restore distribution channel. Triggered by a tag push
+# Pushes this repository's packs to nuget.org, the public, no-auth-restore distribution channel: Fuaran.RPC, the
+# contract runtime, and Fuaran.RPC.Generator, the contract generator as a dotnet tool. Triggered by a tag push
 # matching `v*` (the "ship this release" gesture) or by workflow_dispatch. A workflow_dispatch run on a `v*` tag ref
 # re-runs the publish for that tag; on a branch ref it is a rehearsal: it gates and packs, and publishes nothing, because
 # the login and push steps run only on a tag ref. Nothing here is reachable from an ordinary branch push: a push to a
 # branch creates no tag, so publication stays a deliberate act rather than a side effect of landing work.
 #
-# The version baked into the pack is the <Version> property in Directory.Build.props at the tagged commit. A tag naming
-# another version is refused before anything is packed.
+# The version baked into every pack is the <Version> property in Directory.Build.props at the tagged commit: the
+# packages ship as one version. A tag naming another version is refused before anything is packed.
 #
 # The gate reads the specification's conformance corpus, which lives in its own public repository. This repository is
 # checked out to fuaran-rpc/ and the specification beside it, to Fuaran-RPC-Specification/, at the commit
@@ -61,7 +62,8 @@ jobs:
         with:
           global-json-file: fuaran-rpc/global.json
 
-      # The gate's Fable stage runs the suite under Node.
+      # The gate's Fable stage runs the suite under Node; its generator stage also installs the pinned TypeScript
+      # compiler with npm, which this step brings.
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
@@ -78,14 +80,16 @@ jobs:
           if ($env:TAG -ne "v$version") { throw "the tag $($env:TAG) does not name Directory.Build.props's <Version> $version" }
 
       # The gate before the pack: the boundary sweep, the corpus (found beside this repository and held to the pin),
-      # format, build, the package and its suite on .NET, and the suite under Fable.
+      # format, build, the package and its suite on .NET, the suite under Fable, and the generator stage.
       - name: Gate
         shell: pwsh
         run: ./run.ps1
 
-      # The one packable project, named rather than packing the solution, which would also walk the test projects.
+      # The packable projects, each named rather than packing the solution, which would also walk the test projects.
       - name: Pack
-        run: dotnet pack src/Fuaran.RPC/Fuaran.RPC.fsproj -c Release -o "$GITHUB_WORKSPACE/artifacts/release" --nologo
+        run: |
+          dotnet pack src/Fuaran.RPC/Fuaran.RPC.fsproj -c Release -o "$GITHUB_WORKSPACE/artifacts/release" --nologo
+          dotnet pack src/Fuaran.RPC.Generator/Fuaran.RPC.Generator.fsproj -c Release -o "$GITHUB_WORKSPACE/artifacts/release" --nologo
 
       # Auth is Trusted Publishing (OIDC): a policy on nuget.org (repository owner / repository / this workflow's file
       # name / the package id) exchanges the job's OIDC token for a one-hour API key, with no long-lived key secret to
@@ -114,6 +118,7 @@ jobs:
           for pkg in "${pkgs[@]}"; do
             case "$(basename "$pkg")" in
               Fuaran.RPC.[0-9]*.nupkg) ;;
+              Fuaran.RPC.Generator.[0-9]*.nupkg) ;;
               *)
                 echo "refusing to push unexpected package: $(basename "$pkg")" >&2
                 exit 1

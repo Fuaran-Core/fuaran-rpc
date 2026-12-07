@@ -1,17 +1,30 @@
 # Stability
 
-The version record of `Fuaran.RPC`. The package ships at the one `<Version>` in `Directory.Build.props`. Newest first.
+The version record of this repository's packages, `Fuaran.RPC` and `Fuaran.RPC.Generator`. Both ship at the one
+`<Version>` in `Directory.Build.props`. Newest first.
 
 ## How a change moves the version
 
-The public surface is every public type and module of the package: `RefusalReason`, `DecodeSubject`, `Category`,
-`CallError` (the type and the module), `Envelope`, `Negotiation`, `DocumentFault`, `ContractDocument` (the type and
-the module), `MethodDescriptor` (the type and the module), `Arguments`, `Request`, `Reply`.
+The public surface of `Fuaran.RPC` is every public type and module of the package: `RefusalReason`, `DecodeSubject`,
+`Category`, `CallError` (the type and the module), `Envelope`, `Negotiation`, `DocumentFault`, `ContractDocument` (the
+type and the module), `MethodDescriptor` (the type and the module), `Arguments`, `Request`, `Reply`, and the binding
+seam: `ResultBinding`, `MethodBinding`, `Call`, `ReadCall`, `DispatchEntry` and `MethodRegistration` (each the type
+and the module).
 
-- **A new case of a closed union** (`CallError`, `RefusalReason`, `DecodeSubject`, `Category`, `DocumentFault`) breaks
-  every exhaustive match over it, and **a new field of a record** (`ContractDocument`, `MethodDescriptor`) breaks every
+The public surface of `Fuaran.RPC.Generator` is what a build depends on: the command line of `fuaran-rpc`, its exit
+codes, the names of the refusals, the names of the files it writes, and every name in those files that code written
+against them uses (the modules, members and types of `Contract.fs`, and the exports of `client.ts`). The text of a
+generated file is not surface beyond that: a build that holds committed output with `--check` regenerates it when it
+takes a new version of the tool.
+
+- **A new case of a closed union** (`CallError`, `RefusalReason`, `DecodeSubject`, `Category`, `DocumentFault`,
+  `ResultBinding`) breaks every exhaustive match over it, and **a new field of a record** (`ContractDocument`,
+  `MethodDescriptor`, `MethodBinding`, `Call`, `ReadCall`, `DispatchEntry`, `MethodRegistration`) breaks every
   construction of it. Both are breaking, though both are additions, and move the minor version while this repository
-  is on 0.x.
+  is on 0.x. A new field of a seam record also breaks every file an earlier generator wrote, so it is taken together
+  with the generator that writes it.
+- **A generated name that is renamed or removed, a refusal that is renamed, or an exit code that changes meaning** is
+  breaking for the generator. A new file, a new member beside the existing ones, or a new refusal is additive.
 - **A change to what a reader accepts or refuses, or to the text a writer writes,** changes the wire: breaking, and
   recorded in `DECISIONS.md` beside the specification version it follows.
 - **A move of the specification pin** (`<FuaranRpcSpecificationCommit>`) is the version's class of the specification
@@ -35,4 +48,15 @@ and unpublished: no release is requested by this change. It holds:
 - `ContractDocument.read`, `.contractIdentity`, `.methods`, `.tryMethod` and `MethodDescriptor.name`, `.route`: the
   contract document a host reads at run time, with its canonical text and identity (D6).
 
-Dependencies: FSharp.Core, `Fuaran.Core.Wire`, `Fuaran.Core.Idl` and `Fuaran.Core.Text` (D1).
+Added to the draft by fuaran-core#772, additively:
+
+- The binding seam: `ResultBinding` (with `ResultBinding.ofRecord`), `MethodBinding` (with `.writeArguments`,
+  `.readArguments`, `.writeResult`, `.readResult`), `Call.ofBinding`, `ReadCall`, `DispatchEntry.ofBinding`, and
+  `MethodRegistration.ofMethod` and `.register` (D7).
+- `Fuaran.RPC.Generator` 0.1.0, the command `fuaran-rpc generate --contract <file> --namespace <Namespace> --out
+  <directory> [--check]` (D8 to D13). Exit 0: written, or held. Exit 1: refused, or not held. Exit 2: the command
+  line is wrong.
+
+Dependencies of `Fuaran.RPC`: FSharp.Core, `Fuaran.Core.Wire`, `Fuaran.Core.Idl`, `Fuaran.Core.Function` and
+`Fuaran.Core.Text` (D1, D7). `Fuaran.RPC.Generator` is a tool package: it carries its closure and declares no
+dependency (D8).

@@ -21,6 +21,8 @@
   <ItemGroup>
     <!-- The check harness is the runtime suite's: one file, compiled by both suites. -->
     <Compile Include="../Fuaran.RPC.Tests/Shared/Check.fs" Link="Shared/Check.fs" />
+    <!-- Reading a packed nupkg is the runtime suite's too: one file, compiled by both suites. -->
+    <Compile Include="../Fuaran.RPC.Tests/Packed.fs" Link="Packed.fs" />
     <!-- The goldens: what the generator wrote for the sample contract, compiled as written. -->
     <Compile Include="../goldens/inventory/Types.fs" Link="Generated/Types.fs" />
     <Compile Include="../goldens/inventory/Codec.fs" Link="Generated/Codec.fs" />

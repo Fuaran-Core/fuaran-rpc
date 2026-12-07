@@ -13,17 +13,7 @@ open Fuaran.RPC
 open Fuaran.RPC.Generator
 open Fuaran.RPC.Tests.Check
 
-/// The repository's root: the nearest directory above the test's that holds the solution.
-let root: Lazy<string> =
-    let rec find (dir: DirectoryInfo) : string =
-        if File.Exists(Path.Combine(dir.FullName, "Fuaran.RPC.slnx")) then
-            dir.FullName
-        else
-            match dir.Parent with
-            | null -> failwith "no Fuaran.RPC.slnx above the test's directory"
-            | parent -> find parent
-
-    lazy (find (DirectoryInfo AppContext.BaseDirectory))
+let private root = Fuaran.RPC.Tests.Packed.root
 
 let private utf8 = Text.UTF8Encoding(false)
 
@@ -202,6 +192,26 @@ let cases: Case list = [
             "a name the generator would declare twice"
             "NameTaken"
             (nameOf SampleNamespace (sample.Value.Replace("\"Reservation\"", "\"InventoryGetArguments\"")))
+
+        // A type the interface definition language has and a method of this version of the specification does not
+        // use (section 3.5), in either position.
+        equal
+            expect
+            "a result of a type outside section 3.5"
+            "UnsupportedType"
+            (nameOf SampleNamespace (changed "\"result\": { \"$type\": \"int\" }" "\"result\": { \"$type\": \"json\" }"))
+
+        equal
+            expect
+            "an argument of a type outside section 3.5"
+            (Error(Refusal.UnsupportedType("Inventory.put", "the argument 'note'", """{"$type":"json"}""")))
+            (Generate.run
+                SampleNamespace
+                (changed
+                    "\"name\": \"note\",
+              \"type\": { \"$type\": \"str\" }"
+                    "\"name\": \"note\",
+              \"type\": { \"$type\": \"json\" }"))
 
         // A contract named as one of the modules the generator always writes.
         equal
@@ -390,6 +400,37 @@ let cases: Case list = [
             expect
                 "no model: there is no kind to model"
                 (not (names |> List.exists (fun n -> n.EndsWith(".fst", StringComparison.Ordinal))))
+
+    case "a method id that F# keeps as a word is written between backticks, and a description is escaped"
+    <| fun expect ->
+        let odd =
+            """{"version":1,"contracts":[{"name":"Odd","methods":[{"id":"match","doc":"A <b>bold</b> claim & a comment end */ here.","arguments":[{"name":"type","type":{"$type":"str"},"optionality":{"$type":"required"}}],"result":{"$type":"tuple","of":[{"$type":"str"},{"$type":"int64"}]},"effect":{"determinism":"deterministic","host":"pure"},"authority":["anyone"],"serves":[1]}]}],"enums":[],"records":[],"unions":[],"kinds":[],"nodeFields":[],"defaults":[],"harden":{"gatedKind":"","placeholderField":"","placeholderKind":"","textLiteralCase":"","textLiteralField":"","transparentUnions":[],"valueLiteralCase":"","valueLiteralField":""}}"""
+
+        match Generate.run "Odd.Names" odd with
+        | Error refusal -> expect $"refused: {Refusal.describe refusal}" false
+        | Ok written ->
+            let text (name: string) =
+                (written |> List.find (fun f -> f.Name = name)).Text
+
+            let fsharp = text "Contract.fs"
+            let typescript = text "client.ts"
+
+            expect
+                "the binding's name"
+                (fsharp.Contains "let ``match``: MethodBinding<Types.OddMatchArguments, (string * int64)> = {")
+
+            expect "the call's name" (fsharp.Contains "let ``match`` (arguments: Types.OddMatchArguments)")
+            expect "the server's slot" (fsharp.Contains "``match``: 'Context -> Types.OddMatchArguments -> ")
+
+            expect
+                "the description in F#"
+                (fsharp.Contains "A &lt;b&gt;bold&lt;/b&gt; claim &amp; a comment end */ here.")
+
+            expect "the description in TypeScript" (typescript.Contains "A <b>bold</b> claim & a comment end * / here.")
+
+            expect
+                "the TypeScript member"
+                (typescript.Contains "  match: (args: OddMatchArguments): Call<OddMatchResult> => ({")
 
     case "the command holds a directory to a fresh generation, and says which file is not held"
     <| fun expect ->

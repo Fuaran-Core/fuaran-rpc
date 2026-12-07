@@ -167,19 +167,27 @@ module internal FSharpBinding =
             | Some name -> "Types." + name
             | None -> "unit"
 
-        match m.Descriptor.Method.Result with
-        | None -> Ok(arguments, "unit")
-        | Some t ->
-            match hostType t with
-            | Some host -> Ok(arguments, host)
-            | None ->
-                Error(
-                    Refusal.UnsupportedType(
-                        MethodDescriptor.name m.Descriptor,
-                        "the result",
-                        ContractProjection.typeText t |> Option.defaultValue (sprintf "%A" t)
-                    )
-                )
+        let unsupported (position: string) (t: IdlType) =
+            Refusal.UnsupportedType(
+                MethodDescriptor.name m.Descriptor,
+                position,
+                ContractProjection.typeText t |> Option.defaultValue (sprintf "%A" t)
+            )
+
+        // An argument's type is held to the same set as the result's, though only the result's is printed here:
+        // a method is inside the set or outside it, whichever position the type stands in.
+        match
+            m.Descriptor.Method.Arguments
+            |> List.tryFind (fun a -> Option.isNone (hostType a.Type))
+        with
+        | Some a -> Error(unsupported $"the argument '{a.Name}'" a.Type)
+        | None ->
+            match m.Descriptor.Method.Result with
+            | None -> Ok(arguments, "unit")
+            | Some t ->
+                match hostType t with
+                | Some host -> Ok(arguments, host)
+                | None -> Error(unsupported "the result" t)
 
     /// A text inside an XML documentation comment.
     let private xml (s: string) : string =

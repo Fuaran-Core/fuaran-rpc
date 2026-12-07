@@ -5,7 +5,6 @@ namespace Fuaran.RPC.Generator
 
 open System.IO
 open Fuaran.Core
-open Fuaran.Core.Idl
 
 /// The command: `fuaran-rpc generate --contract <file> --namespace <Namespace> --out <directory> [--check]`.
 ///

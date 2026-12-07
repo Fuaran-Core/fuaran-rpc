@@ -19,6 +19,7 @@
     <Compile Include="Shared/HarnessTests.fs" />
     <Compile Include="Shared/RuntimeTests.fs" />
     <Compile Include="Host.fs" />
+    <Compile Include="Packed.fs" />
     <Compile Include="PackageTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
