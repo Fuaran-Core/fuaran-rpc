@@ -11,11 +11,14 @@ open Fuaran.RPC
 ///
 ///   * `codec.js` and `codec.d.ts`: the encoder, the decoder and the type declarations `Gen.typescriptModule` and
 ///     `Gen.typescriptDeclarations` write for the vocabulary in which each method's arguments and result are a kind.
-///   * `client.ts`: what this generator adds. The client runtime (Templates/client-runtime.ts, copied unchanged),
-///     then per method the types of its arguments and result, and per method of shape `call` a member that builds
-///     the call.
+///   * `client.ts`: what this generator adds. The contract document in canonical text, the client runtime
+///     (Templates/client-runtime.ts, copied unchanged), then per method the types of its arguments and result, and
+///     per method a member that builds its call: a `Call` for a method of shape `call`, a `StreamCall` for one of
+///     shape `stream` and a `JobCall` for one of shape `job`. The readers of each job's result are also listed on
+///     their own, so that a job whose handle was kept can be watched without its call.
 ///
-/// As in F#, a method of shape `stream` or `job` gets its types and no member.
+/// The binary encoding is not generated per method: the runtime reads and writes it from the declared types of the
+/// contract document it is given (DECISIONS D41).
 module internal TypeScriptClient =
 
     /// A text as a JavaScript string literal: its JSON spelling.
@@ -66,7 +69,14 @@ module internal TypeScriptClient =
             | None -> ()
         ]
 
-    let private call (m: MethodPlan) : string list =
+    /// The reader of a method's result, as a function of the reply's body.
+    let private reader (m: MethodPlan) : string =
+        match m.ResultName with
+        | Some name -> $"(body) => resultOf<{name}>({js name}, body)"
+        | None -> "nothing"
+
+    /// The member that builds a call of a method: what every call holds, then how its reply is read.
+    let private call (contract: string) (m: MethodPlan) : string list =
         let d = m.Descriptor
         let serves = d.Method.Serves |> List.sort |> List.map string |> String.concat ", "
         let result = defaultArg m.ResultName "void"
@@ -77,53 +87,64 @@ module internal TypeScriptClient =
             | Some arguments -> $"args: {arguments}", $"argumentsText({js arguments}, args)"
             | None -> "", "\"{}\""
 
-        let read =
-            match m.ResultName with
-            | Some name -> $"(body) => resultOf<{name}>({js name}, body)"
-            | None -> "nothing"
+        let built, reading =
+            match d.Method.Shape with
+            | MethodShape.Stream -> "StreamCall", $"    readItem: {reader m},"
+            | MethodShape.Job -> "JobCall", $"    ...{contract}Jobs.{d.Method.Id},"
+            | _ -> "Call", $"    read: {reader m},"
 
         methodDoc "  " m
         @ [
-            $"  {d.Method.Id}: ({parameters}): Call<{result}> => ({{"
+            $"  {d.Method.Id}: ({parameters}): {built}<{result}> => ({{"
             $"    contract: {js d.Contract},"
             $"    method: {js d.Method.Id},"
             $"    route: {js (MethodDescriptor.route d)},"
             $"    serves: [{serves}],"
             $"    idempotent: {idempotent},"
             $"    body: {body},"
-            $"    read: {read},"
+            reading
             "  }),"
         ]
 
-    let private contractBlock (discriminator: string) (contract: IdlContract) (methods: MethodPlan list) : string list =
-        let calls, others =
-            methods
-            |> List.partition (fun m -> m.Descriptor.Method.Shape = MethodShape.Call)
+    /// The reader of the result of each job of a contract, by its method's id.
+    let private jobs (contract: IdlContract) (methods: MethodPlan list) : string list =
+        match methods |> List.filter (fun m -> m.Descriptor.Method.Shape = MethodShape.Job) with
+        | [] -> []
+        | found ->
+            [
+                ""
+                "/**"
+                $" * How the result of each job of the contract `{contract.Name}` is read, by its method's id: what `watch`"
+                " * needs of a job whose handle was kept, its call long gone."
+                " */"
+                $"export const {contract.Name}Jobs = {{"
+            ]
+            @ (found
+               |> List.map (fun m ->
+                   let result = defaultArg m.ResultName "void"
+                   $"  {m.Descriptor.Method.Id}: {{ readResult: {reader m} }} as JobReader<{result}>,"))
+            @ [ "} as const;" ]
 
+    let private contractBlock (discriminator: string) (contract: IdlContract) (methods: MethodPlan list) : string list =
         let said =
             match contract.Doc with
             | Some text -> ": " + doc text
             | None -> "."
 
-        let unbound =
-            others
-            |> List.map (fun m -> $"`{m.Descriptor.Method.Id}` ({Text.shape m.Descriptor.Method})")
-            |> String.concat ", "
-
         let types = methods |> List.collect (methodTypes discriminator)
 
         (if List.isEmpty types then [] else "" :: types)
+        @ jobs contract methods
         @ [
             ""
             "/**"
             $" * The calls of the contract `{contract.Name}`{said}"
-            " * One member per method of shape `call`; each builds a call, and `send` sends it."
-            if not (List.isEmpty others) then
-                $" * No member is generated for {unbound}: how such a method travels is not part of the core profile."
+            " * One member per method; each builds a call and sends nothing. `send` sends a `Call`, `stream` a"
+            " * `StreamCall` and `startJob` a `JobCall`."
             " */"
             $"export const {contract.Name}Calls = {{"
         ]
-        @ (calls |> List.collect call)
+        @ (methods |> List.collect (call contract.Name))
         @ [ "} as const;" ]
 
     /// The TypeScript files.
@@ -151,6 +172,9 @@ module internal TypeScriptClient =
                     ""
                     "/** The member that tags a kind in the codec's documents. */"
                     $"const discriminator = {js discriminator};"
+                    ""
+                    "/** The contract document in canonical text: the declared types the binary encoding is read and written by. */"
+                    $"const contractDocument = {js plan.Document.Text};"
                     ""
                     (template "client-runtime.ts").TrimEnd('\n')
                     ""

@@ -355,7 +355,7 @@ let cases: Case list = [
             ("sha256:" + Fuaran.Core.Hash.sha256Hex Sample.Stock.Declaration.Text)
 
     case
-        "a method of shape stream or job gets an F# call and server slot, and no binary codec, core entry or TypeScript call"
+        "a method of shape stream or job gets an F# call and server slot, a TypeScript call of its shape, and no binary codec or core entry"
     <| fun expect ->
         let generated = files sample.Value
         let manifest = readJson generated.[Generate.ManifestName]
@@ -386,7 +386,18 @@ let cases: Case list = [
             expect $"the F# binary codec of {id} is written" (not (fsharp.Contains $"        let {id}: BinaryCodec<"))
             expect $"the F# core entry of {id} is written" (not (entries.Contains $"Methods.{id} "))
             expect $"the F# binding of {id} is missing" (fsharp.Contains $"        let {id}: MethodBinding<")
-            expect $"the TypeScript client has a call for {id}" (not (typescript.Contains $"  {id}: ("))
+
+        expect
+            "the TypeScript client builds a StreamCall for watch"
+            (typescript.Contains "): StreamCall<InventoryWatchResult> => ({")
+
+        expect
+            "the TypeScript client builds a JobCall for export"
+            (typescript.Contains "  export: (): JobCall<InventoryExportResult> => ({")
+
+        expect
+            "the TypeScript client lists the reader of export's result"
+            (typescript.Contains "export const InventoryJobs = {")
 
         expect
             "the job's entry"
