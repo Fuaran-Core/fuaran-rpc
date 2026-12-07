@@ -51,10 +51,14 @@ are surface too: a host's stored grants and a server's records name them.
 A draft slot (untagged, unpublished) carries an additive change without moving its number; a change of a higher class
 than the slot already holds advances it.
 
-## 0.1.0 — draft
+## 0.1.0
 
-The first version, cut by fuaran-core#771, against the Fuaran.RPC specification 0.1.0 at the pinned commit. Untagged
-and unpublished: no release is requested by this change. It holds:
+Released: tagged `v0.1.0` and published to nuget.org on 2026-12-07, all five packages. What follows records how the
+version was built up while it was a draft slot. From the tag on, 0.1.0 names this one contract, and a change of any
+class takes a later version.
+
+The first version, cut by fuaran-core#771, against the Fuaran.RPC specification 0.1.0 at the pinned commit, with no
+release requested by that change. It holds:
 
 - `CallError`, the one error a call ends in, with its seven cases, `CallError.ofReply` and `CallError.defaultStatus`
   (DECISIONS D2).
@@ -127,8 +131,8 @@ found and what the reader does instead.
 Added to the draft by fuaran-core#775, which requests the release of 0.1.0 for all five packages again; the slot
 stays a draft until the tag is pushed. The specification pin moves to the Fuaran.RPC specification 0.3.0, whose
 change is the batching, streaming and jobs profiles (its sections 11 to 13), additions a 0.2.0 caller and server are
-unchanged by. Some of what follows would be breaking against a released 0.1.0, and is listed as such: no 0.1.0 has
-been tagged, so the draft carries it (D33).
+unchanged by. Some of what follows would be breaking against a released 0.1.0, and is listed as such: no 0.1.0 had
+been tagged, so the draft carried it (D33).
 
 - In `Fuaran.RPC`, added: `BatchCall`, `CallReply`, `Frame`, `JobState`, `Job`; `Batch.Route`, `.MaxCalls`,
   `.KeyHeader`, `.isKey`, `.isMethodName`, `.toJson`, `.write`, `.ofJson`, `.read`, `.writeReplies`, `.readReplies` and
