@@ -525,6 +525,11 @@ order; and a read emitted after a write in a batch is not answered from the cach
 
 **Only what read.** An answer is held only when it read at the method's result type. An error is never held.
 
+**What this does not decide.** A reply to a call already sent when the identity changes is delivered to the
+application that made the call, and held under the identity it was sent under. A host that changes identity ends
+the application's session and starts another, with a new performer; the cache may outlive both, because nothing in
+it is found under another identity.
+
 ## D24 — A method's kind is named for it, carries its declared authority and determinism, and lists the one reply it may produce; the performer refuses any other (2026-12-07, fuaran-core#774)
 
 **Decided.** `MethodKind.call` and `.query` make the `Fuaran.MVU` effect kinds a contract registers:
