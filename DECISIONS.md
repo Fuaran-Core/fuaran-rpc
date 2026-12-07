@@ -648,9 +648,12 @@ server and the client, in their own assemblies and compiled from source under Fa
 proves for its decode layer, and to prove nothing by hand. Two facts about what `Fuaran.Core` 0.47.1 publishes
 prevent it:
 
-- The proof kit of that release (the asset `proofs-kit-0.47.1.tar`, SHA-256
-  `f0c13381a3934def05613220441262aaa9681fb76f69977a441c81bbe2748584`) does not hold the decode layer's model. There
-  is no module in it to instantiate.
+- The decode layer's model exists in `Fuaran.Core`'s repository at that release (`proofs/DecodeLayer.fst`), written
+  once over any carrier, which is the shape an instantiation needs. It is not among the models the proof kit
+  distributes: the asset `proofs-kit-0.47.1.tar` (SHA-256
+  `f0c13381a3934def05613220441262aaa9681fb76f69977a441c81bbe2748584`) holds the models its declaration lists, and
+  that one is not listed. A repository adopts the kit as that one pinned asset and not by copying files out of
+  `Fuaran.Core`'s tree, so there is no module here to instantiate.
 - The carrier-generic form of the decode layer in `Fuaran.Core.Wire` 0.47.1 is internal to that assembly. A decoder
   over another carrier cannot be built from it by a consumer.
 
