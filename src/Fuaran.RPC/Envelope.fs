@@ -173,11 +173,11 @@ module Envelope =
             "declined", message |> Decoder.map CallError.Declined
         ]
 
-    /// Read an envelope from its text: the text by section 2.6 (`Decoder.parse` under `ReadOptions.strict`), then the
+    /// Read an envelope from its text: the text by section 2.6 (`Reading.parse`), then the
     /// envelope by section 6.9. A caller that cannot read an error reply does not report this refusal as the call's
     /// outcome: section 5.7 makes that outcome `Transport` with the reply's status.
     let read (text: string) : Result<CallError, DecodeError> =
-        Decoder.parse ReadOptions.strict text |> Result.bind ofJson
+        Reading.parse text |> Result.bind ofJson
 
     /// Write an envelope in canonical text. A `CallError` a reader of this version would refuse (no refusal under
     /// `Decode`, a status outside 100 to 599, a retry-after or a version that is not positive, `served` empty or not

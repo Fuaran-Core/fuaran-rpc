@@ -54,7 +54,7 @@ module ContractDocument =
     /// well-formed by its vocabulary's rules and by section 3.6; its identity is computed over the canonical text
     /// written for the declaration, never over the text it was given (section 3.8).
     let read (text: string) : Result<ContractDocument, DocumentFault> =
-        match Artifact.parseDetailed text with
+        match Artifact.parseDetailed (Reading.replaceUnpairedEscapes text) with
         | Error errors -> Error(DocumentFault.Unreadable errors)
         | Ok idl when List.isEmpty idl.Contracts -> Error DocumentFault.NoContract
         | Ok idl ->

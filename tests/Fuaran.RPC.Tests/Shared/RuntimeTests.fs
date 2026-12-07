@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Diametrical Ltd
+
+/// The rules the corpus does not hold a vector for: a carriage return is white space (section 2.6), an escape of an
+/// unpaired surrogate reads as U+FFFD and a string holding one is never written (section 2.4); and the runtime's own
+/// choices, which DECISIONS.md records.
+module Fuaran.RPC.Tests.RuntimeTests
+
+open Fuaran.Core
+open Fuaran.Core.Idl
+open Fuaran.RPC
+open Fuaran.RPC.Tests.Check
+
+let private replacement = string (char 0xFFFD)
+
+/// The cases that need no corpus.
+let cases: Case list = [
+    case "a carriage return is white space between tokens"
+    <| fun expect ->
+        equal expect "an envelope" (Ok CallError.Cancelled) (Envelope.read "\r\n{\r\"$type\"\r:\r\"cancelled\"\r}\r")
+
+        equal
+            expect
+            "beside a line feed and a tab"
+            (Ok(CallError.Declined "x"))
+            (Envelope.read "{\t\"message\" :\r\n \"x\",\r\n\"$type\":\"declined\"}")
+
+    case "an escape of an unpaired surrogate reads as U+FFFD"
+    <| fun expect ->
+        equal
+            expect
+            "a lone high surrogate"
+            (Ok(CallError.Declined replacement))
+            (Envelope.read """{"$type":"declined","message":"\ud800"}""")
+
+        equal
+            expect
+            "a lone low surrogate inside text"
+            (Ok(CallError.Declined("a" + replacement + "b")))
+            (Envelope.read """{"$type":"declined","message":"a\udc00b"}""")
+
+        equal
+            expect
+            "a pair, which is one character"
+            (Ok(CallError.Declined "\U0001F600"))
+            (Envelope.read """{"$type":"declined","message":"\ud83d\ude00"}""")
+
+    case "a string holding an unpaired surrogate is never written"
+    <| fun expect ->
+        let lone = string (char 0xD800)
+
+        match Envelope.write (CallError.Declined lone) with
+        | Ok w -> expect $"wrote {w}" false
+        | Error _ -> ()
+
+    case "an envelope the reader would refuse is never written"
+    <| fun expect ->
+        for e in
+            [
+                CallError.Rejected(Category.RateLimit 0, "")
+                CallError.VersionUnsupported(None, [])
+                CallError.VersionUnsupported(Some 0, [ 1 ])
+                CallError.VersionUnsupported(None, [ 2; 1 ])
+                CallError.Transport("", Some 99)
+                CallError.Transport("", Some 600)
+                CallError.Decode(DecodeSubject.Arguments, [])
+            ] do
+            match Envelope.write e with
+            | Ok w -> expect $"{e} was written as {w}" false
+            | Error _ -> ()
+
+    case "the canonical envelope sorts members by UTF-16 code unit and omits what is absent"
+    <| fun expect ->
+        equal
+            expect
+            "transport"
+            (Ok """{"$type":"transport","message":"m"}""")
+            (Envelope.write (CallError.Transport("m", None)))
+
+        equal
+            expect
+            "versionUnsupported"
+            (Ok """{"$type":"versionUnsupported","served":[1,2]}""")
+            (Envelope.write (CallError.VersionUnsupported(None, [ 1; 2 ])))
+
+    case "the error of any reply, whatever its result type"
+    <| fun expect ->
+        let ofInt: Result<int, CallError> = Error CallError.Cancelled
+        let ofText: Result<string, CallError> = Ok "x"
+        equal expect "an error" (Some CallError.Cancelled) (CallError.ofReply ofInt)
+        equal expect "a result" None (CallError.ofReply ofText)
+
+    case "the default status of a refusal too large to read is 413, and a reply's decode has none"
+    <| fun expect ->
+        let tooLarge =
+            DecodeError.make DecodeCode.LimitExceeded "a body within the host's limit" "too large"
+
+        let deep =
+            DecodeError.make DecodeCode.LimitExceeded "less nesting" "too deep"
+            |> DecodeError.under (PathSegment.Key "id")
+
+        equal
+            expect
+            "at the empty path"
+            (Some 413)
+            (CallError.defaultStatus (CallError.Decode(DecodeSubject.Arguments, [ tooLarge ])))
+
+        equal
+            expect
+            "below it"
+            (Some 400)
+            (CallError.defaultStatus (CallError.Decode(DecodeSubject.Arguments, [ deep ])))
+
+        equal expect "a reply" None (CallError.defaultStatus (CallError.Decode(DecodeSubject.Reply, [ tooLarge ])))
+
+    case "a version field states a version only as decimal digits from 1 to 2147483647"
+    <| fun expect ->
+        for field, version in
+            [
+                "1", Some 1
+                "2147483647", Some 2147483647
+                "2147483648", None
+                "9999999999", None
+                "10000000000", None
+                "00", None
+                "-0", None
+                "1e3", None
+                "\t2", None
+            ] do
+            equal expect $"\"{field}\"" version (Negotiation.version field)
+
+    case "a server answers a version it does not serve with what it serves, ascending"
+    <| fun expect ->
+        equal expect "served" (Ok 2) (Negotiation.serve [ 2; 1 ] (Some 2))
+
+        equal
+            expect
+            "not served"
+            (Error(CallError.VersionUnsupported(Some 3, [ 1; 2 ])))
+            (Negotiation.serve [ 2; 1 ] (Some 3))
+
+        equal expect "none stated" (Error(CallError.VersionUnsupported(None, [ 1 ]))) (Negotiation.serve [ 1 ] None)
+
+    case "a caller sends the highest version it speaks first"
+    <| fun expect ->
+        equal expect "several" (Some 3) (Negotiation.first [ 1; 3; 2 ])
+        equal expect "none" None (Negotiation.first [])
+
+    case "a text that is not a contract document is refused as unreadable"
+    <| fun expect ->
+        match ContractDocument.read "not a document" with
+        | Error(DocumentFault.Unreadable _) -> ()
+        | other -> expect $"read as {other}" false
+]
+
+/// The cases that read the fixture contract: the descriptor a host reads at run time, and the codecs' refusals of
+/// values outside a method's declaration.
+let contractCases (document: ContractDocument) : Case list =
+    let methodOf (contract: string) (methodId: string) =
+        match ContractDocument.tryMethod document contract methodId with
+        | Some d -> d
+        | None -> failwith $"no method {contract}.{methodId}"
+
+    [
+        case "the descriptor lists every method, by contract and method id"
+        <| fun expect ->
+            let names = ContractDocument.methods document |> List.map MethodDescriptor.name
+
+            equal
+                expect
+                "methods"
+                [
+                    "Catalogue.count"
+                    "Catalogue.export"
+                    "Catalogue.find"
+                    "Catalogue.get"
+                    "Catalogue.probe"
+                    "Catalogue.put"
+                    "Catalogue.watch"
+                ]
+                names
+
+            equal expect "the route of get" "Catalogue/get" (MethodDescriptor.route (methodOf "Catalogue" "get"))
+
+            equal
+                expect
+                "an unknown method"
+                None
+                (ContractDocument.tryMethod document "Catalogue" "remove"
+                 |> Option.map MethodDescriptor.name)
+
+            equal
+                expect
+                "the contract's identity"
+                (Some document.Identity)
+                (ContractDocument.contractIdentity document "Catalogue"
+                 |> Option.map (fun i -> i.Substring(i.IndexOf '@' + 1)))
+
+        case "a request outside an argument's constraint is never written"
+        <| fun expect ->
+            let find = methodOf "Catalogue" "find"
+
+            match Request.write find [ "filter", VUnion("All", []); "limit", VInt 0 ] with
+            | Ok w -> expect $"wrote {w}" false
+            | Error _ -> ()
+
+            let get = methodOf "Catalogue" "get"
+
+            match Request.write get [ "id", VStr "" ] with
+            | Ok w -> expect $"wrote {w}" false
+            | Error _ -> ()
+
+        case "an omitted default is read back present, and written omitted"
+        <| fun expect ->
+            let find = methodOf "Catalogue" "find"
+
+            match Request.read find """{"filter":{"$type":"All"}}""" with
+            | Ok args ->
+                equal
+                    expect
+                    "limit"
+                    (Some(VInt 20))
+                    (args |> List.tryFind (fun (n, _) -> n = "limit") |> Option.map snd)
+            | Error e -> expect (DecodeError.render e) false
+
+            equal
+                expect
+                "written"
+                (Ok """{"filter":{"$type":"All"}}""")
+                (Request.write find [ "filter", VUnion("All", []); "limit", VInt 20 ])
+
+        case "a method that answers nothing has no reply document"
+        <| fun expect ->
+            let put = methodOf "Catalogue" "put"
+
+            match Reply.write put (VStr "x") with
+            | Ok w -> expect $"wrote {w}" false
+            | Error _ -> ()
+
+            match Reply.read put "null" with
+            | Ok v -> expect $"read {v}" false
+            | Error _ -> ()
+    ]
+
+/// The contract cases over the corpus's fixture contract; without the corpus, one case that fails and says why.
+let fixtureCases (host: Corpus.Host) : Case list =
+    match Corpus.load host with
+    | Ok c -> contractCases c.Contract
+    | Error why -> [ case "the fixture contract is present" (fun expect -> expect why false) ]

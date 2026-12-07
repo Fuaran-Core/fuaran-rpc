@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The suite under Fable: the shared cases over the library, which this project reaches by project reference, so
+       Fable compiles the library's own sources under this project's properties, and the corpus read through Node's
+       fs. `pwsh ./run.ps1`'s fable stage transpiles it with the repository's `fable` tool and runs Main.js under Node.
+       Builds on .NET too, so the solution build type-checks it. Never packed. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+    <!-- Fable checks every source it compiles, the packages' fable/ sources included, under this project's options.
+         Fuaran.Core.Idl 0.47.1's sources do not check under nullness (Instantiations.fs keys a Dictionary by a type
+         parameter that is not constrained `not null`), so this project checks without it. The library's own build
+         keeps nullness on (Directory.Build.props). -->
+    <Nullable>disable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../Shared/Check.fs" />
+    <Compile Include="../Shared/Notation.fs" />
+    <Compile Include="../Shared/Corpus.fs" />
+    <Compile Include="../Shared/HarnessTests.fs" />
+    <Compile Include="../Shared/RuntimeTests.fs" />
+    <Compile Include="Main.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../../src/Fuaran.RPC/Fuaran.RPC.fsproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="FSharp.Core" />
+    <PackageReference Include="Fable.Core" />
+  </ItemGroup>
+</Project>

@@ -146,7 +146,7 @@ module Request =
 
     /// Read a request's body: the text by section 2.6, then the arguments document.
     let read (d: MethodDescriptor) (text: string) : Result<Arguments, DecodeError> =
-        Decoder.parse ReadOptions.strict text |> Result.bind (ofJson d)
+        Reading.parse text |> Result.bind (ofJson d)
 
     /// Write a request's body in canonical text. Arguments a server would refuse (an absent `required` argument, a name
     /// the method does not declare, a value its type or constraint does not admit) are refused with the reason. An
@@ -175,7 +175,7 @@ module Reply =
     /// Read a successful reply's body: the text by section 2.6, then the result. An empty body is `InvalidJson` at the
     /// empty path (section 5.7).
     let read (d: MethodDescriptor) (text: string) : Result<IdlValue, DecodeError> =
-        Decoder.parse ReadOptions.strict text |> Result.bind (ofJson d)
+        Reading.parse text |> Result.bind (ofJson d)
 
     /// Write a successful reply's body in canonical text: the result value itself, with no wrapper.
     let write (d: MethodDescriptor) (result: IdlValue) : Result<string, string> =

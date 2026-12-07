@@ -20,6 +20,7 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="CallError.fs" />
+    <Compile Include="Reading.fs" />
     <Compile Include="Envelope.fs" />
     <Compile Include="Negotiation.fs" />
     <Compile Include="ContractDocument.fs" />
