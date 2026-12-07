@@ -881,12 +881,18 @@ const floatItem = (x: number, out: number[]): void => {
 
 const unwritable = (path: Path, what: string): never => raise("WrongKind", path, what, "a value of another kind");
 
-/** A map's entries written in the order of their keys' bytes (section 10.2). */
+/** A map's entries written in the order of their keys' encoded bytes, head included, so shorter keys first (section 10.2). */
 const mapItem = (entries: readonly (readonly [string, (out: number[]) => void])[], out: number[]): void => {
-  const keyed = entries.map(([key, write]) => [utf8(key), key, write] as const).sort((a, b) => (lessBytes(a[0], b[0]) ? -1 : lessBytes(b[0], a[0]) ? 1 : 0));
+  const keyed = entries
+    .map(([key, write]) => {
+      const spelling: number[] = [];
+      textItem(key, spelling);
+      return [Uint8Array.from(spelling), write] as const;
+    })
+    .sort((a, b) => (lessBytes(a[0], b[0]) ? -1 : lessBytes(b[0], a[0]) ? 1 : 0));
   head(5, BigInt(keyed.length), out);
-  for (const [, key, write] of keyed) {
-    textItem(key, out);
+  for (const [spelling, write] of keyed) {
+    out.push(...spelling);
     write(out);
   }
 };
@@ -986,13 +992,6 @@ export const binaryArguments = (call: { readonly contract: string; readonly meth
 /** The canonical JSON value a binary result stands for, at the method's declared result type (section 10.4), as text for the codec. */
 export const binaryResult = (call: { readonly contract: string; readonly method: string }, bytes: Uint8Array): Read<string> =>
   guarded(() => JSON.stringify(valueOf(methodOf(call.contract, call.method).result, readItem(bytes), [])));
-
-/** The JSON value a binary arguments document stands for: what a server reads, here so that a caller's writer can be checked against it. */
-export const binaryArgumentsValue = (call: { readonly contract: string; readonly method: string }, bytes: Uint8Array): Read<Record<string, unknown>> =>
-  guarded(() => {
-    const item = readItem(bytes);
-    return item.k === "map" ? fieldsOf(methodOf(call.contract, call.method).arguments, item.v, [], []) : wrongKind([], "a map", item);
-  });
 
 const cbor = "application/cbor";
 

@@ -12,8 +12,8 @@
     "noImplicitOverride": true,
     "noFallthroughCasesInSwitch": true,
     "skipLibCheck": false,
-    "rootDir": "../..",
+    "rootDir": "../../..",
     "outDir": "output"
   },
-  "include": ["../../goldens/inventory/client.ts", "smoke.ts"]
+  "include": ["../../goldens/inventory/client.ts", "../../../artifacts/catalogue/client.ts", "node.d.ts", "smoke.ts", "corpus.ts"]
 }

@@ -39,9 +39,12 @@
                    Effects.fs, which stage 10 compiles (the named refusals, the goldens, the evidence, the generated
                    code used as a host would, and the package cases, which read the tool package just packed); the
                    same golden F# transpiled by Fable with the shared cases and run under Node; and the golden
-                   TypeScript client type-checked by tsc, at the version
+                   TypeScript client, with the client the generator writes for the corpus's fixture contract (to
+                   artifacts/catalogue/, from the checkout stage 3 found), type-checked by tsc, at the version
                    tests/Fuaran.RPC.Generator.Tests/ts/package-lock.json pins (installed by `npm ci`, the stage's one
-                   use of the network), then run under Node against a fake HTTP function.
+                   use of the network), then run under Node: the golden client against a fake HTTP function, and the
+                   fixture client against every caller vector of the binary, batching, streaming and jobs profiles,
+                   each count held to the manifest's.
       9. conformance the client (src/Fuaran.RPC.Client) and the server core (src/Fuaran.RPC.Server), packed to
                    artifacts/pack/; then tests/Fuaran.RPC.Conformance.Tests: the client against every vector of the
                    core, binary, batching, streaming and jobs profiles for the caller role and the server core
@@ -366,7 +369,20 @@ else {
     }
     Stop-OnFailure "generator (the golden F# under Node)"
 
-    # The golden TypeScript client: installed compiler, type check, then the compiled client run under Node.
+    # The TypeScript clients: the golden one, and the one the generator writes for the corpus's fixture contract.
+    $fixture = Join-Path "artifacts" "catalogue"
+    if (Test-Path -LiteralPath $fixture) { Remove-Item -LiteralPath $fixture -Recurse -Force }
+    $global:LASTEXITCODE = 0
+    $generateFixture = @("generate", "--contract", (Join-Path $env:FUARAN_RPC_SPEC "corpus" "contract" "catalogue.json"), "--namespace", "Fixture.Catalogue", "--out", $fixture)
+    if ($SkipBuild) {
+        dotnet run --project $generator -c Debug -- @generateFixture
+    }
+    else {
+        dotnet run --project $generator -c Debug --no-build -- @generateFixture
+    }
+    Stop-OnFailure "generator (the client of the corpus's fixture contract)"
+
+    # Installed compiler, type check, then the compiled clients run under Node.
     $ts = Join-Path $suite "ts"
     $tsOut = Join-Path $ts "output"
     if (Test-Path -LiteralPath $tsOut) { Remove-Item -LiteralPath $tsOut -Recurse -Force }
@@ -382,20 +398,32 @@ else {
 
     $global:LASTEXITCODE = 0
     & $node.Source (Join-Path $ts "node_modules" "typescript" "bin" "tsc") -p (Join-Path $ts "tsconfig.json")
-    Stop-OnFailure "generator (tsc over the golden TypeScript client)"
+    Stop-OnFailure "generator (tsc over the TypeScript clients)"
 
-    # tsc compiles client.ts; the codec beside it is JavaScript already, so it is copied beside the compiled client.
+    # tsc compiles each client.ts; the codec beside it is JavaScript already, so it is copied beside the compiled client.
     $global:LASTEXITCODE = 0
-    $compiled = Join-Path $tsOut "goldens" "inventory"
-    if (-not (Test-Path -LiteralPath (Join-Path $compiled "client.js") -PathType Leaf)) {
-        Write-Host "tsc wrote no $compiled/client.js" -ForegroundColor Red
+    $missing = @()
+    foreach ($client in @($sample, $fixture)) {
+        $compiled = Join-Path $tsOut $client
+        if (Test-Path -LiteralPath (Join-Path $compiled "client.js") -PathType Leaf) {
+            Copy-Item -LiteralPath (Join-Path $client "codec.js") -Destination (Join-Path $compiled "codec.js") -Force
+        }
+        else {
+            $missing += "$compiled/client.js"
+        }
+    }
+    if ($missing.Count -gt 0) {
+        Write-Host "tsc wrote no $($missing -join ', ')" -ForegroundColor Red
         $global:LASTEXITCODE = 1
     }
     else {
-        Copy-Item -LiteralPath (Join-Path $sample "codec.js") -Destination (Join-Path $compiled "codec.js") -Force
-        & $node.Source (Join-Path $tsOut "Fuaran.RPC.Generator.Tests" "ts" "smoke.js")
+        & $node.Source (Join-Path $tsOut $ts "smoke.js")
     }
     Stop-OnFailure "generator (the golden TypeScript client under Node)"
+
+    $global:LASTEXITCODE = 0
+    & $node.Source (Join-Path $tsOut $ts "corpus.js")
+    Stop-OnFailure "generator (the fixture TypeScript client against the corpus's caller vectors)"
 }
 
 # 9. conformance
