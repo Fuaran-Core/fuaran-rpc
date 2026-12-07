@@ -12,6 +12,7 @@ let private failed =
     runAll "keys" KeyTests.cases
     + runAll "performer" PerformerTests.cases
     + runAll "ordering" OrderingTests.cases
+    + runAll "profiles" ProfileTests.cases
 
 if failed > 0 then
     failwithf "%d case(s) failed under Fable" failed

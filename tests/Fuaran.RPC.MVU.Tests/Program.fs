@@ -44,6 +44,7 @@ let private tests =
         ofCases "Keys" KeyTests.cases
         ofCases "Performer" PerformerTests.cases
         ofCases "Ordering" OrderingTests.cases
+        ofCases "Profiles" ProfileTests.cases
         ofCases "Package" PackageTests.cases
     ]
 

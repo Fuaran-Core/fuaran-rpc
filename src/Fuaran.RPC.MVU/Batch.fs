@@ -93,7 +93,28 @@ module BatchSender =
             }
     }
 
-    /// `singlyWith`, each request carrying no field for its key: the specification this package is written
-    /// against reserves a header for the key and gives it no meaning yet, so a host of this version does not send
-    /// it. The key is still made, and still the element's on every attempt.
+    /// `singlyWith`, each request carrying no field for its key: one request per call, for a server that should
+    /// not see the keys. The key is still made, and still the element's on every attempt.
     let singly (client: Client) : BatchSender = singlyWith (fun _ -> []) client
+
+    /// A drain's calls as one request of the batching profile (specification section 11), through `client`: each
+    /// element carries its key, and the replies come back in the elements' order. A drain of one call is sent alone,
+    /// with its key in `Fuaran-Rpc-Idempotency-Key`; more than 32 travel as several batches; a server that serves no
+    /// batches is sent each call alone. This is the sender `Performer.optionsOver` chooses.
+    let batched (client: Client) : BatchSender = {
+        Send =
+            fun elements -> async {
+                let! replies =
+                    Client.sendBatch client [
+                        for element in elements ->
+                            {
+                                Method = element.Method
+                                Body = element.Body
+                                Key = Some element.Key
+                            }
+                            : BatchItem
+                    ]
+
+                return Ok replies
+            }
+    }

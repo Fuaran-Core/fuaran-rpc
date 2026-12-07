@@ -63,6 +63,31 @@ module MethodKind =
     let query (answers: Fuaran.MVU.Trust) (d: MethodDescriptor) : Fuaran.MVU.EffectKind =
         kind (queryId d) Fuaran.MVU.Shape.Stream answers d
 
+    /// What follows a job method's id to make the id of the kind its watch is decided under.
+    [<Literal>]
+    let WatchSuffix = "/watch"
+
+    /// The id of the kind a job's watch is decided under: `fuaran.rpc/<contract>.<method>/watch`.
+    let watchId (d: MethodDescriptor) : string = callId d + WatchSuffix
+
+    /// The kind of a method of shape `stream`: a resource, under the method's own id, that hands over each item.
+    let stream (answers: Fuaran.MVU.Trust) (d: MethodDescriptor) : Fuaran.MVU.EffectKind =
+        kind (callId d) Fuaran.MVU.Shape.Stream answers d
+
+    /// The kind of the start of a job, a call under the method's own id.
+    let job (answers: Fuaran.MVU.Trust) (d: MethodDescriptor) : Fuaran.MVU.EffectKind = call answers d
+
+    /// The kind of a job's watch: a resource keyed by the job's handle.
+    let watch (answers: Fuaran.MVU.Trust) (d: MethodDescriptor) : Fuaran.MVU.EffectKind =
+        kind (watchId d) Fuaran.MVU.Shape.Stream answers d
+
+/// What a stream or a job's watch hands the application: each item as it arrives, then, once, the outcome the stream
+/// ended in. A stream the model stopped listing hands over nothing more.
+[<RequireQualifiedAccess>]
+type StreamEvent<'Item> =
+    | Item of 'Item
+    | Ended of Result<unit, CallError>
+
 /// What the performer tells its host.
 type PerformerReport =
     /// A reply of a kind its method's kind does not list was not delivered: the method, and the reply's kind.
@@ -95,6 +120,11 @@ type PerformerOptions = {
     Enter: (unit -> unit) -> unit
     /// Where the performer's reports go.
     Report: PerformerReport -> unit
+    /// The client a job is started through and a stream's or a watch's request is made with.
+    Client: Client
+    /// The egress a stream's or a watch's body is read through as it arrives, or `None` when the host has none: a
+    /// stream or a watch then ends at once in a transport error.
+    Egress: StreamEgress option
 }
 
 /// One call waiting for its outcome. `read` turns the outcome into the delivery it makes and says whether the
@@ -196,7 +226,41 @@ type Performer(options: PerformerOptions) =
     let pending = ResizeArray<Slot>()
     let held = Queue<Slot>()
     let watches = ResizeArray<Watch>()
+    let starts = Queue<unit -> unit>()
     let mutable step = 0L
+
+    /// Follow a stream or a watch through the host's egress, handing each event to `emit` until it is stopped: the
+    /// resource it is, which stops it, abandoning the request in flight.
+    let follow
+        (run: StreamEgress -> StreamStop -> ('item -> unit) -> Async<Result<unit, CallError>>)
+        (toMsg: StreamEvent<'item> -> 'msg)
+        (emit: 'msg -> unit)
+        : IDisposable =
+        let stop = StreamStop()
+
+        let hand (event: StreamEvent<'item>) =
+            if not stop.IsStopped then
+                options.Enter(fun () -> emit (toMsg event))
+
+        match options.Egress with
+        | None -> hand (StreamEvent.Ended(Error(CallError.Transport("the host supplies no egress for a stream", None))))
+        | Some egress ->
+            Async.StartImmediate(
+                async {
+                    let! outcome = async {
+                        try
+                            return! run egress stop (StreamEvent.Item >> hand)
+                        with ex ->
+                            return Error(CallError.Transport(ex.Message, None))
+                    }
+
+                    hand (StreamEvent.Ended outcome)
+                }
+            )
+
+        { new IDisposable with
+            member _.Dispose() = stop.Stop()
+        }
 
     /// Deliver every held reply, in order. The first delivery outside a drain opens one; the runtime then finds
     /// its queue empty and calls `DrainEnded`, which delivers the rest into that same drain.
@@ -373,7 +437,13 @@ type Performer(options: PerformerOptions) =
     /// The interpreter's `DrainEnded`. While replies are held, the drain that their first delivery opened takes
     /// the rest; otherwise the drain's calls are sent.
     member _.DrainEnded() : unit =
-        if held.Count > 0 then release () else flush ()
+        if held.Count > 0 then
+            release ()
+        else
+            flush ()
+
+            while starts.Count > 0 do
+                starts.Dequeue () ()
 
     /// A call as a handled effect: its invocation, and a performance that joins the drain's batch. `reply` makes
     /// the contract's reply value of the outcome, `kindOf` names that value's kind, and `toMsg` is the application's
@@ -430,6 +500,62 @@ type Performer(options: PerformerOptions) =
                     }
         }
 
+    /// A call of a method of shape `stream` as a resource (specification section 12): while the model lists it, each
+    /// item is handed over as it arrives, then the outcome the stream ended in. When the model stops listing it, its
+    /// request is abandoned, and nothing more is handed over.
+    member _.Stream(call: Call<'Item>, toMsg: StreamEvent<'Item> -> 'msg) : Fuaran.MVU.Started<'msg> = {
+        Invocation = Delivery.invocation (MethodKind.callId call.Method) options.Origin call
+        Start = follow (fun egress stop deliver -> Client.stream egress options.Client call stop deliver) toMsg
+    }
+
+    /// The start of a job as a handled effect (specification section 13.1): the call is sent when the drain ends,
+    /// with an idempotency key of its own, and answered with the job as the server started it, its handle among it.
+    /// Keep the handle in the model: a watch is keyed by it, and a session restored from the model watches the job
+    /// again by it.
+    member _.StartJob(call: Call<'Result>, toMsg: Result<Job<'Result>, CallError> -> 'msg) : Fuaran.MVU.Handled<'msg> = {
+        Invocation = Delivery.invocation (MethodKind.callId call.Method) options.Origin call
+        Perform =
+            fun () ->
+                Fuaran.MVU.Performance.Reply(fun deliver ->
+                    starts.Enqueue(fun () ->
+                        step <- step + 1L
+                        let key = IdempotencyKey.make options.Session step 0
+
+                        Async.StartImmediate(
+                            async {
+                                let! outcome = async {
+                                    try
+                                        return! Client.startJob options.Client (Some key) call
+                                    with ex ->
+                                        return Error(CallError.Transport(ex.Message, None))
+                                }
+
+                                options.Enter(fun () -> deliver (toMsg outcome))
+                            }
+                        )))
+    }
+
+    /// A job's watch as a resource keyed by its handle (specification section 13.5): while the model lists it, the
+    /// job as it stands is handed over, then each change and its terminal state. `read` reads the job's result, as
+    /// the call that started it does. Stopping the watch abandons its request and never the job, which runs on under
+    /// its handle.
+    member _.Watch
+        (
+            d: MethodDescriptor,
+            read: string option -> Result<'Result, CallError>,
+            handle: string,
+            toMsg: StreamEvent<Job<'Result>> -> 'msg
+        ) : Fuaran.MVU.Started<'msg> =
+        {
+            Invocation = {
+                Kind = MethodKind.watchId d
+                Args = Job.writeHandle handle |> Result.toOption
+                Destination = Fuaran.MVU.Destination.Remote options.Origin
+            }
+            Start =
+                follow (fun egress stop deliver -> Client.watch egress options.Client d read handle stop deliver) toMsg
+        }
+
 /// What generated code calls, and how a host builds a performer's options.
 [<RequireQualifiedAccess>]
 module Performer =
@@ -454,6 +580,32 @@ module Performer =
         : Fuaran.MVU.Started<'msg> =
         performer.Query(call, reply, kindOf, toMsg)
 
+    /// `Performer.Stream`, curried.
+    let stream
+        (performer: Performer)
+        (call: Call<'Item>)
+        (toMsg: StreamEvent<'Item> -> 'msg)
+        : Fuaran.MVU.Started<'msg> =
+        performer.Stream(call, toMsg)
+
+    /// `Performer.StartJob`, curried.
+    let startJob
+        (performer: Performer)
+        (call: Call<'Result>)
+        (toMsg: Result<Job<'Result>, CallError> -> 'msg)
+        : Fuaran.MVU.Handled<'msg> =
+        performer.StartJob(call, toMsg)
+
+    /// `Performer.Watch`, curried.
+    let watch
+        (performer: Performer)
+        (d: MethodDescriptor)
+        (read: string option -> Result<'Result, CallError>)
+        (handle: string)
+        (toMsg: StreamEvent<Job<'Result>> -> 'msg)
+        : Fuaran.MVU.Started<'msg> =
+        performer.Watch(d, read, handle, toMsg)
+
     /// The origin of a URL: its scheme and authority, in lower case. A text with no scheme is its own origin.
     let originOf (url: string) : string =
         match url.IndexOf "://" with
@@ -469,9 +621,9 @@ module Performer =
 
             (url.Substring(0, at + 3) + rest.Substring(0, stop)).ToLowerInvariant()
 
-    /// Options over a client: each call sent singly through it, the origin of the client's base, a cache of its
-    /// own, no method opted out, answers entered at once and reports dropped. A host changes what it needs with a
-    /// record copy.
+    /// Options over a client: a drain's calls sent through it as one batch (`BatchSender.batched`), the origin of the
+    /// client's base, a cache of its own, no method opted out, answers entered at once and reports dropped. A host
+    /// changes what it needs with a record copy.
     let optionsOver
         (session: Session)
         (principal: unit -> string)
@@ -480,7 +632,7 @@ module Performer =
         : PerformerOptions =
         {
             Session = session
-            Sender = BatchSender.singly client
+            Sender = BatchSender.batched client
             Origin = originOf client.Base
             Principal = principal
             Clock = clock
@@ -488,4 +640,6 @@ module Performer =
             Unbatched = Set.empty
             Enter = fun run -> run ()
             Report = ignore
+            Client = client
+            Egress = None
         }

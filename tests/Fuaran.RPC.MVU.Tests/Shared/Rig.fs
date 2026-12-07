@@ -89,10 +89,35 @@ type Shelf() =
         with get () = onHand
         and set (value: int) = onHand <- value
 
-    member _.Answer(request: HttpRequest) : int * string =
+    member this.Answer(request: HttpRequest) : int * string =
         let body = defaultArg request.Body ""
 
         match request.Url.Substring(Base.Length + 1) with
+        | "$batch" ->
+            // Each call of the batch answered as it is answered alone, in the order of the calls.
+            match Batch.read body with
+            | Error refusal -> 400, envelope (CallError.Decode(DecodeSubject.Arguments, [ refusal ]))
+            | Ok calls ->
+                let replies =
+                    calls
+                    |> List.map (fun call ->
+                        let alone = {
+                            request with
+                                Url = Base + "/" + call.Method.Replace('.', '/')
+                                Body = Some(Fuaran.Core.Canonical.write Fuaran.Core.Rendering.CrossHost call.Arguments)
+                        }
+
+                        match this.Answer alone with
+                        | 200, text -> Ok(Some text)
+                        | 204, _ -> Ok None
+                        | _, text ->
+                            match Envelope.read text with
+                            | Ok e -> Error e
+                            | Error refusal -> failwithf "the shelf wrote an envelope it cannot read: %A" refusal)
+
+                match Batch.writeReplies replies with
+                | Ok text -> 200, text
+                | Error reason -> failwith reason
         | "Inventory/count" -> 200, "7"
         | "Inventory/find" -> 200, "[" + lineText "A-1" onHand + "]"
         | "Inventory/get" ->
@@ -249,6 +274,9 @@ type Setup = {
     Perform: Performer -> InventoryCall -> Handled<Msg>
     /// The calls `Init` emits.
     Boot: InventoryCall list
+    /// Whether the performer keeps the sender `Performer.optionsOver` chooses, which sends a drain's calls as one
+    /// batch. Otherwise each call is sent alone, with its key in a header field.
+    DefaultSender: bool
 }
 
 type Rig = {
@@ -279,6 +307,7 @@ let setup: Setup = {
     Options = id
     Perform = fun performer call -> InventoryEffects.perform performer Got call
     Boot = []
+    DefaultSender = false
 }
 
 let build (setup: Setup) : Rig =
@@ -296,10 +325,17 @@ let build (setup: Setup) : Rig =
             Retry = virtualHost ()
     }
 
+    let over =
+        Performer.optionsOver setup.Session (fun () -> who.Value) (fun () -> time.Value) client
+
     let chosen =
         {
-            Performer.optionsOver setup.Session (fun () -> who.Value) (fun () -> time.Value) client with
-                Sender = BatchSender.singlyWith (fun element -> [ KeyHeader, element.Key ]) client
+            over with
+                Sender =
+                    if setup.DefaultSender then
+                        over.Sender
+                    else
+                        BatchSender.singlyWith (fun element -> [ KeyHeader, element.Key ]) client
                 Report = reports.Add
                 Enter =
                     fun run ->

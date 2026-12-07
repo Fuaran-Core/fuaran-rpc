@@ -29,6 +29,7 @@
     <Compile Include="Shared/KeyTests.fs" />
     <Compile Include="Shared/PerformerTests.fs" />
     <Compile Include="Shared/OrderingTests.fs" />
+    <Compile Include="Shared/ProfileTests.fs" />
     <Compile Include="PackageTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
