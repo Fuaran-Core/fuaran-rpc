@@ -7,6 +7,9 @@
     <!-- The one version the Fuaran.Transport package is pinned at: one property for its producing repository. A public
          package on nuget.org, restored from there like every other. -->
     <FuaranTransportVersion>0.1.1</FuaranTransportVersion>
+    <!-- The one version the Fuaran.MVU package is pinned at: one property for its producing repository. A public
+         package on nuget.org. -->
+    <FuaranMvuVersion>0.2.0</FuaranMvuVersion>
   </PropertyGroup>
   <ItemGroup>
     <!-- The library references FSharp.Core and Fuaran.Core.* and nothing else (DECISIONS.md D1); a test pins the
@@ -27,6 +30,12 @@
     <!-- CLIENT-ONLY. The HTTP seam a call is sent through and the retry loop it is sent under. The runtime and the
          server core do not reference it. -->
     <PackageVersion Include="Fuaran.Transport" Version="$(FuaranTransportVersion)" />
+    <!-- MVU-ONLY. The runtime whose interpreter the generated effects are handed to: its kinds, its handled effects
+         and its started resources. Fuaran.RPC.MVU references it; the runtime, the client and the server core do not. -->
+    <PackageVersion Include="Fuaran.MVU" Version="$(FuaranMvuVersion)" />
+    <!-- MVU-ONLY. In Fuaran.MVU's closure, where it would resolve to the Core version Fuaran.MVU was built on; pinned
+         here so that closure holds one Fuaran.Core version. -->
+    <PackageVersion Include="Fuaran.Core.AiSurface" Version="$(FuaranCoreVersion)" />
     <!-- TEST-ONLY. Fable.Core for the Node runner's file access, at the version the Fuaran.Core.* packages require. -->
     <PackageVersion Include="Expecto" Version="10.2.3" />
     <PackageVersion Include="Fable.Core" Version="5.0.0" />

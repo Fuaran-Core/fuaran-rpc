@@ -33,6 +33,7 @@
     <Compile Include="Plan.fs" />
     <Compile Include="Text.fs" />
     <Compile Include="FSharpBinding.fs" />
+    <Compile Include="MvuEffects.fs" />
     <Compile Include="TypeScriptClient.fs" />
     <Compile Include="Evidence.fs" />
     <Compile Include="Generate.fs" />

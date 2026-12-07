@@ -4,6 +4,7 @@
     <Project Path="src/Fuaran.RPC.Generator/Fuaran.RPC.Generator.fsproj" />
     <Project Path="src/Fuaran.RPC.Client/Fuaran.RPC.Client.fsproj" />
     <Project Path="src/Fuaran.RPC.Server/Fuaran.RPC.Server.fsproj" />
+    <Project Path="src/Fuaran.RPC.MVU/Fuaran.RPC.MVU.fsproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Fuaran.RPC.Tests/Fuaran.RPC.Tests.fsproj" />
@@ -12,5 +13,7 @@
     <Project Path="tests/Fuaran.RPC.Generator.Tests/Node/Fuaran.RPC.Generator.Tests.Node.fsproj" />
     <Project Path="tests/Fuaran.RPC.Conformance.Tests/Fuaran.RPC.Conformance.Tests.fsproj" />
     <Project Path="tests/Fuaran.RPC.Conformance.Tests/Node/Fuaran.RPC.Conformance.Tests.Node.fsproj" />
+    <Project Path="tests/Fuaran.RPC.MVU.Tests/Fuaran.RPC.MVU.Tests.fsproj" />
+    <Project Path="tests/Fuaran.RPC.MVU.Tests/Node/Fuaran.RPC.MVU.Tests.Node.fsproj" />
   </Folder>
 </Solution>

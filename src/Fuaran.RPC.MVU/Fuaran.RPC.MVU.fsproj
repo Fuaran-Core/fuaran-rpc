@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Fuaran.RPC.MVU: a contract's calls as effects of a Fuaran.MVU application. The generator writes, per contract, a
+    call type, a reply type and the functions that hand them to this package's performer; the performer collects the
+    calls one drain emits, sends them through the sender it is built with, and delivers their replies in emission
+    order as one drain. It de-duplicates reads and never a write, answers a read from a cache held per identity while
+    the method's declared lifetime lasts, keeps a query fresh as a resource, and makes one idempotency key per call.
+    FSharp.Core, Fuaran.RPC, Fuaran.RPC.Client, Fuaran.MVU and Fuaran.Core.AiSurface only (DECISIONS.md D20).
+    Fable-clean: the source ships under fable/ in the package, and the gate runs its suite under Fable.
+-->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsPackable>true</IsPackable>
+    <PackageId>Fuaran.RPC.MVU</PackageId>
+    <Description>Fuaran.RPC.MVU: the calls of a Fuaran.RPC contract as effect values of a Fuaran.MVU application. A performer that takes its transport as a parameter, sends the calls of one drain together and delivers their replies in emission order as one drain; de-duplicates reads and never a write; answers a cached read per identity and keeps a query fresh as a resource; and makes one idempotency key per call. Used by the code the Fuaran.RPC generator writes. Fable-clean.</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageTags>fsharp;fable;fuaran;rpc;mvu;elm;effects;contract</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="Session.fs" />
+    <Compile Include="Batch.fs" />
+    <Compile Include="Cache.fs" />
+    <Compile Include="Performer.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Fuaran.RPC/Fuaran.RPC.fsproj" />
+    <ProjectReference Include="../Fuaran.RPC.Client/Fuaran.RPC.Client.fsproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="FSharp.Core" />
+    <PackageReference Include="Fuaran.MVU" />
+    <!-- Used by no source here. Fuaran.MVU 0.2.0 asks for Fuaran.Core.AiSurface at the Core version it was built on;
+         naming it at FuaranCoreVersion keeps this package's closure on one Fuaran.Core version (DECISIONS.md D20). -->
+    <PackageReference Include="Fuaran.Core.AiSurface" />
+  </ItemGroup>
+</Project>

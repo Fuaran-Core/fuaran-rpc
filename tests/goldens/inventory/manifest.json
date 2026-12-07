@@ -70,6 +70,12 @@
     },
     {
       "files": [
+        "Effects.fs"
+      ],
+      "name": "mvu-effects"
+    },
+    {
+      "files": [
         "codec.js",
         "codec.d.ts",
         "client.ts"

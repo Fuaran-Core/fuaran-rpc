@@ -17,6 +17,9 @@ type MethodPlan = {
     /// The name of the record whose one member `result` holds the method's result, `<Contract><Method>Result`, for
     /// a method that answers a value.
     ResultName: string option
+    /// The name of the method's case in its contract's call, reply and query types: the method's id with its first
+    /// letter in upper case, or `M` and the id when the id begins with an underscore.
+    CaseName: string
 }
 
 /// What one run of the generator works from: the document, read once, and every name the generator declares.
@@ -34,6 +37,11 @@ module Plan =
 
     /// The modules the generator writes into the namespace beside one module a contract.
     let reservedModules = [ "Types"; "Codec"; "Declaration" ]
+
+    /// What follows a contract's name in the names of its call type, its reply type and its query type, and of the
+    /// module that hands them to an interpreter: for `Inventory`, `InventoryCall`, `InventoryReply`, `InventoryQuery`
+    /// and `InventoryEffects`.
+    let effectSuffixes = [ "Call"; "Reply"; "Query"; "Effects" ]
 
     let private isIdentifier (s: string) : bool =
         s <> ""
@@ -87,6 +95,11 @@ module Plan =
                 else
                     Some(stem + "Arguments")
             ResultName = d.Method.Result |> Option.map (fun _ -> stem + "Result")
+            CaseName =
+                if d.Method.Id.StartsWith "_" then
+                    "M" + d.Method.Id
+                else
+                    capitalised d.Method.Id
         }
 
     /// The first name the generator would declare twice, with what already holds it.
@@ -125,9 +138,29 @@ module Plan =
                     |> List.tryFind (fun (other, by) -> other = name && by <> method)
                     |> Option.map (fun (_, by) -> name, $"the method '{by}'"))
 
+        // A contract's effect types stand in the namespace beside the contracts' modules.
+        let effects =
+            idl.Contracts
+            |> List.tryPick (fun c ->
+                effectSuffixes
+                |> List.map (fun suffix -> c.Name + suffix)
+                |> List.tryFind (fun name -> idl.Contracts |> List.exists (fun other -> other.Name = name))
+                |> Option.map (fun name -> name, $"the contract '{name}'"))
+
+        // Two methods of one contract whose ids differ only in the case of the first letter would share a case.
+        let cases =
+            methods
+            |> List.tryPick (fun m ->
+                methods
+                |> List.tryFind (fun other ->
+                    other.Descriptor.Contract = m.Descriptor.Contract
+                    && other.CaseName = m.CaseName
+                    && other.Descriptor.Method.Id <> m.Descriptor.Method.Id)
+                |> Option.map (fun other -> m.CaseName, $"the method '{MethodDescriptor.name other.Descriptor}'"))
+
         match contracts with
         | first :: _ -> Some first
-        | [] -> clash
+        | [] -> clash |> Option.orElse effects |> Option.orElse cases
 
     /// Read a contract document and plan its generation into `ns`.
     let make (ns: string) (text: string) : Result<Plan, Refusal> =

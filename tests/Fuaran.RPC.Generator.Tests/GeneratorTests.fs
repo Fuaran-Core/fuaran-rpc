@@ -383,6 +383,106 @@ let cases: Case list = [
         expect "the F# server has a slot for get" (fsharp.Contains "        get: 'Context")
         expect "the TypeScript client has a call for get" (typescript.Contains "  get: (")
 
+    case "a contract's calls are written as effects: its call, reply and query types and the interpreter's lines"
+    <| fun expect ->
+        let generated = files sample.Value
+        let effects = generated.["Effects.fs"]
+
+        for declared in
+            [
+                "type InventoryCall ="
+                "type InventoryReply ="
+                "type InventoryQuery ="
+                "module InventoryEffects ="
+                "    let replyKind (reply: InventoryReply) : string ="
+                "    let error (reply: InventoryReply) : CallError option ="
+                "    let kinds (answers: Fuaran.MVU.Trust) : Fuaran.MVU.EffectKind list = ["
+                "    let perform"
+                "    let start"
+            ] do
+            expect $"Effects.fs does not hold: {declared}" (effects.Contains declared)
+
+        // A method of shape stream or job is no call, so it has no case; and only a method that declares a cache
+        // lifetime is a query.
+        for id in [ "Watch"; "Export" ] do
+            expect $"Effects.fs has a case for {id}" (not (effects.Contains $"    | {id}"))
+
+        let queries =
+            let from = effects.IndexOf("type InventoryQuery =", StringComparison.Ordinal)
+            effects.Substring(from, effects.IndexOf("module InventoryEffects =", StringComparison.Ordinal) - from)
+
+        expect
+            "the query type has no case for get"
+            (queries.Contains "    | Get of arguments: Types.InventoryGetArguments")
+
+        for id in [ "Count"; "Find"; "Put"; "Reserve" ] do
+            expect $"the query type has a case for {id}" (not (queries.Contains $"    | {id}"))
+
+        let projection =
+            items (memberOf "projections" (readJson generated.[Generate.ManifestName]))
+            |> List.filter (fun p -> memberOf "name" p = JStr "mvu-effects")
+            |> List.map (fun p -> strings (memberOf "files" p))
+
+        equal expect "the files of the projection mvu-effects" [ [ "Effects.fs" ] ] projection
+
+    case "a contract with no cached method has no query type, and one with no call has no effects at all"
+    <| fun expect ->
+        let withMethod (method: string) =
+            """{"version":1,"contracts":[{"name":"Clock","methods":["""
+            + method
+            + """]}],"enums":[],"records":[],"unions":[],"kinds":[],"nodeFields":[],"defaults":[],"harden":{"gatedKind":"","placeholderField":"","placeholderKind":"","textLiteralCase":"","textLiteralField":"","transparentUnions":[],"valueLiteralCase":"","valueLiteralField":""}}"""
+
+        let tick (extra: string) =
+            """{"id":"tick","arguments":[],"result":{"$type":"nothing"},"effect":{"determinism":"clock","host":"writesHost"},"authority":["anyone"],"serves":[1]"""
+            + extra
+            + "}"
+
+        let names (text: string) =
+            match Generate.run "Tiny" text with
+            | Ok written -> written |> List.map (fun f -> f.Name, f.Text) |> Map.ofList
+            | Error refusal -> failwith $"refused: {Refusal.describe refusal}"
+
+        let called = names (withMethod (tick ""))
+        expect "Effects.fs is written for a contract with a call" (called.ContainsKey "Effects.fs")
+        expect "the call's case" (called.["Effects.fs"].Contains "    | Tick")
+        expect "a query type with no cached method" (not (called.["Effects.fs"].Contains "ClockQuery"))
+        expect "a line for queries with no cached method" (not (called.["Effects.fs"].Contains "let start"))
+
+        // An id that begins with an underscore cannot begin a case's name as it stands.
+        let underscored =
+            names (withMethod ((tick "").Replace("\"id\":\"tick\"", "\"id\":\"_tick\"")))
+
+        expect
+            "the case of a method whose id begins with an underscore"
+            (underscored.["Effects.fs"].Contains "    | M_tick")
+
+        let job = names (withMethod (tick ",\"shape\":\"job\""))
+        expect "Contract.fs is written for a contract with no call" (job.ContainsKey "Contract.fs")
+        expect "Effects.fs is written for a contract with no call" (not (job.ContainsKey "Effects.fs"))
+
+        // The names the effects add are refused where the document already has them: a second contract named as
+        // the first's reply type, and two methods whose cases would have one name.
+        let nameOf (text: string) =
+            match Generate.run "Tiny" text with
+            | Error refusal -> Refusal.name refusal
+            | Ok _ -> "generated"
+
+        let two = withMethod (tick "")
+
+        equal
+            expect
+            "a contract named as another's reply type"
+            "NameTaken"
+            (nameOf (
+                two.Replace("]}],\"enums\"", "]},{\"name\":\"ClockReply\",\"methods\":[" + tick "" + "]}],\"enums\"")
+            ))
+
+        equal
+            expect
+            "two methods whose cases would have one name"
+            "NameTaken"
+            (nameOf (withMethod (tick "" + "," + (tick "").Replace("\"id\":\"tick\"", "\"id\":\"Tick\""))))
+
     case "a contract with no declared type and no argument generates, and writes no types or codec"
     <| fun expect ->
         let tiny =

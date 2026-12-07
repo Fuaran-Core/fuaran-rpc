@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    The suite of Fuaran.RPC.MVU, on .NET: the generated effects of the sample contract (tests/goldens/inventory/,
+    compiled into this project as written) in a Fuaran.MVU application run by a real Fuaran.MVU runtime, over a
+    virtual transport that completes requests in whatever order a case chooses:
+      * the idempotency key, and that a reload reproduces none;
+      * a call as an effect value and its typed reply, the kinds, and the reply kind a method's kind lists;
+      * a drain's calls sent together and answered as one drain, which calls share an element, the cache held per
+        identity, a query kept fresh, and the calls sent again;
+      * the batcher's ordering property over seeded runs (Shared/OrderingTests.fs states its premise);
+      * the package as it ships, read from the nupkg file the gate's pack stage writes to artifacts/pack/.
+    Shared/ is host-neutral, and Node/ runs it under Fable too. Expecto; `pwsh ./run.ps1` packs, then runs it.
+-->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../Fuaran.RPC.Tests/Shared/Check.fs" Link="Harness/Check.fs" />
+    <Compile Include="../Fuaran.RPC.Tests/Packed.fs" Link="Harness/Packed.fs" />
+    <!-- The goldens: what the generator wrote for the sample contract, compiled as written. -->
+    <Compile Include="../goldens/inventory/Types.fs" Link="Generated/Types.fs" />
+    <Compile Include="../goldens/inventory/Codec.fs" Link="Generated/Codec.fs" />
+    <Compile Include="../goldens/inventory/Contract.fs" Link="Generated/Contract.fs" />
+    <Compile Include="../goldens/inventory/Effects.fs" Link="Generated/Effects.fs" />
+    <Compile Include="Shared/Rig.fs" />
+    <Compile Include="Shared/KeyTests.fs" />
+    <Compile Include="Shared/PerformerTests.fs" />
+    <Compile Include="Shared/OrderingTests.fs" />
+    <Compile Include="PackageTests.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Fuaran.RPC.MVU/Fuaran.RPC.MVU.fsproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="FSharp.Core" />
+    <PackageReference Include="Expecto" />
+  </ItemGroup>
+</Project>

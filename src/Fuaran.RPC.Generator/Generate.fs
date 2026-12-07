@@ -27,6 +27,10 @@ module Generate =
             Files = FSharpBinding.files
         }
         {
+            Name = "mvu-effects"
+            Files = MvuEffects.files
+        }
+        {
             Name = "typescript-client"
             Files = TypeScriptClient.files
         }

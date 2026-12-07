@@ -161,7 +161,7 @@ module internal FSharpBinding =
 
     /// The host types of a method's arguments and of its result: the record's name or `unit`, and the result's
     /// type or `unit`.
-    let private signature (m: MethodPlan) : Result<string * string, Refusal> =
+    let signature (m: MethodPlan) : Result<string * string, Refusal> =
         let arguments =
             match m.ArgumentsName with
             | Some name -> "Types." + name
@@ -190,7 +190,7 @@ module internal FSharpBinding =
                 | None -> Error(unsupported "the result" t)
 
     /// A text inside an XML documentation comment.
-    let private xml (s: string) : string =
+    let xml (s: string) : string =
         s.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;")
 
     /// A text as an F# string literal.
@@ -198,7 +198,7 @@ module internal FSharpBinding =
         "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\""
 
     /// The documentation of a method: its name and shape with its description, then what it declares.
-    let private methodDoc (indent: string) (m: MethodPlan) : string list =
+    let methodDoc (indent: string) (m: MethodPlan) : string list =
         let d = m.Descriptor
 
         let said =
@@ -211,7 +211,7 @@ module internal FSharpBinding =
             $"{indent}/// {xml (Text.declares d.Method)}"
         ]
 
-    let private isCall (m: MethodPlan) : bool =
+    let isCall (m: MethodPlan) : bool =
         m.Descriptor.Method.Shape = MethodShape.Call
 
     /// The declarations a vocabulary holds beside its kinds.
