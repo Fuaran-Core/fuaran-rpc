@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Fuaran.RPC: the contract runtime. The one error a call ends in (CallError) and the error envelope that carries it;
+    the request and the reply of the core profile, read and written at a method's declared types; version negotiation;
+    and the contract document a host reads at run time, with its identity and its method descriptors. Pure types and
+    codecs over Fuaran.Core.Wire and Fuaran.Core.Idl: FSharp.Core and Fuaran.Core.* only (DECISIONS.md D1). Fable-clean:
+    the source ships under fable/ in the package (Directory.Build.props), and the gate runs the suite under Fable.
+-->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsPackable>true</IsPackable>
+    <PackageId>Fuaran.RPC</PackageId>
+    <Description>Fuaran.RPC: the contract runtime of the Fuaran.RPC invocation protocol. CallError, the one error a call ends in, with its seven cases and the error envelope that carries it; the request and the reply of the core profile, read and written at a method's declared types; version negotiation; and the contract document a host reads at run time, with its identity and a descriptor per method. Pure types and codecs over Fuaran.Core.Wire and Fuaran.Core.Idl; Fable-clean.</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageTags>fsharp;fable;fuaran;rpc;contract;json</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="CallError.fs" />
+    <Compile Include="Envelope.fs" />
+    <Compile Include="Negotiation.fs" />
+    <Compile Include="ContractDocument.fs" />
+    <Compile Include="Documents.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="FSharp.Core" />
+    <PackageReference Include="Fuaran.Core.Text" />
+    <PackageReference Include="Fuaran.Core.Wire" />
+    <PackageReference Include="Fuaran.Core.Idl" />
+  </ItemGroup>
+</Project>

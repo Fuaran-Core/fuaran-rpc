@@ -1,0 +1,23 @@
+<Project>
+  <PropertyGroup>
+    <!-- The one version every Fuaran.Core.* package is pinned at: one property for the one producing repository, so the
+         pins cannot drift apart. Public packages on nuget.org; the restore path is declared public in
+         Directory.Build.props. -->
+    <FuaranCoreVersion>0.47.1</FuaranCoreVersion>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- The library references FSharp.Core and Fuaran.Core.* and nothing else (DECISIONS.md D1); a test pins the
+         package's dependency set. FSharp.Core at the version the Fuaran.Core.* packages require. -->
+    <PackageVersion Include="FSharp.Core" Version="10.1.300" />
+    <!-- The value model, the reader, the decode layer and the canonical writer. -->
+    <PackageVersion Include="Fuaran.Core.Wire" Version="$(FuaranCoreVersion)" />
+    <!-- The contract document: the interface-definition model, its artifact codec, the typed decoder and encoder, and
+         the contract well-formedness check. -->
+    <PackageVersion Include="Fuaran.Core.Idl" Version="$(FuaranCoreVersion)" />
+    <!-- SHA-256, for a contract document's identity. -->
+    <PackageVersion Include="Fuaran.Core.Text" Version="$(FuaranCoreVersion)" />
+    <!-- TEST-ONLY. Fable.Core for the Node runner's file access, at the version the Fuaran.Core.* packages require. -->
+    <PackageVersion Include="Expecto" Version="10.2.3" />
+    <PackageVersion Include="Fable.Core" Version="5.0.0" />
+  </ItemGroup>
+</Project>
