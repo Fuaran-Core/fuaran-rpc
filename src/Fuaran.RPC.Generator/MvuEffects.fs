@@ -208,10 +208,6 @@ module internal MvuEffects =
             ]
             @ cases
 
-        let built' (union: string) (m: MethodPlan) (arguments: string) =
-            let case, call = built union m arguments
-            case, call
-
         let profileLines =
             (if List.isEmpty streams then
                  []
@@ -227,7 +223,7 @@ module internal MvuEffects =
                      [
                          "        match stream with"
                          for m, arguments, _ in streams do
-                             let case, call = built' (c + "Stream") m arguments
+                             let case, call = built (c + "Stream") m arguments
                              case
 
                              $"            Fuaran.RPC.MVU.Performer.stream performer ({call}) ({c}StreamEvent.{m.CaseName} >> toMsg)"
@@ -246,7 +242,7 @@ module internal MvuEffects =
                        [
                            "        match job with"
                            for m, arguments, _ in jobs do
-                               let case, call = built' (c + "Job") m arguments
+                               let case, call = built (c + "Job") m arguments
                                case
 
                                $"            Fuaran.RPC.MVU.Performer.startJob performer ({call}) ({c}Started.{m.CaseName} >> toMsg)"
