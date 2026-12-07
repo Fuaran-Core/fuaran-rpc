@@ -278,3 +278,126 @@ whose behaviour changes, fails the gate even when its bytes are what the generat
 Considered: generating into a temporary directory in the gate and compiling that. Rejected: a second copy can pass
 while the committed one is stale, and a reviewer of a generator change would not see what it does to generated code.
 The goldens are the review surface, and are excluded from formatting because their bytes are the generator's.
+
+## D14 — The client and the server core are two packages beside the runtime, each with a dependency set a test pins (2026-12-07, fuaran-core#773)
+
+**Decided.** `Fuaran.RPC.Client` is the send path of a call and `Fuaran.RPC.Server` the server core, each its own
+package at the repository's one version, both in the namespace `Fuaran.RPC` so that code written against the generated
+files reaches them with the `open` it already has. Their dependencies:
+
+- `Fuaran.RPC.Server`: FSharp.Core and `Fuaran.RPC`, and nothing else. A host brings its own web framework; the
+  server core reaches none.
+- `Fuaran.RPC.Client`: FSharp.Core, `Fuaran.RPC` and `Fuaran.Transport`, pinned by one `FuaranTransportVersion` and
+  restored from nuget.org. The transport is where an HTTP call, its retry loop and its classification of a failure
+  already live; the client adds the binding's rules on top and owns no second loop.
+
+A test reads each packed nuspec and fails when the set is not exactly these, and when the version of `Fuaran.RPC` it
+depends on is not the repository's own.
+
+**Both are Fable-clean, and the server core deliberately so.** Each ships its source under `fable/`, and the gate
+transpiles the conformance suite, which reaches both by project reference, and runs it under Node, the corpus
+included. For the client this is the transport's own posture. For the server core it is a choice: a host running on
+JavaScript (a Node service, a worker) can serve a contract with the same core, checked by the same corpus. It costs
+one thing: the core reads the body's bytes as UTF-8 with a decoder of its own (`Utf8.decode`, strict: an overlong
+form, a surrogate, a code point past U+10FFFF, a stray continuation byte and a truncated sequence are refused, and a
+byte order mark is kept as the character it is), because the platform's decoders differ between .NET and JavaScript
+in what they replace and what they refuse.
+
+Considered: one package holding both. Rejected: a caller would take a server it never runs, and the client's
+dependency on the transport would reach every server.
+
+## D15 — The server core is a function from a request to a reply, with a declared seam for what the host decides (2026-12-07, fuaran-core#773)
+
+**Decided.** `Server.serve host table principal request` answers a `ServerReply`. The request is data: the HTTP
+method, the route below the base the methods are mounted at, the header fields with the white space around each value
+removed, and the body's bytes. The reply is data: a status, header fields and a body. The host's HTTP adapter makes
+one from its framework's request and writes the other back; nothing in the core knows a framework.
+
+**The seam is a record, `ServerHost<'Principal, 'Context>`**: the largest body the host reads (`MaxBodyBytes`), and
+`Admit`, which is handed the principal and the call as the core has read it (the method's descriptor, the version it
+is read under, the arguments at their declared types) and answers the context the method runs under, or the error
+that ends the call. Authority, policy, approval and rate limits are judged there, by the host, from what the method
+declares (section 3.3). Who the principal is, the host establishes from its credentials before it serves, so it is an
+argument of `serve` and not something the core reads from the request.
+
+**The checks of section 5.6 run in its order, and the first that fails is the answer**: the route, the HTTP method
+(405 with `Allow: POST`), `Content-Type` (415: `application/json`, with `charset=utf-8` and no other parameter), the
+`Accept` field when present (406 unless a range of weight above zero admits `application/json`), the schema version
+(by `Negotiation.serve`), the body's size (413, `LimitExceeded` at the empty path), the body as UTF-8 and as the
+method's arguments, then the admission and the method. Every reply carries `Cache-Control: no-store`; a reply with a
+body says it is `application/json`; a rate-limited rejection carries `Retry-After` (section 6.8). The core does not
+trim a header value: removing the white space HTTP allows around a field value is the adapter's, and a value the core
+is handed with white space in it is read as written.
+
+**Registration refuses what a table may not hold, by name, and registers nothing unless it registers everything**:
+a method that declares no authority (`NoAuthority`, as D10 refuses it at generation), a method whose shape is not
+`call` (`NotACall`), and a second entry for a route the table holds (`Duplicate`). A table built by hand is held to
+the same rule as one built from generated entries. **A route the table does not hold is answered `refused`, reason
+`unknownMethod`, naming the route**: there is no fallthrough to a default handler, and a route is compared exactly,
+case and trailing solidus included (section 5.1).
+
+## D16 — What the host's own code does wrong is answered as the host's failure, without its text (2026-12-07, fuaran-core#773)
+
+**Decided.** Four things end a call `rejected`, category `system`, status 500: an exception raised by the host's
+admission or method, answered "the host failed" and never with the exception's text, which may hold what the caller
+must not see; a method whose answer does not match its declaration (a body for a method that answers nothing, none for
+one that answers a value); a method that ends in `decode` with subject `reply`, which only a caller constructs, so a
+server that answers it is passing on a failure of something it called; and an envelope that has no canonical text (a
+message holding an unpaired surrogate), sent instead as a `system` rejection with no message.
+
+Considered: sending a host's `decode`/`reply` as written, with a status of 502. Rejected: section 6.3 gives that case
+to the caller, and a caller reading it from a server would take the server's dependency's failure for its own reply
+failing to read. Flagged for review all the same: a host that wants to say "something I called answered badly" has
+`transport` for it, and the generated server record could say so in its documentation.
+
+## D17 — The client takes its transport as a value, resends once on versionUnsupported, and retries only an unknown outcome of an idempotent method (2026-12-07, fuaran-core#773)
+
+**Decided.** A `Client` is a value the caller builds and passes to every `Client.send`: the base its methods are
+mounted at, the `IHttpTransport` it sends through, the caller's own header fields, the retry loop's host (clock,
+sleep, jitter and cancellation), the retry policy and a deadline. The client keeps nothing between calls.
+
+**Versions (section 7.4).** The caller speaks, for a method, every version the declaration it was generated from
+serves, and sends the highest. After `versionUnsupported` it sends the call once more under `Negotiation.choose` of
+what it speaks and what the server served, when that is a version it has not sent; the answer to that second request
+is the outcome, whatever it is. There is never a third request: a server that answers `versionUnsupported` twice is
+not negotiating, and a client that kept going would loop between two servers behind one route.
+
+**Retries (section 5.7).** An attempt is retried only when its outcome is unknown, that is `transport` or `cancelled`
+by the server, and the transport's own classification finds the failure retry-worthy (no response, a 429 or a 5xx),
+and only for a method declared `idempotent`: every other method is sent once. A known outcome is never retried,
+whatever the method declares: a `rejected` with category `rateLimit` is answered to the caller, who reads
+`retryAfterSeconds` from it and decides. The client runs the transport's `RetryLoop` with that rule as the attempt's
+classification, so the policy, the backoff, the deadline and cancellation are the transport's, unchanged. When the
+loop stops short, the caller's cancellation is `cancelled`, a reply that arrived is read as any reply is, and no reply
+is `transport` with no status.
+
+**Reading a reply (section 5.7, steps 2 to 4).** 200 and 204 are the call's reader's, which knows what each means for
+its method. Any other status is read as an envelope; a body that is not one is `transport` with the reply's status,
+never the read's refusal.
+
+**Not in this version:** an idempotency key on a retried request (the transport can send one; which value a call uses,
+and whether the server must honour it, is not in the core profile), batching, and the streaming and job shapes. Each
+attaches to `Client.send` and to the seam of D7 without changing what is here.
+
+## D18 — One corpus harness certifies the runtime, the client and the server core, through a subject per role (2026-12-07, fuaran-core#773)
+
+**Decided.** The harness of D3 now runs a `Subject`: a record of the directions a role performs on the wire, each
+optional (write a request, read a request, write a reply, read a reply, write an envelope, read an envelope, state a
+version, choose a version). A vector runs when the subject performs a direction its family and kind need, and the
+count of vectors run is held to the manifest's for the role, so a subject that lacks a direction fails the count; an
+absent corpus fails as it always did. The runtime is one subject in both roles. The client is the caller's subject,
+framing with `Client.request` and reading with `Client.read`; the server core is the server's, reading a request and
+writing a reply and an envelope through `Server.serve` and `Server.errorReply`. A test shows each guard failing: a
+subject with a direction removed fails the count, and a host with no corpus fails.
+
+Then the two are run against each other: every generated call of the sample contract (D13) sent by `Client.send`
+through a transport that hands the request to `Server.serve` over the generated entries, in process; and every
+request vector the client writes, read back by the server core to the same arguments.
+
+## D19 — A contract document's declaration is the one its canonical text reads to; D6 amended (2026-12-07, fuaran-core#773)
+
+**Decided.** `ContractDocument.read` computes the canonical text and then reads the declaration from that text, not
+from the text it was given. Two spellings of one document, which D6 already gave one identity, now also give equal
+declarations and equal descriptors, with every set (a method's authority, its served versions) in canonical order. A
+host comparing descriptors, or a table keyed by them, could otherwise tell two spellings of one contract apart. D6
+otherwise stands.

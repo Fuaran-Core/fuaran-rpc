@@ -77,6 +77,40 @@ method whose own answer is "a value, or my own error" answers `CallError.Decline
   specification in what it reads: a member a result's type does not declare is ignored where section 3.5 refuses it,
   and `JSON.parse` reads a repeated member and an integer past 2^53. The generated file says so where it happens.
 
+**`Fuaran.RPC.Client`** sends a call. A caller builds a `Client` over the transport it supplies (an
+`IHttpTransport` from `Fuaran.Transport`) and passes it to every send; the client keeps nothing between calls:
+
+```fsharp
+open Fuaran.RPC
+open Fuaran.Transport
+
+let client = Client.create "https://shop.example/rpc" (HttpTransport.ofSend mySend)
+let! outcome = Client.send client (Shop.Contracts.Catalogue.Calls.get { Id = "i-1" })   // Result<Item, CallError>
+```
+
+It sends the call under the highest schema version the method serves and, after `versionUnsupported`, once more
+under the version negotiation chooses, never a third time. It sends a call again on an unknown outcome (no reply,
+`transport`, or `cancelled` by the server) only for a method declared `idempotent`, under the transport's retry
+policy, backoff and deadline; any other method is sent once, and a known outcome is never retried.
+
+**`Fuaran.RPC.Server`** is the server core, with no web framework in it. A table is built from dispatch entries,
+and refuses a method that declares no authority, a method that is not a call and a duplicate route; `Server.serve`
+takes a request as data and answers a reply as data, running the specification's checks in their order (the route,
+the HTTP method, the media types, the schema version, the body's size, the arguments, then the host's admission and
+the method). A route the table does not hold is refused by name. What the core does not decide, the host supplies
+through `ServerHost`: the largest body it reads, and the admission of each call, where the authority the method
+declares, policy and rate limits are judged:
+
+```fsharp
+let table = Server.register (Shop.Contracts.Catalogue.entries implementation) |> Result.defaultWith (failwithf "%A")
+let host = { MaxBodyBytes = Some 65536; Admit = fun principal admission -> admit principal admission }
+let! reply = Server.serve host table principal { Method = "POST"; Route = route; Headers = headers; Body = bytes }
+```
+
+The host's HTTP adapter turns its framework's request into a `ServerRequest` (the route below where the methods are
+mounted, header values with the white space around them removed) and writes the `ServerReply` back. Both packages
+run on .NET and under Fable.
+
 ### The goldens
 
 `tests/goldens/inventory.contract.json` is a small contract with a call, a stream and a job, a read policy, an
@@ -91,10 +125,12 @@ dotnet run --project src/Fuaran.RPC.Generator -- generate --contract tests/golde
 
 ## Building and testing
 
-`pwsh ./run.ps1` runs every check, in eight stages: tool restore, the publication-boundary sweep, the corpus, a
-Fantomas check, the build, the package and its suite on .NET, the suite under Fable on Node, and the generator (the
+`pwsh ./run.ps1` runs every check, in nine stages: tool restore, the publication-boundary sweep, the corpus, a
+Fantomas check, the build, the package and its suite on .NET, the suite under Fable on Node, the generator (the
 goldens held to a fresh generation, the tool packed, its suite on .NET, the golden F# under Fable, and the golden
-TypeScript client type-checked and run). It needs PowerShell 7, git, the .NET SDK `global.json` pins, Node 22 or
+TypeScript client type-checked and run), and the conformance stage (the client and the server core packed, each run
+against every corpus vector of its role, each on its own, and the two against each other in process, on .NET and
+under Fable). It needs PowerShell 7, git, the .NET SDK `global.json` pins, Node 22 or
 later with npm, and a checkout of the specification at the commit `Directory.Build.props` pins in
 `<FuaranRpcSpecificationCommit>`:
 
@@ -103,8 +139,9 @@ git clone https://github.com/Fuaran-Core/fuaran-rpc-specification ../Fuaran-RPC-
 git -C ../Fuaran-RPC-Specification checkout <the pinned commit>
 ```
 
-or anywhere else, named by the `FUARAN_RPC_SPEC` variable. The suite runs every vector of the core profile for the
-caller and the server roles, and fails when the corpus is absent: it never skips. The generator stage installs one
+or anywhere else, named by the `FUARAN_RPC_SPEC` variable. The suites run every vector of the core profile for the
+caller and the server roles, through the runtime and through the client and the server core, and fail when the corpus
+is absent: they never skip. The generator stage installs one
 npm package, the TypeScript compiler, at the version and integrity hash
 `tests/Fuaran.RPC.Generator.Tests/ts/package-lock.json` records; that install is the stage's only use of the network.
 
