@@ -12,21 +12,6 @@ open Fuaran.RPC
 open Fuaran.RPC.Tests.Check
 open Sample.Stock
 
-/// The answer of work that finishes without waiting, which is all a handler here does.
-let private now (work: Async<'T>) : 'T =
-    let answer = ref None
-
-    Async.StartImmediate(
-        async {
-            let! value = work
-            answer.Value <- Some value
-        }
-    )
-
-    match answer.Value with
-    | Some value -> value
-    | None -> failwith "the work did not finish at once"
-
 let private line: Types.StockLine = {
     Sku = "A-1"
     OnHand = 3

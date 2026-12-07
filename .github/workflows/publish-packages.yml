@@ -1,7 +1,8 @@
 name: Publish packages
 
 # Pushes this repository's packs to nuget.org, the public, no-auth-restore distribution channel: Fuaran.RPC, the
-# contract runtime, and Fuaran.RPC.Generator, the contract generator as a dotnet tool. Triggered by a tag push
+# contract runtime; Fuaran.RPC.Generator, the contract generator as a dotnet tool; Fuaran.RPC.Client, the send path
+# over Fuaran.Transport; and Fuaran.RPC.Server, the host-agnostic server core. Triggered by a tag push
 # matching `v*` (the "ship this release" gesture) or by workflow_dispatch. A workflow_dispatch run on a `v*` tag ref
 # re-runs the publish for that tag; on a branch ref it is a rehearsal: it gates and packs, and publishes nothing, because
 # the login and push steps run only on a tag ref. Nothing here is reachable from an ordinary branch push: a push to a
@@ -80,7 +81,8 @@ jobs:
           if ($env:TAG -ne "v$version") { throw "the tag $($env:TAG) does not name Directory.Build.props's <Version> $version" }
 
       # The gate before the pack: the boundary sweep, the corpus (found beside this repository and held to the pin),
-      # format, build, the package and its suite on .NET, the suite under Fable, and the generator stage.
+      # format, build, the package and its suite on .NET, the suite under Fable, the generator stage, and the client and
+      # the server core's conformance stage.
       - name: Gate
         shell: pwsh
         run: ./run.ps1
@@ -90,6 +92,8 @@ jobs:
         run: |
           dotnet pack src/Fuaran.RPC/Fuaran.RPC.fsproj -c Release -o "$GITHUB_WORKSPACE/artifacts/release" --nologo
           dotnet pack src/Fuaran.RPC.Generator/Fuaran.RPC.Generator.fsproj -c Release -o "$GITHUB_WORKSPACE/artifacts/release" --nologo
+          dotnet pack src/Fuaran.RPC.Client/Fuaran.RPC.Client.fsproj -c Release -o "$GITHUB_WORKSPACE/artifacts/release" --nologo
+          dotnet pack src/Fuaran.RPC.Server/Fuaran.RPC.Server.fsproj -c Release -o "$GITHUB_WORKSPACE/artifacts/release" --nologo
 
       # Auth is Trusted Publishing (OIDC): a policy on nuget.org (repository owner / repository / this workflow's file
       # name / the package id) exchanges the job's OIDC token for a one-hour API key, with no long-lived key secret to
@@ -119,6 +123,8 @@ jobs:
             case "$(basename "$pkg")" in
               Fuaran.RPC.[0-9]*.nupkg) ;;
               Fuaran.RPC.Generator.[0-9]*.nupkg) ;;
+              Fuaran.RPC.Client.[0-9]*.nupkg) ;;
+              Fuaran.RPC.Server.[0-9]*.nupkg) ;;
               *)
                 echo "refusing to push unexpected package: $(basename "$pkg")" >&2
                 exit 1

@@ -4,6 +4,9 @@
          pins cannot drift apart. Public packages on nuget.org; the restore path is declared public in
          Directory.Build.props. -->
     <FuaranCoreVersion>0.47.1</FuaranCoreVersion>
+    <!-- The one version the Fuaran.Transport package is pinned at: one property for its producing repository. A public
+         package on nuget.org, restored from there like every other. -->
+    <FuaranTransportVersion>0.1.1</FuaranTransportVersion>
   </PropertyGroup>
   <ItemGroup>
     <!-- The library references FSharp.Core and Fuaran.Core.* and nothing else (DECISIONS.md D1); a test pins the
@@ -21,6 +24,9 @@
     <PackageVersion Include="Fuaran.Core.Idl.Codegen" Version="$(FuaranCoreVersion)" />
     <!-- SHA-256, for a contract document's identity. -->
     <PackageVersion Include="Fuaran.Core.Text" Version="$(FuaranCoreVersion)" />
+    <!-- CLIENT-ONLY. The HTTP seam a call is sent through and the retry loop it is sent under. The runtime and the
+         server core do not reference it. -->
+    <PackageVersion Include="Fuaran.Transport" Version="$(FuaranTransportVersion)" />
     <!-- TEST-ONLY. Fable.Core for the Node runner's file access, at the version the Fuaran.Core.* packages require. -->
     <PackageVersion Include="Expecto" Version="10.2.3" />
     <PackageVersion Include="Fable.Core" Version="5.0.0" />

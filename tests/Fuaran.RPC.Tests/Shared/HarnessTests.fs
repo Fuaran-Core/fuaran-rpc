@@ -38,7 +38,7 @@ let private failuresOf (host: Host) (id: string) : string list =
     | Error why -> [ why ]
     | Ok c ->
         match vectors c |> List.tryFind (fun v -> v.Id = id) with
-        | Some v -> (run c v).Failures
+        | Some v -> (run (runtime host) c v).Failures
         | None -> [ $"no vector {id}" ]
 
 let cases (host: Host) : Case list = [

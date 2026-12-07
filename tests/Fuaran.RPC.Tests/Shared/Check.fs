@@ -32,6 +32,22 @@ let case (name: string) (body: (string -> bool -> unit) -> unit) : Case = {
 let equal (expect: string -> bool -> unit) (what: string) (expected: 'T) (actual: 'T) : unit =
     expect (sprintf "%s: expected %A, got %A" what expected actual) (expected = actual)
 
+/// The answer of work that finishes without waiting, on either host: an async run at once on the current thread.
+/// Work that waits on anything fails the case rather than block it.
+let now (work: Async<'T>) : 'T =
+    let answer = ref None
+
+    Async.StartImmediate(
+        async {
+            let! value = work
+            answer.Value <- Some value
+        }
+    )
+
+    match answer.Value with
+    | Some value -> value
+    | None -> failwith "the work did not finish at once"
+
 /// Run every case, print one line each, and answer the number that failed.
 let runAll (label: string) (cases: Case list) : int =
     let mutable failed = 0

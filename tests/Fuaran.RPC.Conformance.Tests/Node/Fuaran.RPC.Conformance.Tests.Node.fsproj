@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The conformance suite under Fable: the shared cases over the client and the server core, which this project
+       reaches by project reference, so Fable compiles their sources, and the contract runtime's, under this project's
+       properties; the corpus read through Node's fs. `pwsh ./run.ps1`'s conformance stage transpiles it with the
+       repository's `fable` tool and runs Main.js under Node. Builds on .NET too, so the solution build type-checks
+       it. Never packed. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+    <!-- As the runtime's Node project says: Fuaran.Core.Idl 0.47.1's sources do not check under nullness, so this
+         project checks without it. The libraries' own builds keep nullness on (Directory.Build.props). -->
+    <Nullable>disable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../Fuaran.RPC.Tests/Shared/Check.fs" Link="Harness/Check.fs" />
+    <Compile Include="../../Fuaran.RPC.Tests/Shared/Notation.fs" Link="Harness/Notation.fs" />
+    <Compile Include="../../Fuaran.RPC.Tests/Shared/Corpus.fs" Link="Harness/Corpus.fs" />
+    <Compile Include="../../Fuaran.RPC.Tests/Node/NodeHost.fs" Link="Harness/NodeHost.fs" />
+    <Compile Include="../../goldens/inventory/Types.fs" Link="Generated/Types.fs" />
+    <Compile Include="../../goldens/inventory/Codec.fs" Link="Generated/Codec.fs" />
+    <Compile Include="../../goldens/inventory/Contract.fs" Link="Generated/Contract.fs" />
+    <Compile Include="../Shared/Subjects.fs" />
+    <Compile Include="../Shared/Stock.fs" />
+    <Compile Include="../Shared/ClientTests.fs" />
+    <Compile Include="../Shared/ServerTests.fs" />
+    <Compile Include="../Shared/EndToEndTests.fs" />
+    <Compile Include="Main.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../../src/Fuaran.RPC.Client/Fuaran.RPC.Client.fsproj" />
+    <ProjectReference Include="../../../src/Fuaran.RPC.Server/Fuaran.RPC.Server.fsproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="FSharp.Core" />
+    <PackageReference Include="Fable.Core" />
+  </ItemGroup>
+</Project>

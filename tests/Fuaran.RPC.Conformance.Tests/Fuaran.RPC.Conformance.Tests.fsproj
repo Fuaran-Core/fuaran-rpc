@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    The conformance suite of the client and the server core, on .NET:
+      * each against every core-profile vector its role runs, through the corpus harness the runtime's suite uses
+        (tests/Fuaran.RPC.Tests/Shared/), the count held to the manifest's and an absent corpus a failure;
+      * each on its own: the client over a scripted transport, the server core over the generated entries of the
+        sample contract (tests/goldens/inventory/, compiled into this project as written);
+      * the two against each other in process;
+      * the two packages as they ship, read from the nupkg files the gate's pack stage writes to artifacts/pack/.
+    Shared/ is host-neutral, and Node/ runs it under Fable too. Expecto; `pwsh ./run.ps1` packs, then runs it.
+-->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../Fuaran.RPC.Tests/Shared/Check.fs" Link="Harness/Check.fs" />
+    <Compile Include="../Fuaran.RPC.Tests/Shared/Notation.fs" Link="Harness/Notation.fs" />
+    <Compile Include="../Fuaran.RPC.Tests/Shared/Corpus.fs" Link="Harness/Corpus.fs" />
+    <Compile Include="../Fuaran.RPC.Tests/Host.fs" Link="Harness/Host.fs" />
+    <Compile Include="../Fuaran.RPC.Tests/Packed.fs" Link="Harness/Packed.fs" />
+    <!-- The goldens: what the generator wrote for the sample contract, compiled as written. -->
+    <Compile Include="../goldens/inventory/Types.fs" Link="Generated/Types.fs" />
+    <Compile Include="../goldens/inventory/Codec.fs" Link="Generated/Codec.fs" />
+    <Compile Include="../goldens/inventory/Contract.fs" Link="Generated/Contract.fs" />
+    <Compile Include="Shared/Subjects.fs" />
+    <Compile Include="Shared/Stock.fs" />
+    <Compile Include="Shared/ClientTests.fs" />
+    <Compile Include="Shared/ServerTests.fs" />
+    <Compile Include="Shared/EndToEndTests.fs" />
+    <Compile Include="PackageTests.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Fuaran.RPC.Client/Fuaran.RPC.Client.fsproj" />
+    <ProjectReference Include="../../src/Fuaran.RPC.Server/Fuaran.RPC.Server.fsproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="FSharp.Core" />
+    <PackageReference Include="Expecto" />
+  </ItemGroup>
+</Project>

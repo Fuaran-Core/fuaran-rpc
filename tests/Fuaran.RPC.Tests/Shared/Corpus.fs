@@ -2,9 +2,11 @@
 // Copyright 2026 Diametrical Ltd
 
 /// The corpus harness (specification sections 8.4 to 8.6): read the manifest, run every core-profile vector whose
-/// roles include the role, by its kind, and fail when the number run is not the number the manifest lists. The host
-/// supplies only what differs between .NET and JavaScript: where the specification checkout is, reading a file's bytes,
-/// and reading bytes as UTF-8 that refuses a malformed sequence.
+/// roles include the role, by its kind, through a subject, and fail when the number run is not the number the manifest
+/// lists. A subject is what one role does on the wire (the runtime's codecs here; the client and the server core in the
+/// conformance suite, which compiles this file too). The host supplies only what differs between .NET and JavaScript:
+/// where the specification checkout is, reading a file's bytes, and reading bytes as UTF-8 that refuses a malformed
+/// sequence.
 module Fuaran.RPC.Tests.Corpus
 
 open Fuaran.Core
@@ -148,12 +150,64 @@ let forRole (c: Corpus) (role: string) : Vector list =
 let private bytesEqual (a: byte[]) (b: byte[]) =
     a.Length = b.Length && Array.forall2 (=) a b
 
+/// A request as a role puts it on the wire: the route after the base, the header fields and the body.
+type Sent = {
+    Route: string
+    Headers: (string * string) list
+    Body: string
+}
+
+/// What one role does on the wire, as one host performs it: each operation the harness runs a vector through. `None`
+/// is a direction the subject does not perform (section 8.6: a role runs at least the direction it performs, and a
+/// host that has both directions runs both). A vector no direction of the subject runs is not run, and the count then
+/// differs from the manifest's.
+type Subject = {
+    /// Write a request for these arguments, stated under this schema version (a caller).
+    WriteRequest: (MethodDescriptor -> int -> Arguments -> Result<Sent, string>) option
+    /// Read a request to this route, with these header fields and these body bytes (a server): the arguments, or the
+    /// refusal answered.
+    ReadRequest:
+        (MethodDescriptor -> string -> (string * string) list -> byte[] -> Result<Arguments, DecodeError>) option
+    /// Write a reply's body for this result (a server).
+    WriteReply: (MethodDescriptor -> IdlValue -> Result<string, string>) option
+    /// Read a 200 reply's body (a caller): the result, or the refusal.
+    ReadReply: (MethodDescriptor -> string -> Result<IdlValue, DecodeError>) option
+    /// Write an envelope (a server): its body and the status it is sent with, when it has one.
+    WriteError: (CallError -> Result<string * int option, string>) option
+    /// Read an error reply with this status and body (a caller): the envelope, or the refusal.
+    ReadError: (int -> string -> Result<CallError, DecodeError>) option
+    /// The version a `Fuaran-Rpc-Schema` field value states (a server).
+    StatedVersion: (string -> int option) option
+    /// The version a caller sends again, from what it speaks and what the envelope says is served (a caller).
+    Choose: (int list -> int list -> int option) option
+}
+
+/// The runtime as its own subject, in both roles: the codecs every host builds on, with both directions of each
+/// document.
+let runtime (host: Host) : Subject = {
+    WriteRequest =
+        Some(fun d schema arguments ->
+            Request.write d arguments
+            |> Result.map (fun body -> {
+                Route = MethodDescriptor.route d
+                Headers = [ "Content-Type", "application/json"; Negotiation.Header, string schema ]
+                Body = body
+            }))
+    ReadRequest = Some(fun d _ _ bytes -> decodeText host bytes |> Result.bind (Request.read d))
+    WriteReply = Some Reply.write
+    ReadReply = Some Reply.read
+    WriteError = Some(fun e -> Envelope.write e |> Result.map (fun body -> body, CallError.defaultStatus e))
+    ReadError = Some(fun _ text -> Envelope.read text)
+    StatedVersion = Some Negotiation.version
+    Choose = Some Negotiation.choose
+}
+
 /// The outcome of one vector: whether a rule of its kind ran, and what failed.
 type Ran = { Ran: bool; Failures: string list }
 
-/// Run one vector. `expect what holds` records a failure; a vector whose family and kind the harness has no rule for
-/// is not run, and the count then differs from the manifest's.
-let run (c: Corpus) (v: Vector) : Ran =
+/// Run one vector through a subject. `expect what holds` records a failure; a vector whose family and kind the subject
+/// performs no direction of is not run, and the count then differs from the manifest's.
+let run (subject: Subject) (c: Corpus) (v: Vector) : Ran =
     let failures = ResizeArray<string>()
 
     let expect (what: string) (holds: bool) =
@@ -218,18 +272,20 @@ let run (c: Corpus) (v: Vector) : Ran =
             failures.Add $"{what}: refused, {DecodeError.render e}"
             None
 
+    /// Text the subject is handed: the bytes as UTF-8, or the refusal of bytes that are not.
+    let withText (f: string -> Result<'T, DecodeError>) : Result<'T, DecodeError> =
+        decodeText host bytes |> Result.bind f
+
     let ran =
         try
             expect $"the file's digest is not the manifest's {v.Sha256}" (Hash.sha256HexOfBytes bytes = v.Sha256)
-
-            let body () = decodeText host bytes
 
             match v.Family, v.Kind with
             | "contract", ("hash" | "accept") ->
                 let identity = text "identity" entry
 
                 match
-                    body ()
+                    decodeText host bytes
                     |> Result.mapError DecodeError.render
                     |> Result.bind (fun t -> ContractDocument.read t |> Result.mapError string)
                 with
@@ -248,20 +304,18 @@ let run (c: Corpus) (v: Vector) : Ran =
 
                 let http = required "http" entry
                 let headers = required "headers" http
+                let route = text "route" http
+                let contentType = text "Content-Type" headers
+                let stated = text Negotiation.Header headers
 
                 let schema =
                     match required "schema" entry with
                     | JInt i -> i
                     | _ -> failwith "the manifest's 'schema' is not an integer"
 
-                equal expect "route" (text "route" http) (MethodDescriptor.route d)
-                equal expect "Content-Type" "application/json" (text "Content-Type" headers)
-
-                equal
-                    expect
-                    "the schema version the header states"
-                    (Some schema)
-                    (Negotiation.version (text Negotiation.Header headers))
+                equal expect "route" route (MethodDescriptor.route d)
+                equal expect "Content-Type" "application/json" contentType
+                equal expect "the schema version the header states" (Some schema) (Negotiation.version stated)
 
                 equal
                     expect
@@ -270,38 +324,66 @@ let run (c: Corpus) (v: Vector) : Ran =
                     (Negotiation.serve d.Method.Serves (Some schema))
 
                 let normal = normalArguments d
+                let fields = [ "Content-Type", contentType; Negotiation.Header, stated ]
+
+                /// What the subject sends, held to the vector: the route, the two fields and the body.
+                let sent (what: string) (expectedBody: byte[]) (s: Sent) =
+                    equal expect $"{what}: the route" route s.Route
+
+                    let field name =
+                        s.Headers
+                        |> List.filter (fun (n, _) ->
+                            System.String.Equals(n, name, System.StringComparison.OrdinalIgnoreCase))
+                        |> List.map snd
+
+                    equal expect $"{what}: Content-Type" [ contentType ] (field "Content-Type")
+                    equal expect $"{what}: {Negotiation.Header}" [ stated ] (field Negotiation.Header)
+                    sameText what s.Body expectedBody
+
+                let reencode (what: string) (back: Arguments) (expectedBody: byte[]) =
+                    subject.WriteRequest
+                    |> Option.iter (fun write -> ok what (write d schema back) |> Option.iter (sent what expectedBody))
+
+                let readBack () =
+                    subject.ReadRequest
+                    |> Option.map (fun readRequest -> readRequest d route fields bytes)
 
                 match v.Kind with
                 | "round-trip" ->
                     let expected = arguments d (required "value" entry)
 
-                    ok "encode the value" (Request.write d expected)
-                    |> Option.iter (fun w -> sameText "encode the value" w bytes)
+                    subject.WriteRequest
+                    |> Option.iter (fun write ->
+                        ok "encode the value" (write d schema expected)
+                        |> Option.iter (sent "encode the value" bytes))
 
-                    match read "decode the file" (body () |> Result.bind (Request.read d)) with
-                    | Some back ->
-                        equal expect "the decoded value" (normal expected) (normal back)
-
-                        ok "re-encode" (Request.write d back)
-                        |> Option.iter (fun w -> sameText "re-encode" w bytes)
+                    match readBack () with
+                    | Some outcome ->
+                        read "decode the file" outcome
+                        |> Option.iter (fun back ->
+                            equal expect "the decoded value" (normal expected) (normal back)
+                            reencode "re-encode" back bytes)
                     | None -> ()
 
-                    true
+                    subject.WriteRequest.IsSome || subject.ReadRequest.IsSome
                 | "accept" ->
                     let expected = arguments d (required "value" entry)
 
-                    match read "decode the file" (body () |> Result.bind (Request.read d)) with
-                    | Some back ->
-                        equal expect "the decoded value" (normal expected) (normal back)
+                    match readBack () with
+                    | Some outcome ->
+                        read "decode the file" outcome
+                        |> Option.iter (fun back ->
+                            equal expect "the decoded value" (normal expected) (normal back)
+                            reencode "re-encode" back (canonicalBytes ()))
 
-                        ok "re-encode" (Request.write d back)
-                        |> Option.iter (fun w -> sameText "re-encode" w (canonicalBytes ()))
-                    | None -> ()
-
-                    true
+                        true
+                    | None -> false
                 | "reject" ->
-                    refusal "decode the file" (body () |> Result.bind (Request.read d))
-                    true
+                    match readBack () with
+                    | Some outcome ->
+                        refusal "decode the file" outcome
+                        true
+                    | None -> false
                 | _ -> false
             | "reply", "round-trip" ->
                 let d = methodOf ()
@@ -311,64 +393,90 @@ let run (c: Corpus) (v: Vector) : Ran =
                     let idl = d.Document.Declaration
                     let expected = value idl t (required "value" entry)
 
-                    ok "encode the value" (Reply.write d expected)
-                    |> Option.iter (fun w -> sameText "encode the value" w bytes)
+                    subject.WriteReply
+                    |> Option.iter (fun write ->
+                        ok "encode the value" (write d expected)
+                        |> Option.iter (fun w -> sameText "encode the value" w bytes))
 
-                    match read "decode the file" (body () |> Result.bind (Reply.read d)) with
-                    | Some back ->
-                        equal expect "the decoded value" (normal idl t expected) (normal idl t back)
+                    subject.ReadReply
+                    |> Option.iter (fun readReply ->
+                        read "decode the file" (withText (readReply d))
+                        |> Option.iter (fun back ->
+                            equal expect "the decoded value" (normal idl t expected) (normal idl t back)
 
-                        ok "re-encode" (Reply.write d back)
-                        |> Option.iter (fun w -> sameText "re-encode" w bytes)
-                    | None -> ()
+                            subject.WriteReply
+                            |> Option.iter (fun write ->
+                                ok "re-encode" (write d back)
+                                |> Option.iter (fun w -> sameText "re-encode" w bytes))))
                 | None -> failures.Add $"{MethodDescriptor.name d} answers nothing, and a reply vector names it"
 
-                true
+                subject.WriteReply.IsSome || subject.ReadReply.IsSome
             | "error", _ ->
-                let status () =
+                let status =
                     match memberOf "status" entry with
-                    | Some(JInt s) ->
+                    | Some(JInt s) -> Some s
+                    | _ -> None
+
+                let defaultStatus () =
+                    status
+                    |> Option.iter (fun s ->
                         let expected = callError (required "value" entry)
-                        equal expect "the default status" (Some s) (CallError.defaultStatus expected)
-                    | _ -> ()
+                        equal expect "the default status" (Some s) (CallError.defaultStatus expected))
+
+                let write (what: string) (e: CallError) (expectedBody: byte[]) =
+                    subject.WriteError
+                    |> Option.iter (fun writeError ->
+                        ok what (writeError e)
+                        |> Option.iter (fun (body, sentWith) ->
+                            sameText what body expectedBody
+
+                            if status.IsSome then
+                                equal expect $"{what}: the status" status sentWith))
+
+                // A caller is handed the reply with the status a server sends the envelope with, or, for an envelope
+                // only a caller constructs and for bytes no server writes, with 500.
+                let readError () =
+                    subject.ReadError
+                    |> Option.map (fun readError -> withText (readError (defaultArg status 500)))
 
                 match v.Kind with
                 | "round-trip" ->
                     let expected = callError (required "value" entry)
+                    write "encode the value" expected bytes
 
-                    ok "encode the value" (Envelope.write expected)
-                    |> Option.iter (fun w -> sameText "encode the value" w bytes)
-
-                    match read "decode the file" (body () |> Result.bind Envelope.read) with
-                    | Some back ->
-                        equal expect "the decoded value" expected back
-
-                        ok "re-encode" (Envelope.write back)
-                        |> Option.iter (fun w -> sameText "re-encode" w bytes)
+                    match readError () with
+                    | Some outcome ->
+                        read "decode the file" outcome
+                        |> Option.iter (fun back ->
+                            equal expect "the decoded value" expected back
+                            write "re-encode" back bytes)
                     | None -> ()
 
-                    status ()
-                    true
+                    defaultStatus ()
+                    subject.WriteError.IsSome || subject.ReadError.IsSome
                 | "accept" ->
                     let expected = callError (required "value" entry)
 
-                    match read "decode the file" (body () |> Result.bind Envelope.read) with
-                    | Some back ->
-                        equal expect "the decoded value" expected back
+                    match readError () with
+                    | Some outcome ->
+                        read "decode the file" outcome
+                        |> Option.iter (fun back ->
+                            equal expect "the decoded value" expected back
+                            write "re-encode" back (canonicalBytes ()))
 
-                        ok "re-encode" (Envelope.write back)
-                        |> Option.iter (fun w -> sameText "re-encode" w (canonicalBytes ()))
-                    | None -> ()
-
-                    status ()
-                    true
+                        defaultStatus ()
+                        true
+                    | None -> false
                 | "reject" ->
-                    refusal "decode the file" (body () |> Result.bind Envelope.read)
-                    true
+                    match readError () with
+                    | Some outcome ->
+                        refusal "decode the file" outcome
+                        true
+                    | None -> false
                 | _ -> false
             | "negotiation", "table" ->
                 let cases =
-                    match body () |> Result.bind (Decoder.parse ReadOptions.strict) with
+                    match decodeText host bytes |> Result.bind (Decoder.parse ReadOptions.strict) with
                     | Ok(JArr cases) -> cases
                     | _ -> failwith "the table is not an array"
 
@@ -390,19 +498,15 @@ let run (c: Corpus) (v: Vector) : Ran =
                     | None -> None
                     | Some _ -> failwith $"a case's '{name}' is not an integer"
 
-                match v.Id with
-                | "negotiation/header" ->
+                match v.Id, subject.StatedVersion, subject.Choose with
+                | "negotiation/header", Some stated, _ ->
                     for case in cases do
                         let field = text "field" case
 
-                        equal
-                            expect
-                            $"the version field \"{field}\" states"
-                            (optionalInt "version" case)
-                            (Negotiation.version field)
+                        equal expect $"the version field \"{field}\" states" (optionalInt "version" case) (stated field)
 
                     true
-                | "negotiation/choose" ->
+                | "negotiation/choose", _, Some choose ->
                     for case in cases do
                         let spoken = ints (required "spoken" case)
                         let served = ints (required "served" case)
@@ -411,7 +515,7 @@ let run (c: Corpus) (v: Vector) : Ran =
                             expect
                             $"the version chosen from {spoken} and {served}"
                             (optionalInt "chosen" case)
-                            (Negotiation.choose spoken served)
+                            (choose spoken served)
 
                     true
                 | _ -> false
@@ -431,9 +535,9 @@ type Outcome = {
     Listed: int
 }
 
-/// Run every vector of the core profile whose roles include `role`.
-let runRole (c: Corpus) (role: string) : Outcome = {
-    Results = forRole c role |> List.map (fun v -> v.Id, run c v)
+/// Run every vector of the core profile whose roles include `role`, through a subject.
+let runRole (subject: Subject) (c: Corpus) (role: string) : Outcome = {
+    Results = forRole c role |> List.map (fun v -> v.Id, run subject c v)
     Listed = listed c role
 }
 
@@ -441,14 +545,15 @@ let runRole (c: Corpus) (role: string) : Outcome = {
 let ranCount (o: Outcome) : int =
     o.Results |> List.filter (fun (_, r) -> r.Ran) |> List.length
 
-/// The cases for both roles, from a host: one per vector a role runs, and one that holds the count to the manifest's
-/// and states the claim (section 8.7). With no corpus, one case, which fails and says where the corpus is looked for.
-let cases (host: Host) : Case list =
+/// The cases for each role a host claims, each run through that role's subject: one per vector the role runs, and one
+/// that holds the count to the manifest's and states the claim (section 8.7). With no corpus, one case, which fails
+/// and says where the corpus is looked for.
+let casesFor (host: Host) (roles: (string * Subject) list) : Case list =
     match load host with
     | Error why -> [ case "the corpus is present" (fun expect -> expect why false) ]
     | Ok c -> [
-        for role in [ "caller"; "server" ] do
-            let outcome = lazy (runRole c role)
+        for role, subject in roles do
+            let outcome = lazy (runRole subject c role)
 
             case $"{role}: every vector the manifest lists for the core profile ran"
             <| fun expect ->
@@ -467,9 +572,13 @@ let cases (host: Host) : Case list =
                 <| fun expect ->
                     match outcome.Force().Results |> List.tryFind (fun (id, _) -> id = v.Id) with
                     | Some(_, r) ->
-                        expect $"no rule of the harness runs a {v.Family} {v.Kind} vector" r.Ran
+                        expect $"no direction of the subject runs a {v.Family} {v.Kind} vector" r.Ran
 
                         for f in r.Failures do
                             expect f false
                     | None -> expect "the vector did not run" false
       ]
+
+/// The runtime's cases, in both roles.
+let cases (host: Host) : Case list =
+    casesFor host [ "caller", runtime host; "server", runtime host ]

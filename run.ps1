@@ -2,11 +2,12 @@
 <#
 .SYNOPSIS
     Check the Fuaran.RPC repository: tools, the publication boundary, the specification's corpus, formatting, build,
-    the package and its suite on .NET, the suite under Fable, and the contract generator.
+    the package and its suite on .NET, the suite under Fable, the contract generator, and the client and the server
+    core.
 
 .DESCRIPTION
     Drop into this directory and run one command: `pwsh ./run.ps1`. Needs PowerShell 7, git, the .NET SDK that
-    global.json pins, Node 22 or later with npm (for the Fable stage and the generator stage), and a checkout of the
+    global.json pins, Node 22 or later with npm (for the Fable, generator and conformance stages), and a checkout of the
     Fuaran.RPC specification
     (https://github.com/Fuaran-Core/fuaran-rpc-specification) at the commit Directory.Build.props pins: named by the
     FUARAN_RPC_SPEC variable, or cloned beside this repository at ../Fuaran-RPC-Specification. Stages, in order; the
@@ -39,6 +40,14 @@
                    shared cases and run under Node; and the golden TypeScript client type-checked by tsc, at the
                    version tests/Fuaran.RPC.Generator.Tests/ts/package-lock.json pins (installed by `npm ci`, the
                    stage's one use of the network), then run under Node against a fake HTTP function.
+      9. conformance the client (src/Fuaran.RPC.Client) and the server core (src/Fuaran.RPC.Server), packed to
+                   artifacts/pack/; then tests/Fuaran.RPC.Conformance.Tests: the client against every core-profile
+                   vector of the caller role and the server core against every one of the server role, each count
+                   held to the manifest's and an absent corpus a failure; each on its own (the client over a
+                   scripted transport, the server core over the generated entries of the sample contract); the two
+                   against each other in process; and the package cases, which read the two nupkg files just packed.
+                   Then the same shared cases transpiled by Fable, with both packages compiled from their sources,
+                   and run under Node.
 
     Every stage seeds $global:LASTEXITCODE before it runs, so a stage that is skipped, or that runs no native command,
     cannot inherit another stage's verdict. A skipped stage reports SKIPPED, never PASS.
@@ -57,6 +66,9 @@
 
 .PARAMETER SkipGenerator
     Skip stage 8.
+
+.PARAMETER SkipConformance
+    Skip stage 9.
 #>
 [CmdletBinding()]
 param(
@@ -64,7 +76,8 @@ param(
     [switch] $SkipBuild,
     [switch] $SkipTests,
     [switch] $SkipFable,
-    [switch] $SkipGenerator
+    [switch] $SkipGenerator,
+    [switch] $SkipConformance
 )
 
 $ErrorActionPreference = "Stop"
@@ -368,6 +381,54 @@ else {
         & $node.Source (Join-Path $tsOut "Fuaran.RPC.Generator.Tests" "ts" "smoke.js")
     }
     Stop-OnFailure "generator (the golden TypeScript client under Node)"
+}
+
+# 9. conformance
+if ($SkipConformance) {
+    Write-Skip "conformance" "-SkipConformance"
+}
+else {
+    Write-Stage "conformance"
+    $packOut = Join-Path "artifacts" "pack"
+    foreach ($id in @("Fuaran.RPC.Client", "Fuaran.RPC.Server")) {
+        Get-ChildItem -LiteralPath $packOut -Filter "$id.*.nupkg" -ErrorAction SilentlyContinue | Remove-Item -Force
+        $global:LASTEXITCODE = 0
+        $project = Join-Path "src" $id "$id.fsproj"
+        if ($SkipBuild) {
+            dotnet pack $project -c Debug -o $packOut --nologo
+        }
+        else {
+            dotnet pack $project -c Debug -o $packOut --nologo --no-build
+        }
+        Stop-OnFailure "conformance (pack src/$id)"
+    }
+
+    $suite = Join-Path "tests" "Fuaran.RPC.Conformance.Tests"
+    $global:LASTEXITCODE = 0
+    if ($SkipBuild) {
+        dotnet run --project $suite -c Debug -- --summary
+    }
+    else {
+        dotnet run --project $suite -c Debug --no-build -- --summary
+    }
+    Stop-OnFailure "conformance (Fuaran.RPC.Conformance.Tests)"
+
+    $nodeProject = Join-Path $suite "Node"
+    $nodeOut = Join-Path $nodeProject "output"
+    $global:LASTEXITCODE = 0
+    dotnet fable (Join-Path $nodeProject "Fuaran.RPC.Conformance.Tests.Node.fsproj") -o $nodeOut --noCache
+    Stop-OnFailure "conformance (transpile tests/Fuaran.RPC.Conformance.Tests/Node)"
+
+    $global:LASTEXITCODE = 0
+    $node = Get-Node
+    if ($null -eq $node) {
+        Write-Host "the conformance stage needs node, and there is no node on PATH" -ForegroundColor Red
+        $global:LASTEXITCODE = 1
+    }
+    else {
+        & $node.Source (Join-Path $nodeOut "Main.js")
+    }
+    Stop-OnFailure "conformance (the shared cases under Node)"
 }
 
 Write-Host "`nEvery stage that ran passed." -ForegroundColor Green

@@ -19,6 +19,7 @@
     <Compile Include="../Shared/Corpus.fs" />
     <Compile Include="../Shared/HarnessTests.fs" />
     <Compile Include="../Shared/RuntimeTests.fs" />
+    <Compile Include="NodeHost.fs" />
     <Compile Include="Main.fs" />
   </ItemGroup>
   <ItemGroup>

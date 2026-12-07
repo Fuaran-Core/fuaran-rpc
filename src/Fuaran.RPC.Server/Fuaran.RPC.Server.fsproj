@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Fuaran.RPC.Server: the server core of the core profile, with no web framework in it. A request as data in (the
+    HTTP method, the route, the header fields and the body's bytes), a reply as data out (a status, header fields and
+    a body), and between them the checks of specification section 5.6 in their order over a table of dispatch entries.
+    The host fills a declared seam (ServerHost): the largest body it reads, and the admission of each call, which is
+    where the principal, the authority the method declares, the host's policy and rate limits are judged. The host's
+    HTTP adapter turns its framework's request into a ServerRequest and writes the ServerReply back. FSharp.Core and
+    Fuaran.RPC only (DECISIONS.md D14). Fable-clean: the source ships under fable/ in the package, and the gate runs the
+    conformance suite under Fable.
+-->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsPackable>true</IsPackable>
+    <PackageId>Fuaran.RPC.Server</PackageId>
+    <Description>Fuaran.RPC.Server: the host-agnostic server core of the Fuaran.RPC core profile. A request as data in, a reply as data out, and between them the specification's checks in their order: the route, the HTTP method, the media types, the schema version, the body's size, the arguments document, then the host's admission and the method. A table of generated dispatch entries that refuses a method declaring no authority; a named refusal for a route it does not hold; a declared seam for what the host decides. No web framework; FSharp.Core and Fuaran.RPC only; Fable-clean.</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageTags>fsharp;fable;fuaran;rpc;server;contract;json</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="Utf8.fs" />
+    <Compile Include="Server.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Fuaran.RPC/Fuaran.RPC.fsproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="FSharp.Core" />
+  </ItemGroup>
+</Project>

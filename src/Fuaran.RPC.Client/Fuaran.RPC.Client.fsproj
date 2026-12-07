@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Fuaran.RPC.Client: the send path of a call over Fuaran.Transport's HTTP seam and retry loop. A generated client
+    proxy answers a Call; Client.send frames it as the request of specification section 5.2, states the schema version
+    the caller speaks (section 7.4), sends it through the transport the caller passes in, and reads the reply or the
+    error envelope into the call's outcome (section 5.7). A call is resent only when the specification says it may be:
+    once under the version negotiation chooses, and, for a method declared idempotent, when its outcome is unknown.
+    It holds no state of its own. FSharp.Core, Fuaran.RPC and Fuaran.Transport only (DECISIONS.md D14). Fable-clean:
+    the source ships under fable/ in the package, and the gate runs the conformance suite under Fable.
+-->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsPackable>true</IsPackable>
+    <PackageId>Fuaran.RPC.Client</PackageId>
+    <Description>Fuaran.RPC.Client: the send path of a Fuaran.RPC call over Fuaran.Transport. Frames a generated call as the request of the core profile, negotiates the schema version, sends it through the transport the caller passes in under its retry loop, and reads the reply or the error envelope into CallError. A call is resent once under the version negotiation chooses, and retried on an unknown outcome only for a method declared idempotent. No state of its own; FSharp.Core, Fuaran.RPC and Fuaran.Transport only; Fable-clean.</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageTags>fsharp;fable;fuaran;rpc;client;http;contract;json</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="Client.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Fuaran.RPC/Fuaran.RPC.fsproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="FSharp.Core" />
+    <PackageReference Include="Fuaran.Transport" />
+  </ItemGroup>
+</Project>
