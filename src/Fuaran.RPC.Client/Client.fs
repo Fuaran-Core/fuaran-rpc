@@ -418,6 +418,20 @@ module Client =
         Read = Ok
     }
 
+    /// The refusal of a key not of the form of section 11.4, or not the call's own: the call is sent nowhere.
+    let private keyRefused (key: string) : Result<'T, CallError> =
+        Error(
+            CallError.Decode(
+                DecodeSubject.Arguments,
+                [
+                    DecodeError.make
+                        DecodeCode.OutOfRange
+                        "an idempotency key (section 11.4), no other call's"
+                        $"'{key}' is not an idempotency key, or is another call's"
+                ]
+            )
+        )
+
     let private keyFields (item: BatchItem) : (string * string) list =
         match item.Key with
         | Some key -> [ Batch.KeyHeader, key ]
@@ -430,22 +444,15 @@ module Client =
 
         negotiated item.Method.Method.Serves (alone client (keyFields item) call item.Body)
 
-    /// Send calls as batches and answer each call's outcome, in their order (section 11). A run of more than 32 calls
-    /// is sent as several batches, one after another; one call is sent alone, as section 11.8 says a lone call should
-    /// be. Each call is sent under the highest version its method serves and carries its key; a call answered
-    /// `versionUnsupported` is sent once more, under the version section 7.4 chooses, in a later batch. A batch whose
-    /// outcome is unknown is sent again only when every call in it may be. A server that answers `refused`, reason
-    /// `unknownMethod`, serves no batches and ran nothing: each call is then sent alone. A call of a method that
-    /// declares `alone` is never put in a batch: it is sent alone, after the batch of the others, and its outcome keeps
-    /// its place among theirs.
-    let rec sendBatch (client: Client) (items: BatchItem list) : Async<CallReply list> = async {
+    /// The calls of `sendBatch` whose keys are good, sent: as batches, alone where a method declares it, in order.
+    let rec private sendKeyed (client: Client) (items: BatchItem list) : Async<CallReply list> = async {
         match items with
         | [] -> return []
         | _ when items |> List.exists _.Method.Alone ->
             let alone, together =
                 items |> List.indexed |> List.partition (fun (_, item) -> item.Method.Alone)
 
-            let! batched = sendBatch client (List.map snd together)
+            let! batched = sendKeyed client (List.map snd together)
             let replies = ResizeArray(List.zip (List.map fst together) batched)
 
             for at, item in alone do
@@ -457,8 +464,8 @@ module Client =
             let! reply = sendItem client one
             return [ reply ]
         | _ when items.Length > Batch.MaxCalls ->
-            let! first = sendBatch client (List.take Batch.MaxCalls items)
-            let! rest = sendBatch client (List.skip Batch.MaxCalls items)
+            let! first = sendKeyed client (List.take Batch.MaxCalls items)
+            let! rest = sendKeyed client (List.skip Batch.MaxCalls items)
             return first @ rest
         | _ ->
             // Each call by its position, so that an answer finds its call whatever the calls hold.
@@ -527,6 +534,47 @@ module Client =
                             match answered |> List.tryFind (fun (((i, _), _), _) -> i = at) with
                             | Some(_, reply) -> reply
                             | None -> Error(CallError.VersionUnsupported(None, [])))
+    }
+
+    /// Send calls as batches and answer each call's outcome, in their order (section 11). A run of more than 32 calls
+    /// is sent as several batches, one after another; one call is sent alone, as section 11.8 says a lone call should
+    /// be. Each call is sent under the highest version its method serves and carries its key; a call answered
+    /// `versionUnsupported` is sent once more, under the version section 7.4 chooses, in a later batch. A batch whose
+    /// outcome is unknown is sent again only when every call in it may be. A server that answers `refused`, reason
+    /// `unknownMethod`, serves no batches and ran nothing: each call is then sent alone. A call of a method that
+    /// declares `alone` is never put in a batch: it is sent alone, after the batch of the others, and its outcome keeps
+    /// its place among theirs.
+    /// Each call carries its key, which must be of the form of section 11.4 and no other call's: a call whose key is
+    /// not, or repeats a key an earlier call of the same `sendBatch` carries, is refused unsent, `Decode` with subject
+    /// `Arguments`, and the others are sent.
+    let sendBatch (client: Client) (items: BatchItem list) : Async<CallReply list> = async {
+        let refused =
+            items
+            |> List.indexed
+            |> List.fold
+                (fun (seen, refused) (at, item) ->
+                    match item.Key with
+                    | Some key when not (Batch.isKey key) || Set.contains key seen ->
+                        seen, Map.add at (keyRefused key) refused
+                    | Some key -> Set.add key seen, refused
+                    | None -> seen, refused)
+                (Set.empty, Map.empty)
+            |> snd
+
+        let sendable =
+            items
+            |> List.indexed
+            |> List.filter (fun (at, _) -> not (Map.containsKey at refused))
+
+        let! sent = sendKeyed client (List.map snd sendable)
+        let answered = Map.ofList (List.zip (List.map fst sendable) sent)
+
+        return
+            items
+            |> List.mapi (fun at _ ->
+                match Map.tryFind at refused with
+                | Some refusal -> refusal
+                | None -> answered[at])
     }
 
     /// The request of a stream (section 12.1): the request of section 5.2 with `Accept: application/json-seq`.
@@ -796,19 +844,7 @@ module Client =
     let startJob (client: Client) (key: string option) (call: Call<'Result>) : Async<Result<Job<'Result>, CallError>> = async {
         match call.Body, key with
         | Error unsent, _ -> return Error unsent
-        | Ok _, Some k when not (Batch.isKey k) ->
-            return
-                Error(
-                    CallError.Decode(
-                        DecodeSubject.Arguments,
-                        [
-                            DecodeError.make
-                                DecodeCode.OutOfRange
-                                "an idempotency key (section 11.4)"
-                                $"'{k}' is not an idempotency key"
-                        ]
-                    )
-                )
+        | Ok _, Some k when not (Batch.isKey k) -> return keyRefused k
         | Ok body, _ ->
             let withKey = {
                 client with

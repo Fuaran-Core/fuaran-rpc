@@ -101,6 +101,26 @@ let private item (call: Call<'R>) (alone: bool) : BatchItem = {
     Key = None
 }
 
+/// The same, carrying a key.
+let private keyed (call: Call<'R>) (alone: bool) (key: string) : BatchItem = { item call alone with Key = Some key }
+
+/// Whether an outcome is the refusal of a key sent nowhere: `Decode`, subject `Arguments`, code `OutOfRange`.
+let private isKeyRefusal (expect: string -> bool -> unit) (what: string) (reply: CallReply) : unit =
+    match reply with
+    | Error(CallError.Decode(DecodeSubject.Arguments, [ e ])) when e.Code = DecodeCode.OutOfRange -> ()
+    | other -> expect (sprintf "%s answered %A" what other) false
+
+let private sentUrls (script: Scripted) : string list = script.Sent |> List.map _.Url
+
+/// The keys of the first batch the script was sent, in order.
+let private batchKeys (script: Scripted) : string list =
+    match script.Sent with
+    | request :: _ ->
+        match Batch.read (Option.defaultValue "" request.Body) with
+        | Ok calls -> calls |> List.choose _.Key
+        | Error e -> failwithf "the batch did not read: %A" e
+    | [] -> []
+
 let private batchReply (replies: CallReply list) : Answer =
     match Batch.writeReplies replies with
     | Ok text -> Reply(200, text)
@@ -121,6 +141,92 @@ let cases: Case list = [
             (script.Sent |> List.map _.Url)
 
         equal expect "each outcome in its call's place" [ Ok(Some "2"); Ok(Some "7"); Ok(Some "3") ] replies
+
+    case "a lone call or a call declared alone with a key not of the form of section 11.4 is refused unsent"
+    <| fun expect ->
+        let lone = Scripted []
+
+        match now (Client.sendBatch (clientOver lone) [ keyed count false "not a key" ]) with
+        | [ refused ] -> isKeyRefusal expect "the lone call" refused
+        | other -> expect (sprintf "answered %A" other) false
+
+        equal expect "requests sent for the lone call" 0 (List.length lone.Sent)
+
+        let script = Scripted [ batchReply [ Ok(Some "2"); Ok(Some "3") ] ]
+
+        let replies =
+            now (
+                Client.sendBatch (clientOver script) [
+                    item count false
+                    keyed count true "not a key"
+                    item count false
+                ]
+            )
+
+        equal expect "the requests: the batch of the others only" [ "https://stock.test/rpc/$batch" ] (sentUrls script)
+
+        match replies with
+        | [ first; refused; third ] ->
+            equal expect "the others' outcomes in their places" [ Ok(Some "2"); Ok(Some "3") ] [ first; third ]
+            isKeyRefusal expect "the alone call" refused
+        | other -> expect (sprintf "answered %A" other) false
+
+    case "in a batch, only the call whose key is not of the form of section 11.4 is refused; the rest are sent"
+    <| fun expect ->
+        let script = Scripted [ batchReply [ Ok(Some "1"); Ok(Some "3") ] ]
+
+        let replies =
+            now (
+                Client.sendBatch (clientOver script) [
+                    keyed count false "k-1"
+                    keyed count false "not a key"
+                    keyed count false "k-3"
+                ]
+            )
+
+        equal expect "the requests: one batch" [ "https://stock.test/rpc/$batch" ] (sentUrls script)
+        equal expect "the batch's keys" [ "k-1"; "k-3" ] (batchKeys script)
+
+        match replies with
+        | [ first; refused; third ] ->
+            equal expect "the others' outcomes in their places" [ Ok(Some "1"); Ok(Some "3") ] [ first; third ]
+            isKeyRefusal expect "the malformed key" refused
+        | other -> expect (sprintf "answered %A" other) false
+
+    case "a key repeated in one batch is refused unsent on every call after the first that carries it (section 11.4)"
+    <| fun expect ->
+        let script = Scripted [ batchReply [ Ok(Some "1"); Ok(Some "3") ] ]
+
+        let replies =
+            now (
+                Client.sendBatch (clientOver script) [
+                    keyed count false "same"
+                    keyed count false "same"
+                    keyed count false "other"
+                ]
+            )
+
+        equal expect "the requests: one batch" [ "https://stock.test/rpc/$batch" ] (sentUrls script)
+        equal expect "the batch's keys" [ "same"; "other" ] (batchKeys script)
+
+        match replies with
+        | [ first; repeated; third ] ->
+            equal expect "the others' outcomes in their places" [ Ok(Some "1"); Ok(Some "3") ] [ first; third ]
+            isKeyRefusal expect "the repeated key" repeated
+        | other -> expect (sprintf "answered %A" other) false
+
+        let across = Scripted [ Reply(200, "1") ]
+
+        let replies =
+            now (Client.sendBatch (clientOver across) [ keyed count false "same"; keyed count true "same" ])
+
+        equal expect "a key repeated on a call declared alone: one request" 1 (List.length across.Sent)
+
+        match replies with
+        | [ first; repeated ] ->
+            equal expect "the first is sent" (Ok(Some "1")) first
+            isKeyRefusal expect "the call declared alone with the repeated key" repeated
+        | other -> expect (sprintf "answered %A" other) false
 
     case "a call is framed as section 5.2 says"
     <| fun expect ->

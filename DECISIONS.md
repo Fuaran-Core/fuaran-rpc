@@ -1059,3 +1059,25 @@ client already answers for arguments it cannot send.
 
 D42's last sentence, that the F# client is not changed, is superseded by this entry. `Fuaran.RPC.MVU` makes every key
 it sends with `IdempotencyKey.make` and takes none from a caller, so it has no such filter.
+
+## D55 — The F# client's `sendBatch` refuses each call with a malformed or repeated key, and only that call (2026-12-08)
+
+**Decided.** Before `Client.sendBatch` sends anything, it refuses each call whose key is not of the form of
+specification section 11.4, and each call whose key an earlier call of the same `sendBatch` carries, with
+`CallError.Decode(DecodeSubject.Arguments, _)`, code `OutOfRange`, the refusal of D54. The other calls are sent as
+before, and every outcome keeps its index. This covers a lone call and a call of a method declared `alone`, which were
+sent with the malformed key in `Fuaran-Rpc-Idempotency-Key`, and a batch, which failed whole with `Transport` when one
+call's key was malformed (the batch writer's refusal) and sent nothing.
+
+Section 11.4 decides both. A value not of the key's form is no key, and a caller MUST send the key it gave on every
+attempt (D54's reading). A caller MUST give a call a key no other call of its has been given, and a key shared by two
+calls of one batch "would make one of them the other"; section 11.2 has a server refuse a malformed key as a fault of
+the whole batch, so sending one would cost the well-formed calls too. The first call that carries a key is sent; a
+later call that repeats it is refused, as the generated TypeScript client does (D42, D43).
+
+**One difference from the TypeScript client remains, on the specification's side.** The TypeScript `sendBatch`
+splits a run of more than 32 calls before it looks for repeated keys, so a key repeated across two of those batches
+is sent twice. This client looks across the whole `sendBatch`, as section 11.4's "no other call of its" asks. The
+generated client is not changed here. `Fuaran.RPC.MVU` makes every key unique (`IdempotencyKey.make`) and a query's
+fetch carries none, so no drain meets either refusal, and its suites are unchanged.
+

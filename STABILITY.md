@@ -57,6 +57,15 @@ A draft slot: untagged and unpublished. fuaran-core#787 opened it at 0.1.1 with 
 advanced it to 0.2.0 with a breaking one, against a moved specification pin; fuaran-core#786 and fuaran-core#790 ride
 it with further breaking changes, and the number does not move. All five packages ship at it.
 
+### A batch's call with a malformed or repeated idempotency key is refused unsent, alone
+
+A behaviour change, with no change to any public type (DECISIONS D55). `Fuaran.RPC.Client`: `Client.sendBatch` now
+refuses unsent, `Decode` with subject `Arguments`, each call whose key is not of the form of specification section
+11.4, and each call whose key repeats one an earlier call of the same `sendBatch` carries; every other call is sent
+and every outcome stays at its index. Before, a lone call or a call of a method declared `alone` was sent with the
+malformed key in its field, a batch with one malformed key failed whole with `Transport` and sent nothing, and a
+repeated key was sent. `Fuaran.RPC.MVU` makes its keys unique and well formed, so its drains are unaffected.
+
 ### A job started with a malformed idempotency key is refused unsent
 
 A behaviour change, with no change to any public type (DECISIONS D54). `Fuaran.RPC.Client`: `Client.startJob` given a
