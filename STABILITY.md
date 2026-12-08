@@ -55,7 +55,8 @@ than the slot already holds advances it.
 
 ## 0.2.1
 
-A fix. Draft slot: untagged and unpublished. The public surface and the wire are those of 0.2.0.
+A fix. Released: tagged `v0.2.1` and published to nuget.org on 2026-12-08, all five packages. The public surface and
+the wire are those of 0.2.0.
 
 - **`Fuaran.RPC.Client` — the `Fuaran.Transport` dependency is 0.2.1.** `Fuaran.Transport` 0.2.0 holds an internal
   helper module named `Utf8`. Under Fable a package compiles from its sources and `internal` is not enforced, so in a
