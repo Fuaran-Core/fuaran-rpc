@@ -57,6 +57,14 @@ A draft slot: untagged and unpublished. fuaran-core#787 opened it at 0.1.1 with 
 advanced it to 0.2.0 with a breaking one, against a moved specification pin; fuaran-core#786 and fuaran-core#790 ride
 it with further breaking changes, and the number does not move. All five packages ship at it.
 
+### The generated TypeScript `sendBatch` checks keys over the whole list
+
+A behaviour change in the generated client, with no change to any generated type (DECISIONS D56).
+`Fuaran.RPC.Generator`: the generated `sendBatch` refuses unsent, `decode` with subject `arguments`, a call whose key
+is malformed or repeats one an earlier call of the same list carries, before it splits a run of more than 32 calls.
+Before, each batch of 32 was checked on its own, so a key repeated across two of them was sent twice. The split is
+now made over the calls that are sent. The F# `Client.sendBatch` does the same (D55).
+
 ### A batch's call with a malformed or repeated idempotency key is refused unsent, alone
 
 A behaviour change, with no change to any public type (DECISIONS D55). `Fuaran.RPC.Client`: `Client.sendBatch` now

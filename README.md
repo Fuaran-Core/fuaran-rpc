@@ -130,7 +130,8 @@ let! outcome = Client.sendBinary client (Shop.Contracts.Catalogue.Calls.get { Id
 `Client.sendBatch` sends several calls as one request of the batching profile, each with its key, and answers each
 call's outcome in their order; a run of more than 32 calls goes as several batches, one call goes alone, a call of a
 method declared `alone` goes alone, and a server that serves no batches is sent each call alone. A call whose key is
-not of the form of section 11.4, or repeats an earlier call's key, is refused unsent and the others are sent. `Client.stream` and `Client.watch` read a stream, or a job's watch,
+not of the form of section 11.4, or repeats an earlier call's key, is refused unsent and the others are sent. The generated
+TypeScript `sendBatch` refuses the same calls. `Client.stream` and `Client.watch` read a stream, or a job's watch,
 through the transport's `StreamBytes`, whose response body is read piece by piece as it arrives, and hand each item
 over as its frame is read; a `StreamStop` abandons the transport's stream, and stopping a watch never cancels its job.
 `Client.startJob` starts a job and answers it with its handle.
