@@ -130,11 +130,9 @@ type PerformerOptions = {
     Enter: (unit -> unit) -> unit
     /// Where the performer's reports go.
     Report: PerformerReport -> unit
-    /// The client a job is started through and a stream's or a watch's request is made with.
+    /// The client a job is started through and a stream or a watch is read through, as it arrives, over the client's
+    /// transport.
     Client: Client
-    /// The egress a stream's or a watch's body is read through as it arrives, or `None` when the host has none: a
-    /// stream or a watch then ends at once in a transport error.
-    Egress: StreamEgress option
 }
 
 /// One call waiting for its outcome. `read` turns the outcome into the delivery it makes and says whether the
@@ -239,10 +237,10 @@ type Performer(options: PerformerOptions) =
     let starts = Queue<unit -> unit>()
     let mutable step = 0L
 
-    /// Follow a stream or a watch through the host's egress, handing each event to `emit` until it is stopped: the
-    /// resource it is, which stops it, abandoning the request in flight.
+    /// Follow a stream or a watch through the client's transport, handing each event to `emit` until it is stopped:
+    /// the resource it is, which stops it, abandoning the request in flight.
     let follow
-        (run: StreamEgress -> StreamStop -> ('item -> unit) -> Async<Result<unit, CallError>>)
+        (run: StreamStop -> ('item -> unit) -> Async<Result<unit, CallError>>)
         (toMsg: StreamEvent<'item> -> 'msg)
         (emit: 'msg -> unit)
         : IDisposable =
@@ -252,21 +250,18 @@ type Performer(options: PerformerOptions) =
             if not stop.IsStopped then
                 options.Enter(fun () -> emit (toMsg event))
 
-        match options.Egress with
-        | None -> hand (StreamEvent.Ended(Error(CallError.Transport("the host supplies no egress for a stream", None))))
-        | Some egress ->
-            Async.StartImmediate(
-                async {
-                    let! outcome = async {
-                        try
-                            return! run egress stop (StreamEvent.Item >> hand)
-                        with ex ->
-                            return Error(CallError.Transport(ex.Message, None))
-                    }
-
-                    hand (StreamEvent.Ended outcome)
+        Async.StartImmediate(
+            async {
+                let! outcome = async {
+                    try
+                        return! run stop (StreamEvent.Item >> hand)
+                    with ex ->
+                        return Error(CallError.Transport(ex.Message, None))
                 }
-            )
+
+                hand (StreamEvent.Ended outcome)
+            }
+        )
 
         { new IDisposable with
             member _.Dispose() = stop.Stop()
@@ -518,7 +513,7 @@ type Performer(options: PerformerOptions) =
     /// request is abandoned, and nothing more is handed over.
     member _.Stream(call: Call<'Item>, toMsg: StreamEvent<'Item> -> 'msg) : Fuaran.MVU.Started<'msg> = {
         Invocation = Delivery.invocation (MethodKind.callId call.Method) options.Origin call
-        Start = follow (fun egress stop deliver -> Client.stream egress options.Client call stop deliver) toMsg
+        Start = follow (fun stop deliver -> Client.stream options.Client call stop deliver) toMsg
     }
 
     /// The start of a job as a handled effect (specification section 13.1): the call is sent when the drain ends,
@@ -565,8 +560,7 @@ type Performer(options: PerformerOptions) =
                 Args = Job.writeHandle handle |> Result.toOption
                 Destination = Fuaran.MVU.Destination.Remote options.Origin
             }
-            Start =
-                follow (fun egress stop deliver -> Client.watch egress options.Client d read handle stop deliver) toMsg
+            Start = follow (fun stop deliver -> Client.watch options.Client d read handle stop deliver) toMsg
         }
 
 /// What generated code calls, and how a host builds a performer's options.
@@ -636,7 +630,8 @@ module Performer =
 
     /// Options over a client: a drain's calls sent through it as one batch (`BatchSender.batched`), the origin of the
     /// client's base, a cache of its own, no method kept out of batches beyond those declared `alone`, answers entered
-    /// at once and reports dropped. A host changes what it needs with a record copy.
+    /// at once and reports dropped; a job, a stream and a watch go through the same client. A host changes what it
+    /// needs with a record copy.
     let optionsOver
         (session: Session)
         (principal: unit -> string)
@@ -654,5 +649,4 @@ module Performer =
             Enter = fun run -> run ()
             Report = ignore
             Client = client
-            Egress = None
         }

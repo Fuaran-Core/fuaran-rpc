@@ -115,7 +115,7 @@ let binaryClient: BinarySubject =
                         Ok {
                             Route = r.Url.Substring(Base.Length + 1)
                             Headers = r.Headers
-                            Body = r.Body
+                            Body = defaultArg r.Body [||]
                         }))
         ReadRequest = None
         WriteReply = None
@@ -127,7 +127,7 @@ let binaryClient: BinarySubject =
                     Read = resultReader d
                 }
 
-                let response: BinaryHttpResponse = {
+                let response: HttpByteResponse = {
                     StatusCode = 200
                     Headers = [ "Content-Type", Encoding.mediaType Encoding.Binary ]
                     Body = bytes
@@ -399,13 +399,13 @@ let binaryServer: BinarySubject = {
 
 // ---- the further profiles: batching, streaming and jobs (sections 11 to 13) ----
 
-/// A response of a stream whose body arrives `piece` bytes at a time, as a stream arrives over a connection: what the
-/// caller's egress hands the client. Abandoning it is recorded.
-let streamResponse (status: int) (media: string) (piece: int) (body: byte[]) (abandoned: bool ref) : StreamResponse =
+/// A response of a stream whose body arrives `piece` bytes at a time, as a stream arrives over a connection: what a
+/// host's transport answers from `StreamBytes`. Abandoning it is recorded.
+let streamResponse (status: int) (media: string) (piece: int) (body: byte[]) (abandoned: bool ref) : HttpByteStream =
     let at = ref 0
 
     {
-        StatusCode = status
+        HttpByteStream.StatusCode = status
         Headers = [ "Content-Type", media ]
         Next =
             fun () -> async {
@@ -419,6 +419,23 @@ let streamResponse (status: int) (media: string) (piece: int) (body: byte[]) (ab
             }
         Abandon = fun () -> abandoned.Value <- true
     }
+
+/// A transport that answers every request read as it arrives with `opened`, and every request sent whole with
+/// `whole`: the one transport a caller of the further profiles hands the client.
+let transportOf (whole: HttpRequest -> HttpResponse) (opened: HttpByteRequest -> HttpByteStream) : IHttpTransport =
+    { new IHttpTransport with
+        member _.Send request = async.Return(whole request)
+
+        member _.Stream(_, _) = async { return failwith "a reply was read as text chunks" }
+
+        member _.SendBytes _ = async { return failwith "a request was sent with a byte body" }
+
+        member _.StreamBytes request = async.Return(opened request)
+    }
+
+/// The answer to a request the harness never sends that way.
+let private unsent (_: 'Request) : 'Response =
+    failwith "the harness sends nothing this way"
 
 let private resultOf (d: MethodDescriptor) (text: string option) : Result<IdlValue option, CallError> =
     match text with
@@ -552,10 +569,12 @@ let profileClient (document: ContractDocument) : ProfileSubject =
 
                     let abandoned = ref false
 
-                    let egress (_: HttpRequest) =
-                        async.Return(streamResponse 200 Stream.MediaType 3 bytes abandoned)
+                    let through =
+                        Client.create
+                            Base
+                            (transportOf unsent (fun _ -> streamResponse 200 Stream.MediaType 3 bytes abandoned))
 
-                    let outcome = now (Client.stream egress c call (StreamStop()) delivered.Add)
+                    let outcome = now (Client.stream through call (StreamStop()) delivered.Add)
 
                     let rule =
                         Stream.read (fun j -> Stream.items d j |> Result.bind (Reply.read d)) bytes
@@ -566,13 +585,13 @@ let profileClient (document: ContractDocument) : ProfileSubject =
                     let delivered = ResizeArray<Job<IdlValue option>>()
                     let abandoned = ref false
 
-                    let egress (_: HttpRequest) =
-                        async.Return(streamResponse 200 Stream.MediaType 5 bytes abandoned)
+                    let through =
+                        Client.create
+                            Base
+                            (transportOf unsent (fun _ -> streamResponse 200 Stream.MediaType 5 bytes abandoned))
 
                     let outcome =
-                        now (
-                            Client.watch egress c d (resultOf d) "jQ7xL2r9mWvBn4KtZp0sYd" (StreamStop()) delivered.Add
-                        )
+                        now (Client.watch through d (resultOf d) "jQ7xL2r9mWvBn4KtZp0sYd" (StreamStop()) delivered.Add)
 
                     let rule = Stream.read (fun j -> Job.ofJson d j |> Result.bind (jobValue d)) bytes
                     heldToRule rule (List.ofSeq delivered) outcome)
@@ -590,7 +609,10 @@ let profileClient (document: ContractDocument) : ProfileSubject =
                         Body = Utf8.decode bytes |> Option.defaultValue ""
                     }
 
-                    match Client.readJob call response with
+                    // The job is started through the transport, which answers the vector's 202.
+                    match
+                        now (Client.startJob (Client.create Base (transportOf (fun _ -> response) unsent)) None call)
+                    with
                     | Ok job -> Ok job
                     | Error(CallError.Decode(DecodeSubject.Reply, [ refusal ])) -> Error refusal
                     | Error other -> Error(mismatch (sprintf "a 202 ended as %A" other)))

@@ -50,7 +50,7 @@ let private batching: Case list = [
 
 /// One response whose body arrives as the case pushes it, and which records being abandoned.
 [<Sealed>]
-type private Held(request: HttpRequest) =
+type private Held(request: HttpByteRequest) =
     let ready = Queue<byte[] option>()
     let mutable waiting: (byte[] option -> unit) option = None
     let mutable abandoned = false
@@ -60,7 +60,12 @@ type private Held(request: HttpRequest) =
 
     /// The handle a watch's request names.
     member _.Handle: string =
-        match Job.readHandle (defaultArg request.Body "") with
+        match
+            request.Body
+            |> Option.bind Utf8.decode
+            |> Option.defaultValue ""
+            |> Job.readHandle
+        with
         | Ok handle -> handle
         | Error refusal -> failwithf "the watch's request names no handle: %A" refusal
 
@@ -71,8 +76,8 @@ type private Held(request: HttpRequest) =
             resume piece
         | None -> ready.Enqueue piece
 
-    member _.Response: StreamResponse = {
-        StatusCode = 200
+    member _.Response: HttpByteStream = {
+        HttpByteStream.StatusCode = 200
         Headers = [ "Content-Type", Stream.MediaType ]
         Next =
             fun () ->
@@ -83,19 +88,18 @@ type private Held(request: HttpRequest) =
         Abandon = fun () -> abandoned <- true
     }
 
-/// The egress of a case: every request it was sent, each held open.
+/// The responses a case's transport reads as they arrive: every request it was sent, each held open.
 [<Sealed>]
 type private Pipes() =
     let held = ResizeArray<Held>()
 
     member _.All: Held list = List.ofSeq held
 
-    member _.Egress: StreamEgress =
-        fun request -> async {
-            let one = Held request
-            held.Add one
-            return one.Response
-        }
+    member _.Open(request: HttpByteRequest) : Async<HttpByteStream> = async {
+        let one = Held request
+        held.Add one
+        return one.Response
+    }
 
 let private frame (position: int) (f: Frame<Fuaran.Core.JVal>) : byte[] option =
     match Stream.writeFrame position f with
@@ -202,20 +206,29 @@ let private run (incarnation: int) (handle: string) (boot: Model) : Running =
     let pipes = Pipes()
     let starts = ResizeArray<HttpRequest>()
 
+    // The one transport: a job's start is sent whole, and a stream's or a watch's response is read as it arrives.
     let transport =
-        HttpTransport.ofSend (fun request -> async {
-            starts.Add request
+        { new IHttpTransport with
+            member _.Send request = async {
+                starts.Add request
 
-            return {
-                StatusCode = Job.Accepted
-                Headers = [ "Content-Type", "application/json" ]
-                Body =
-                    jobText {
-                        Handle = handle
-                        State = JobState.Queued
-                    }
+                return {
+                    StatusCode = Job.Accepted
+                    Headers = [ "Content-Type", "application/json" ]
+                    Body =
+                        jobText {
+                            Handle = handle
+                            State = JobState.Queued
+                        }
+                }
             }
-        })
+
+            member _.Stream(_, _) = async { return failwith "a reply was read as text chunks" }
+
+            member _.SendBytes _ = async { return failwith "a request was sent with a byte body" }
+
+            member _.StreamBytes request = pipes.Open request
+        }
 
     let client = {
         Client.create Base transport with
@@ -223,10 +236,7 @@ let private run (incarnation: int) (handle: string) (boot: Model) : Running =
     }
 
     let performer =
-        Performer {
-            Performer.optionsOver (sessionAt incarnation) (fun () -> "ann") (fun () -> 0L) client with
-                Egress = Some pipes.Egress
-        }
+        Performer(Performer.optionsOver (sessionAt incarnation) (fun () -> "ann") (fun () -> 0L) client)
 
     // The generated lines: the kinds, the start of a job, a stream and a job's watch.
     let interpreter: Interpreter<Msg, Effect, Resource> = {

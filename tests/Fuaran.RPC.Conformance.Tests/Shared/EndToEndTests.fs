@@ -6,7 +6,8 @@
 /// request vector the client writes, read back by the server. Then the harness's own guards: a subject that lacks a
 /// direction its role needs fails the count, and so does an absent corpus. The same calls are then sent in the binary
 /// encoding (specification section 10): to a server that serves the profile, and to one that does not, which the
-/// client falls back from. Host-neutral: the Node runner compiles it too.
+/// client falls back from; and a stream, a job and its watch, through the same one transport. Host-neutral: the Node
+/// runner compiles it too.
 module Fuaran.RPC.Conformance.Tests.EndToEndTests
 
 open Fuaran.Core
@@ -59,16 +60,20 @@ type private Crossed = {
 let private fieldOf (name: string) (headers: (string * string) list) : string list =
     headers |> List.filter (fun (n, _) -> Headers.sameName n name) |> List.map snd
 
-/// An egress for bodies that are bytes, serving each request in process as `principal` through `serve`, and keeping
-/// what crossed.
-let private egress (serve: ServerRequest -> Async<BinaryServerReply>) (crossed: ResizeArray<Crossed>) : BinaryEgress =
-    fun request -> async {
+/// A transport whose bodies are bytes, serving each request in process through `serve`, and keeping what crossed. A
+/// request sent as text crosses as its UTF-8 bytes (`HttpTransport.ofSendBytes`), so what crossed says which encoding
+/// each request was in.
+let private bytesInProcess
+    (serve: ServerRequest -> Async<BinaryServerReply>)
+    (crossed: ResizeArray<Crossed>)
+    : IHttpTransport =
+    HttpTransport.ofSendBytes (fun request -> async {
         let! reply =
             serve {
-                Method = "POST"
+                Method = request.Method
                 Route = request.Url.Substring(Base.Length + 1)
                 Headers = request.Headers
-                Body = request.Body
+                Body = defaultArg request.Body [||]
             }
 
         crossed.Add {
@@ -78,19 +83,15 @@ let private egress (serve: ServerRequest -> Async<BinaryServerReply>) (crossed: 
         }
 
         return {
-            StatusCode = reply.Status
+            HttpByteResponse.StatusCode = reply.Status
             Headers = reply.Headers
             Body = defaultArg reply.Body [||]
         }
-    }
-
-/// A transport no call of the binary profile may reach when the server serves the profile.
-let private unreached: IHttpTransport =
-    HttpTransport.ofSend (fun _ -> failwith "a call in the binary encoding was sent as text")
+    })
 
 /// A call sent in the binary encoding to a server that serves the profile.
 let private binaryCall (crossed: ResizeArray<Crossed>) (principal: Principal) (c: Call<'R>) : Result<'R, CallError> =
-    now (Client.sendBinary (egress (Server.serveBinary host table principal) crossed) (Client.create Base unreached) c)
+    now (Client.sendBinary (Client.create Base (bytesInProcess (Server.serveBinary host table principal) crossed)) c)
 
 /// The client's writer of a request in the binary encoding, with the server core reading back every request it
 /// writes.
@@ -325,7 +326,7 @@ let cases (host: Host) : Case list = [
             | Ok table -> table
             | Error faults -> failwith (sprintf "the generated entries do not register: %A" faults)
 
-        // A server of the core profile behind both egresses: bytes in, and its text reply as bytes out.
+        // A server of the core profile behind the one transport: bytes in, and its text reply as bytes out.
         let core (request: ServerRequest) : Async<BinaryServerReply> = async {
             let! reply = Server.serve Stock.host counted clerk request
 
@@ -336,35 +337,11 @@ let cases (host: Host) : Case list = [
             }
         }
 
-        let text =
-            HttpTransport.ofSend (fun request -> async {
-                let! reply =
-                    core {
-                        Method = request.Method
-                        Route = request.Url.Substring(Base.Length + 1)
-                        Headers = request.Headers
-                        Body = Hash.utf8Bytes (defaultArg request.Body "")
-                    }
-
-                crossed.Add {
-                    Sent = fieldOf "Content-Type" request.Headers
-                    Status = reply.Status
-                    Answered = fieldOf "Content-Type" reply.Headers
-                }
-
-                return {
-                    StatusCode = reply.Status
-                    Headers = reply.Headers
-                    Body = reply.Body |> Option.bind Utf8.decode |> Option.defaultValue ""
-                }
-            })
-
         // `reserve` is not declared idempotent: sending it again is safe only because the first request did not run.
         let outcome =
             now (
                 Client.sendBinary
-                    (egress core crossed)
-                    (Client.create Base text)
+                    (Client.create Base (bytesInProcess core crossed))
                     (Inventory.Calls.reserve ({ Sku = "A-1"; Quantity = 2 }: Types.InventoryReserveArguments))
             )
 
@@ -433,7 +410,7 @@ let cases (host: Host) : Case list = [
             })
 
         let asBinary =
-            egress (Server.serveBinary watching table clerk) (ResizeArray<Crossed>())
+            bytesInProcess (Server.serveBinary watching table clerk) (ResizeArray<Crossed>())
 
         let viaText (c: Call<'R>) =
             seen.Clear()
@@ -442,7 +419,7 @@ let cases (host: Host) : Case list = [
 
         let viaBinary (c: Call<'R>) =
             seen.Clear()
-            now (Client.sendBinary asBinary (Client.create Base unreached) c) |> ignore
+            now (Client.sendBinary (Client.create Base asBinary) c) |> ignore
             List.ofSeq seen
 
         let held (name: string) (c: Call<'R>) =
@@ -461,6 +438,122 @@ let cases (host: Host) : Case list = [
 
         held "get" get
         held "find" find
+
+    case "a stream, a job and its watch travel through the one transport, served by the server core in process"
+    <| fun expect ->
+        let profiles =
+            match
+                Server.registerProfiles
+                    (Inventory.entries implementation @ Inventory.jobs implementation)
+                    (Inventory.streams implementation)
+            with
+            | Ok table -> table
+            | Error faults -> failwith (sprintf "the generated entries do not register: %A" faults)
+
+        let jobs =
+            JobStore<Principal>((fun () -> "jQ7xL2r9mWvBn4KtZp0sYd"), (fun start -> start ()))
+
+        let answer (request: ServerRequest) =
+            Server.serveProfiles Stock.host jobs profiles clerk request
+
+        let opened = ResizeArray<string>()
+        let abandoned = ref false
+
+        // A host's adapter: a request sent whole is answered whole, and one read as it arrives is answered four bytes
+        // at a time, whatever the server core answered.
+        let transport =
+            { new IHttpTransport with
+                member _.Send request = async {
+                    let! answered =
+                        answer {
+                            Method = request.Method
+                            Route = request.Url.Substring(Base.Length + 1)
+                            Headers = request.Headers
+                            Body = Hash.utf8Bytes (defaultArg request.Body "")
+                        }
+
+                    return
+                        match answered with
+                        | ServerAnswer.Reply reply -> {
+                            StatusCode = reply.Status
+                            Headers = reply.Headers
+                            Body = defaultArg reply.Body ""
+                          }
+                        | ServerAnswer.Streaming _ -> failwith "a request sent whole was answered as a stream"
+                }
+
+                member _.Stream(_, _) = async { return failwith "a reply was read as text chunks" }
+
+                member _.SendBytes _ = async { return failwith "a request was sent with a byte body" }
+
+                member _.StreamBytes request = async {
+                    opened.Add request.Url
+
+                    let! answered =
+                        answer {
+                            Method = request.Method
+                            Route = request.Url.Substring(Base.Length + 1)
+                            Headers = request.Headers
+                            Body = defaultArg request.Body [||]
+                        }
+
+                    let status, headers, body =
+                        match answered with
+                        | ServerAnswer.Reply reply ->
+                            reply.Status,
+                            reply.Headers,
+                            reply.Body |> Option.map Hash.utf8Bytes |> Option.defaultValue [||]
+                        | ServerAnswer.Streaming reply -> reply.Status, reply.Headers, Subjects.collected reply
+
+                    let media = headers |> Headers.tryFind "Content-Type" |> Option.defaultValue ""
+                    return Subjects.streamResponse status media 4 body abandoned
+                }
+            }
+
+        let client = Client.create Base transport
+        let lines = ResizeArray<Types.StockLine>()
+
+        let streamed =
+            now (Client.stream client (Inventory.Calls.watch { Filter = Types.Filter.All }) (StreamStop()) lines.Add)
+
+        equal expect "the stream: its outcome" (Ok()) streamed
+        equal expect "the stream: its items" [ line ] (List.ofSeq lines)
+
+        let export = Inventory.Calls.export ()
+
+        match now (Client.startJob client None export) with
+        | Error e -> expect (sprintf "the job did not start: %A" e) false
+        | Ok job ->
+            equal expect "the job's handle" "jQ7xL2r9mWvBn4KtZp0sYd" job.Handle
+            let states = ResizeArray<Job<byte[]>>()
+
+            let watched =
+                now (Client.watch client export.Method export.Read job.Handle (StreamStop()) states.Add)
+
+            equal expect "the watch: its outcome" (Ok()) watched
+
+            equal
+                expect
+                "the watch: the job's last state"
+                (Some(JobState.Succeeded [| 1uy; 2uy; 3uy |]))
+                (states |> Seq.tryLast |> Option.map _.State)
+
+        equal
+            expect
+            "the requests read as they arrived"
+            [ Base + "/Inventory/watch"; Base + "/" + Job.WatchRoute ]
+            (List.ofSeq opened)
+
+        equal expect "nothing abandoned: each body read to its end" false abandoned.Value
+
+        // Stopping a stream abandons the transport's stream under it.
+        let stop = StreamStop()
+
+        let stopped =
+            now (Client.stream client (Inventory.Calls.watch { Filter = Types.Filter.All }) stop (fun _ -> stop.Stop()))
+
+        equal expect "a stopped stream: its outcome" (Error CallError.Cancelled) stopped
+        equal expect "a stopped stream: the transport's stream, abandoned" true abandoned.Value
 
     case "every binary arguments vector the client writes, the server core reads back to the same arguments"
     <| fun expect ->

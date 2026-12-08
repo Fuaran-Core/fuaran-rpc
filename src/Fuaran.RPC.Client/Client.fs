@@ -14,7 +14,8 @@ type Client = {
     /// Where the host mounts its methods: a URL with no trailing solidus (section 5.1). A call goes to
     /// `{Base}/{contract}/{method}`.
     Base: string
-    /// The egress the caller supplies.
+    /// The egress the caller supplies: every profile's requests go through it, a body of text or of bytes, whole or
+    /// read as it arrives.
     Transport: IHttpTransport
     /// The header fields every request carries beside the binding's own: how the caller identifies itself, which is the
     /// host's to say (section 5.2).
@@ -28,26 +29,6 @@ type Client = {
     Deadline: TimeSpan
 }
 
-/// One request of the binary profile, as the caller's egress sends it: a `POST` to `Url` whose body is bytes
-/// (specification section 10.5).
-type BinaryHttpRequest = {
-    Url: string
-    Headers: (string * string) list
-    Body: byte[]
-}
-
-/// The response to a request of the binary profile: every header the host received, and the body's bytes as they
-/// arrived.
-type BinaryHttpResponse = {
-    StatusCode: int
-    Headers: (string * string) list
-    Body: byte[]
-}
-
-/// The egress a caller of the binary profile supplies beside its transport, whose bodies are text: one request whose
-/// body is bytes, sent, and its response. A failure to get a response is raised as an exception, as a transport's is.
-type BinaryEgress = BinaryHttpRequest -> Async<BinaryHttpResponse>
-
 /// One call to send in a batch (specification section 11): the method, its arguments document in canonical text, and
 /// its idempotency key, when it has one. Its labels are written qualified (`BatchItem.Method`), so a record of the same
 /// labels elsewhere is never inferred as one.
@@ -60,23 +41,6 @@ type BatchItem = {
     /// The call's idempotency key (section 11.4): the same on every attempt, and no other call's.
     Key: string option
 }
-
-/// The response to a request whose reply is read as it arrives: a stream (section 12) or a watch (section 13.5).
-type StreamResponse = {
-    StatusCode: int
-    /// Every header the host received.
-    Headers: (string * string) list
-    /// The next piece of the body as it arrives, or `None` at its end. A failure to read is raised as an exception,
-    /// as a transport's is.
-    Next: unit -> Async<byte[] option>
-    /// Abandon the response: close it, and the connection under it (section 12.6).
-    Abandon: unit -> unit
-}
-
-/// The egress a caller of the streaming and jobs profiles supplies beside its transport, whose replies are whole: one
-/// request sent, and its response, whose body is read piece by piece as it arrives. A failure to get a response is
-/// raised as an exception, as a transport's is.
-type StreamEgress = HttpRequest -> Async<StreamResponse>
 
 /// What stops a stream or a watch: the caller's side of abandoning it (section 12.6). Stopping abandons the request
 /// in flight; to the caller, the stream's outcome is then `cancelled`. Stopping a watch never cancels its job.
@@ -155,50 +119,65 @@ module Client =
         Negotiation.choose spoken served
         |> Option.filter (fun v -> not (List.contains v sent))
 
-    /// Whether an outcome leaves the caller not knowing if the call ran (section 5.7): `transport`, or `cancelled` by
-    /// the server. Every other outcome says the call ran, or that it did not.
-    let private unknown (outcome: Result<'Result, CallError>) : bool =
-        match outcome with
-        | Error(CallError.Transport _)
-        | Error CallError.Cancelled -> true
-        | _ -> false
+    /// How the transport reads a reply that is not a success, to decide whether to send the call again: the error
+    /// envelope decides, never the status, which is a courtesy to the machinery between the two sides (sections 5.5,
+    /// 5.7 and 6.8). An envelope that leaves the caller not knowing whether the call ran, `transport` or `cancelled`
+    /// by the server, is worth another attempt whatever its status: `Transient`, with the server's `Retry-After`. Any
+    /// other envelope says the call ran or that it did not, and is `Permanent` whatever its status, so it is the
+    /// outcome. A reply that is not an envelope came from something between the two sides and its outcome is
+    /// `transport` with its status; with no envelope to decide, the status is all there is, and the transport's own
+    /// rule reads it (`TransportError.classify`: a 429 or a 5xx `Transient`, any other `Permanent`), as it reads the
+    /// marker of a call an outbound budget refused before it was sent.
+    let classify (response: HttpResponse) : TransportError =
+        match Headers.tryFind TransportError.RefusedHeader response.Headers, Envelope.read response.Body with
+        | None, Ok(CallError.Transport _)
+        | None, Ok CallError.Cancelled ->
+            TransportError.Transient(response, TransportError.tryRetryAfter response.Headers)
+        | None, Ok _ -> TransportError.Permanent response
+        | _ -> TransportError.classify response
 
-    /// Send one request under the retry loop and read what came back. `exchange` sends it once and answers the
-    /// response, with its body as text, and the outcome read from it. An attempt is retried only when its outcome is
-    /// unknown and the transport finds the failure retry-worthy (no response, a 429 or a 5xx), and only for a method
-    /// declared idempotent: any other method is sent once (section 5.7). When the loop stops short: the caller's
-    /// cancellation is `cancelled`; a reply that arrived is read as any reply is; no reply is `transport` with no
-    /// status.
+    /// The retry policy a call is sent under: the client's for a method declared idempotent, and none for any other,
+    /// which is sent once (section 5.7).
+    let private policyFor (client: Client) (idempotent: bool) : RetryPolicy =
+        if idempotent then client.Policy else RetryPolicy.noRetry
+
+    /// The outcome of a call from what the retry loop answered. A success is read by `readReply`. When the loop stopped
+    /// short: the caller's cancellation is `cancelled`; a reply that arrived is read as any reply is; no reply is
+    /// `transport` with no status.
+    let private settled
+        (readReply: HttpResponse -> Result<'Result, CallError>)
+        (sent: Result<HttpResponse, RetryFailure>)
+        : Result<'Result, CallError> =
+        match sent with
+        | Ok response -> readReply response
+        | Error failure ->
+            match failure.Reason, failure.LastError with
+            | StopReason.Cancelled, _
+            | _, None -> Error CallError.Cancelled
+            | _, Some(TransportError.Transient(response, _))
+            | _, Some(TransportError.Permanent response) -> readReply response
+            | _, Some(TransportError.Network message) -> Error(CallError.Transport(message, None))
+            | _, Some(TransportError.Refused reason) -> Error(CallError.Transport(reason, None))
+
+    /// Send one request through the client's transport, under the transport's retry loop with the client's
+    /// classification (`classify`), and read what came back with `readReply`. An attempt is sent again only when the
+    /// classification finds it worth another (no reply, an envelope whose outcome is unknown, or a reply that is not an
+    /// envelope with a 429 or a 5xx), and only for a method declared idempotent.
     let private attempt
         (client: Client)
         (idempotent: bool)
         (readReply: HttpResponse -> Result<'Result, CallError>)
-        (exchange: unit -> Async<HttpResponse * Result<'Result, CallError>>)
+        (request: HttpRequest)
         : Async<Result<'Result, CallError>> =
         async {
-            let policy = if idempotent then client.Policy else RetryPolicy.noRetry
-
             let! sent =
-                RetryLoop.run client.Retry policy client.Deadline (fun _ -> async {
-                    let! response, outcome = exchange ()
+                HttpCall.sendWith classify client.Retry (policyFor client idempotent) client.Transport {
+                    Request = request
+                    IdempotencyKey = None
+                    Deadline = client.Deadline
+                }
 
-                    if unknown outcome && not (HttpResponse.isSuccess response) then
-                        return Error(TransportError.classify response)
-                    else
-                        return Ok outcome
-                })
-
-            return
-                match sent with
-                | Ok outcome -> outcome
-                | Error failure ->
-                    match failure.Reason, failure.LastError with
-                    | StopReason.Cancelled, _
-                    | _, None -> Error CallError.Cancelled
-                    | _, Some(TransportError.Transient(response, _))
-                    | _, Some(TransportError.Permanent response) -> readReply response
-                    | _, Some(TransportError.Network message) -> Error(CallError.Transport(message, None))
-                    | _, Some(TransportError.Refused reason) -> Error(CallError.Transport(reason, None))
+            return settled readReply sent
         }
 
     /// One attempt sequence under the highest schema version the caller speaks for the method, and after
@@ -233,10 +212,7 @@ module Client =
         | Error unsent -> return Error unsent
         | Ok body ->
             let under (version: int) =
-                attempt client call.Method.Method.Idempotent (read call.Read) (fun () -> async {
-                    let! response = client.Transport.Send(request client call.Method version body)
-                    return response, read call.Read response
-                })
+                attempt client call.Method.Method.Idempotent (read call.Read) (request client call.Method version body)
 
             return! negotiated call.Method.Method.Serves under
     }
@@ -244,20 +220,19 @@ module Client =
     /// The request of one call in the binary encoding (section 10.5): the request of section 5.2 with
     /// `Content-Type: application/cbor`, `Accept: application/cbor`, and the binary document of the arguments as the
     /// body.
-    let binaryRequest (client: Client) (d: MethodDescriptor) (version: int) (body: byte[]) : BinaryHttpRequest =
+    let binaryRequest (client: Client) (d: MethodDescriptor) (version: int) (body: byte[]) : HttpByteRequest =
         let media = Encoding.mediaType Encoding.Binary
 
-        {
-            Url = client.Base + "/" + MethodDescriptor.route d
-            Headers =
-                client.Headers
-                @ [ "Content-Type", media; Negotiation.Header, string version; "Accept", media ]
-            Body = body
-        }
+        HttpByteRequest.post
+            (client.Base + "/" + MethodDescriptor.route d)
+            (client.Headers
+             @ [ "Content-Type", media; Negotiation.Header, string version; "Accept", media ])
+            body
 
     /// A response of the binary profile with its body as text: the body of an error reply is an envelope in JSON
-    /// (section 10.5), and bytes that are not UTF-8 are no envelope.
-    let private asText (response: BinaryHttpResponse) : HttpResponse = {
+    /// (section 10.5), and bytes that are not UTF-8 are no envelope. The client's own strict reading, not the
+    /// transport's `HttpByteResponse.toText`, which reads such bytes as U+FFFD.
+    let private asText (response: HttpByteResponse) : HttpResponse = {
         StatusCode = response.StatusCode
         Headers = response.Headers
         Body = Utf8.decode response.Body |> Option.defaultValue ""
@@ -268,7 +243,7 @@ module Client =
     /// `reply`; a 200 of any other media type is `decode` with subject `reply` and `InvalidJson` at the empty path,
     /// because its body is not a document of the encoding the caller asked for. For a method that answers nothing the
     /// call succeeded and no body is read. Every other status is read as `read` reads it: an error envelope in JSON.
-    let readBinary (call: Call<'Result>) (response: BinaryHttpResponse) : Result<'Result, CallError> =
+    let readBinary (call: Call<'Result>) (response: HttpByteResponse) : Result<'Result, CallError> =
         let refused (refusal: DecodeError) =
             Error(CallError.Decode(DecodeSubject.Reply, [ refusal ]))
 
@@ -290,14 +265,15 @@ module Client =
         | _ -> read call.Read (asText response)
 
     /// Send a call in the binary encoding and answer its outcome (section 10.5). The arguments document the call
-    /// holds as canonical text is sent as its binary document, through `egress`, and a reply to a call that ran is
-    /// read from its binary document; versions are negotiated and an idempotent method retried as `send` does. A
-    /// failure is read from its envelope in JSON, as always.
+    /// holds as canonical text is sent as its binary document, through the client's transport (`SendBytes`), and a
+    /// reply to a call that ran is read from its binary document; versions are negotiated and an idempotent method
+    /// retried as `send` does, under the transport's retry loop with the client's classification. A failure is read
+    /// from its envelope in JSON, as always, the body read strictly as UTF-8.
     ///
     /// When the server answers `rejected`, category `user`, with status 415, it does not serve the profile and did
     /// not run the call: the call is then sent once more by `send`, in JSON, whatever the method declares, and that
     /// is the outcome.
-    let sendBinary (egress: BinaryEgress) (client: Client) (call: Call<'Result>) : Async<Result<'Result, CallError>> = async {
+    let sendBinary (client: Client) (call: Call<'Result>) : Async<Result<'Result, CallError>> = async {
         match
             call.Body
             |> Result.bind (fun text ->
@@ -309,12 +285,32 @@ module Client =
             // The status of the last reply read: what tells a refusal at check 3 from another `user` rejection.
             let status = ref 0
 
-            let under (version: int) =
-                attempt client call.Method.Method.Idempotent (read call.Read) (fun () -> async {
-                    let! response = egress (binaryRequest client call.Method version body)
-                    status.Value <- response.StatusCode
-                    return asText response, readBinary call response
-                })
+            let under (version: int) = async {
+                let request = binaryRequest client call.Method version body
+
+                // The transport's loop with the client's classification, as `attempt` sends a call: the loop is driven
+                // here so that the classification, and the reply the outcome is read from, see the body as the
+                // client reads it, strictly.
+                let! sent =
+                    RetryLoop.run
+                        client.Retry
+                        (policyFor client call.Method.Method.Idempotent)
+                        client.Deadline
+                        (fun _ -> async {
+                            let! response = client.Transport.SendBytes request
+                            status.Value <- response.StatusCode
+
+                            if HttpByteResponse.isSuccess response then
+                                return Ok response
+                            else
+                                return Error(classify (asText response))
+                        })
+
+                return
+                    match sent with
+                    | Ok response -> readBinary call response
+                    | Error failure -> settled (read call.Read) (Error failure)
+            }
 
             let! outcome = negotiated call.Method.Method.Serves under
 
@@ -338,10 +334,7 @@ module Client =
                 Headers = client.Headers @ extra
         }
 
-        attempt withExtra call.Method.Method.Idempotent (read call.Read) (fun () -> async {
-            let! response = client.Transport.Send(request withExtra call.Method version body)
-            return response, read call.Read response
-        })
+        attempt withExtra call.Method.Method.Idempotent (read call.Read) (request withExtra call.Method version body)
 
     /// The request of a batch (section 11.1): `POST` to `{Base}/$batch`, `Content-Type` and `Accept`
     /// `application/json`, the caller's own fields, and the batch as the body; or why the calls are no batch.
@@ -415,10 +408,7 @@ module Client =
                 client
                 (items |> List.forall (fun (item, _) -> item.Method.Method.Idempotent))
                 (readBatch methods)
-                (fun () -> async {
-                    let! response = client.Transport.Send batchRequest
-                    return response, readBatch methods response
-                })
+                batchRequest
 
     /// A call that reads a reply as its text: what a batch's call is sent alone as.
     let private asCall (item: BatchItem) : Call<string option> = {
@@ -560,8 +550,16 @@ module Client =
                  @ [ "Content-Type", "application/json"; "Accept", Stream.MediaType ])
                 body)
 
+    /// The response to a request of a stream or a watch, read as it arrives through the client's transport
+    /// (`StreamBytes`), with the reader's guarantees held (`HttpByteStream.guard`): nothing is answered after it is
+    /// abandoned, and the host's abandon is reached once.
+    let private opened (client: Client) (request: HttpRequest) : Async<HttpByteStream> = async {
+        let! response = client.Transport.StreamBytes(HttpByteRequest.ofText request)
+        return HttpByteStream.guard response
+    }
+
     /// The whole body of a response read as it arrives, for a reply that is not a stream.
-    let private drained (response: StreamResponse) : Async<byte[]> = async {
+    let private drained (response: HttpByteStream) : Async<byte[]> = async {
         let pieces = ResizeArray<byte[]>()
         let mutable reading = true
 
@@ -590,7 +588,7 @@ module Client =
         (itemOf: JVal -> Result<'Item, DecodeError>)
         (stop: StreamStop)
         (deliver: 'Item -> unit)
-        (response: StreamResponse)
+        (response: HttpByteStream)
         : Async<Result<unit, CallError>> =
         async {
             let media =
@@ -671,13 +669,12 @@ module Client =
                     }
         }
 
-    /// Send a call of a method of shape `stream` through `egress` and hand each result to `deliver` as its frame
-    /// arrives (section 12): `call.Read` reads one result. The outcome is success at the stream's `end`, the envelope
+    /// Send a call of a method of shape `stream` through the client's transport and hand each result to `deliver` as
+    /// its frame arrives (section 12): `call.Read` reads one result. The outcome is success at the stream's `end`, the envelope
     /// at an `error` frame, and `cancelled` once `stop` has stopped it, which abandons the request. A request
     /// answered `versionUnsupported` before the stream began is sent once more, as `send` sends a call; a stream is
     /// otherwise not sent again, since calling it again begins it again.
     let stream
-        (egress: StreamEgress)
         (client: Client)
         (call: Call<'Item>)
         (stop: StreamStop)
@@ -696,7 +693,7 @@ module Client =
                         return Error CallError.Cancelled
                     else
                         try
-                            let! response = egress (streamRequest client call.Method version body)
+                            let! response = opened client (streamRequest client call.Method version body)
                             return! readStream itemOf stop deliver response
                         with ex ->
                             return Error(CallError.Transport(ex.Message, None))
@@ -733,12 +730,11 @@ module Client =
                 State = JobState.Succeeded r
             })
 
-    /// Watch a job by its handle through `egress` (section 13.5), handing each state to `deliver` as it arrives: the
+    /// Watch a job by its handle through the client's transport (section 13.5), handing each state to `deliver` as it arrives: the
     /// job as it stands, each change, then its terminal state. `read` reads the job's result, as the call that
     /// started it reads one. The outcome is success at the watch's `end`; stopping it with `stop` abandons the watch
     /// and never the job, which runs on under its handle, so watching again takes it up where it is.
     let watch
-        (egress: StreamEgress)
         (client: Client)
         (d: MethodDescriptor)
         (readResult: string option -> Result<'Result, CallError>)
@@ -763,7 +759,7 @@ module Client =
                     |> Result.bind (fun job -> typedJob readResult job |> Result.mapError refusalOf)
 
                 try
-                    let! response = egress request
+                    let! response = opened client request
                     return! readStream itemOf stop deliver response
                 with ex ->
                     return Error(CallError.Transport(ex.Message, None))
@@ -810,10 +806,7 @@ module Client =
             }
 
             let under (version: int) =
-                attempt withKey call.Method.Method.Idempotent (readJob call) (fun () -> async {
-                    let! response = client.Transport.Send(request withKey call.Method version body)
-                    return response, readJob call response
-                })
+                attempt withKey call.Method.Method.Idempotent (readJob call) (request withKey call.Method version body)
 
             return! negotiated call.Method.Method.Serves under
     }

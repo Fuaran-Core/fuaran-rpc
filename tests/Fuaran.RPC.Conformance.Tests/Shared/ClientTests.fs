@@ -8,6 +8,7 @@
 module Fuaran.RPC.Conformance.Tests.ClientTests
 
 open System
+open Fuaran.Core
 open Fuaran.RPC
 open Fuaran.RPC.Tests.Check
 open Fuaran.RPC.Conformance.Tests.Stock
@@ -217,6 +218,107 @@ let cases: Case list = [
 
             equal expect (sprintf "%A: the outcome" e) (Error e) outcome
             equal expect (sprintf "%A: the attempts" e) 1 (List.length script.Sent)
+
+    case "the envelope decides whether a call is sent again, never the status it came with"
+    <| fun expect ->
+        // Section 6.8 lets a host send an envelope with another status, and section 5.5 forbids deciding on the status
+        // what the envelope decides: an outcome the envelope leaves unknown is sent again, whatever its status.
+        for status, e in
+            [
+                400, CallError.Cancelled
+                409, CallError.Transport("the warehouse did not answer", None)
+            ] do
+            let script, outcome =
+                sendOver [ Reply(status, envelope e); Reply(200, lineText) ] get
+
+            equal expect (sprintf "get, %A with status %d: the outcome" e status) (Ok line) outcome
+            equal expect (sprintf "get, %A with status %d: the attempts" e status) 2 (List.length script.Sent)
+
+        // And an outcome the envelope says is known is the outcome, whatever its status.
+        for status, e in
+            [
+                503, CallError.Rejected(Category.System, "the store is down")
+                502, CallError.Declined "only 3 on hand"
+            ] do
+            let script, outcome =
+                sendOver [ Reply(status, envelope e); Reply(200, lineText) ] get
+
+            equal expect (sprintf "get, %A with status %d: the outcome" e status) (Error e) outcome
+            equal expect (sprintf "get, %A with status %d: the attempts" e status) 1 (List.length script.Sent)
+
+    case "the client's classification reads the envelope, and the status only where there is none"
+    <| fun expect ->
+        let reply (status: int) (headers: (string * string) list) (body: string) : HttpResponse = {
+            StatusCode = status
+            Headers = headers
+            Body = body
+        }
+
+        let cancelled = reply 503 [ "Retry-After", "7" ] (envelope CallError.Cancelled)
+
+        equal
+            expect
+            "cancelled by the server, with its retry-after"
+            (TransportError.Transient(cancelled, Some(TimeSpan.FromSeconds 7.0)))
+            (Client.classify cancelled)
+
+        let system =
+            reply 500 [] (envelope (CallError.Rejected(Category.System, "the store is down")))
+
+        equal expect "rejected, system" (TransportError.Permanent system) (Client.classify system)
+
+        let limited =
+            reply 429 [ "Retry-After", "30" ] (envelope (CallError.Rejected(Category.RateLimit 30, "thirty a minute")))
+
+        equal expect "rejected, rateLimit: the outcome" (TransportError.Permanent limited) (Client.classify limited)
+
+        let page = reply 503 [] "<html>restarting</html>"
+        equal expect "no envelope, status 503" (TransportError.Transient(page, None)) (Client.classify page)
+        let missing = reply 404 [] "<html>no such page</html>"
+        equal expect "no envelope, status 404" (TransportError.Permanent missing) (Client.classify missing)
+        let budget = reply 429 [ TransportError.RefusedHeader, "1" ] "quota spent"
+        equal expect "an outbound budget's refusal" (TransportError.Refused "quota spent") (Client.classify budget)
+
+    case "a stream is never sent again, whatever its reply"
+    <| fun expect ->
+        let opened = ref 0
+
+        let transport =
+            { new IHttpTransport with
+                member _.Send _ = async { return failwith "a stream was sent whole" }
+
+                member _.Stream(_, _) = async { return failwith "a stream was sent as text" }
+
+                member _.SendBytes _ = async { return failwith "a stream was sent whole" }
+
+                member _.StreamBytes _ = async {
+                    opened.Value <- opened.Value + 1
+                    let body = ref (Some(Hash.utf8Bytes (envelope CallError.Cancelled)))
+
+                    return {
+                        HttpByteStream.StatusCode = 503
+                        Headers = [ "Content-Type", "application/json" ]
+                        Next =
+                            fun () -> async {
+                                let piece = body.Value
+                                body.Value <- None
+                                return piece
+                            }
+                        Abandon = ignore
+                    }
+                }
+            }
+
+        let client = {
+            Client.create "https://stock.test/rpc" transport with
+                Retry = virtualHost (fun () -> false)
+        }
+
+        let outcome =
+            now (Client.stream client (Inventory.Calls.watch { Filter = Types.Filter.All }) (StreamStop()) ignore)
+
+        equal expect "the outcome: the envelope" (Error CallError.Cancelled) outcome
+        equal expect "the requests" 1 opened.Value
 
     case "a reply this binding did not write is transport with the reply's status"
     <| fun expect ->

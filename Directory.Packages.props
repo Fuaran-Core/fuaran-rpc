@@ -6,7 +6,7 @@
     <FuaranCoreVersion>0.47.1</FuaranCoreVersion>
     <!-- The one version the Fuaran.Transport package is pinned at: one property for its producing repository. A public
          package on nuget.org, restored from there like every other. -->
-    <FuaranTransportVersion>0.1.1</FuaranTransportVersion>
+    <FuaranTransportVersion>0.2.0</FuaranTransportVersion>
     <!-- The one version the Fuaran.MVU package is pinned at: one property for its producing repository. A public
          package on nuget.org. -->
     <FuaranMvuVersion>0.2.0</FuaranMvuVersion>
