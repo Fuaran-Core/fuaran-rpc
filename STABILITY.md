@@ -54,8 +54,38 @@ than the slot already holds advances it.
 ## 0.2.0
 
 A draft slot: untagged and unpublished. fuaran-core#787 opened it at 0.1.1 with an additive change, and fuaran-core#788
-advanced it to 0.2.0 with a breaking one, against a moved specification pin; fuaran-core#786 rides it with another
-breaking change, and the number does not move. All five packages ship at it.
+advanced it to 0.2.0 with a breaking one, against a moved specification pin; fuaran-core#786 and fuaran-core#790 ride
+it with further breaking changes, and the number does not move. All five packages ship at it.
+
+### fuaran-core#790: the runtime enforces replies and places every effect
+
+Breaking under the rules above: a closed union loses a case, a record field changes type, the text of an idempotency
+key changes, and the `Fuaran.MVU` pin moves to 0.3.0, whose `Handled` and `Started` an application's interpreter
+holds. The specification pin does not move. The `Fuaran.MVU` runtime now does three things the performer stood in for
+(DECISIONS D53):
+
+- `Fuaran.RPC.MVU`, removed: the case `PerformerReport.ReplyRefused`, and the dependency on `Fuaran.Core.AiSurface`.
+  The package depends on FSharp.Core, `Fuaran.RPC`, `Fuaran.RPC.Client` and `Fuaran.MVU` only; `Fuaran.MVU` 0.3.0 is
+  built on the `Fuaran.Core` version this repository pins, so the closure still holds one.
+- `Fuaran.RPC.MVU`, changed: `BatchElement.Key` is `string option`. A call's key is `Some`; a query's fetch carries
+  `None`, because the runtime hands a resource no placement. A sender of a host's own, and a `fields` function given to
+  `BatchSender.singlyWith`, handle `None`; `BatchSender.batched` sends no key for such an element.
+- `Fuaran.RPC.MVU`, changed: the text of a key. Its third part is the sequence number of the step that emitted the
+  call, as the runtime hands it, and its fourth the call's position among that step's effects; it was the performer's
+  count of drains and the position in the drain. A boot's calls are keyed under step zero. A job's start is keyed the
+  same way. A host that restores the runtime from its log restores the `Session` at the same incarnation, and an
+  outstanding call the restore sends again carries the key its first attempt carried; a host that boots the runtime
+  afresh calls `Session.reload`, as before.
+- `Fuaran.RPC.MVU`, added: `MethodKind.reply`, the label every message the performer hands over for a method carries.
+- What a caller sees of a reply of an undeclared kind. Before, the performer dropped it and reported
+  `ReplyRefused(method, replyKind)` through `PerformerOptions.Report`. Now the performer hands it over labelled with
+  its kind and the runtime refuses it: the application still receives no message for the call, and the host learns of
+  it from the runtime's report, `EnvelopeNotAccepted(ReplyUndeclared(kindId, replyKind), _, _)`, no longer from the
+  performer's. The refused answer spends the call's one answer. A stream's item and a job's start and watch event are
+  now checked the same way; the performer labels each with `MethodKind.reply`, so none is refused.
+- `Fuaran.RPC.Generator`: the generated `replyKind`'s comment says the runtime refuses another kind. No generated name
+  changes.
+- `Fuaran.RPC`, `Fuaran.RPC.Client` and `Fuaran.RPC.Server`: unchanged.
 
 ### fuaran-core#786: the client uses the one transport
 

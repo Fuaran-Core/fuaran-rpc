@@ -991,3 +991,54 @@ strictly (D51), so the decision and the outcome see the same text.
 
 **A stream is never sent again (D36).** A stream and a watch are opened once, not under the retry loop, and the
 classification is never asked about them.
+
+## D53 — The runtime enforces a kind's replies and places every effect, and the performer's stand-ins for both retire; D20, D22, D24 and D38 amended (2026-12-08, fuaran-core#790)
+
+**Decided.** The `Fuaran.MVU` pin moves to 0.3.0. That version refuses a message whose kind the `Replies` of its
+effect kind does not declare (`NotAccepted.ReplyUndeclared`, reported to the host as `EnvelopeNotAccepted`), hands
+every performer the placement of its effect (`Handled.Perform : Placement -> Performance`, `Placement = { Sequence;
+Position }`), and is built on the `Fuaran.Core` version this repository pins. Each was something this package stood
+in for, and each stand-in goes:
+
+- **The replies check (D24, amended).** `Delivery.reader` no longer compares a reply's kind with the method's kind,
+  and `PerformerReport.ReplyRefused` is removed. Every message the performer hands over is labelled with its kind,
+  as `Deliver<'msg> = string -> 'msg -> unit` requires: an answer and a query's reply with the kind `kindOf` names,
+  a stream's item, a job's start and a job's watch event with `MethodKind.reply`, the method's name, which
+  `MethodKind.replies` declares. A mislabelled reply is refused by the runtime and reported to the host; the
+  application receives nothing for the call, as it received nothing when the performer refused it. What changes is
+  where the report goes: to the host's runtime report, no longer to `PerformerOptions.Report`. The runtime also
+  checks what the performer never did, every stream item and job event, so those are labelled too, and a test runs
+  each emitter through the runtime and finds nothing refused.
+- **The drain counter (D22, amended).** The performer's step count is deleted. A call's key is
+  `IdempotencyKey.make session placement.Sequence placement.Position`: the sequence of the step that emitted its
+  effect, the runtime's own, and the effect's position among that step's effects. A job's start is keyed the same
+  way (D38, amended: its key is no longer "of its own" count but its placement's). The runtime's restore sends an
+  outstanding effect again under the placement it was first emitted under, so the call carries the key its first
+  attempt carried, and a resumed runtime numbers its steps past the last the log recorded, so its own calls make no
+  earlier key. A test restores a session with an outstanding read and shows both. No test held this before: the
+  ordering suite asserts nothing about a restore.
+- **The direct `Fuaran.Core.AiSurface` pin (D20, amended).** The pin in `Directory.Packages.props` and the reference
+  in the project are deleted, and the package depends on FSharp.Core, `Fuaran.RPC`, `Fuaran.RPC.Client` and
+  `Fuaran.MVU` only. A package test now reads the restore graph NuGet wrote for the project and holds every
+  `Fuaran.Core` package in it to the one pinned version; on `Fuaran.MVU` 0.2.0 without the pin the same test reads
+  two.
+
+**The incarnation stays in the key.** The placement is unique within one runtime's numbering: a restore of the log
+continues it, and a runtime booted afresh starts it again at zero. A host that keeps the nonce across a fresh boot,
+which it must for a server to recognise a retried call, would make the earlier load's keys again for other calls
+without the incarnation, and the reload test shows it does not. So the incarnation now counts the times the
+runtime's numbering started afresh in the session: a host that restores the runtime from its log restores the
+session at the same incarnation, and one that boots afresh calls `Session.reload`. Dropping the incarnation was
+considered and not taken for that reason; keeping it costs a restore nothing, since a restore keeps the incarnation.
+
+**A query's fetch carries no key.** The runtime hands a resource no placement, so a query's fetch, at its start and
+again after a write, has nothing to key it by. `BatchElement.Key` becomes `string option`, `None` for such a fetch:
+a read, which specification section 11.4 lets a caller send with no key and section 5.7 lets it send again. A
+counter kept only for fetches was considered and not taken: it would be the drain counter again, and a key a
+key-keeping server holds would answer a fetch after a write with the answer before it. Equal reads share the
+element, and so the key, of the first.
+
+**What did not change.** Which calls share an element, what is sent together, the order replies are delivered in,
+the cache and its staleness, and the `alone` partition (D47) are as they were. The keys, ordering and profile
+suites assert what they asserted, except that an expected key now reads the sequence of the step that emitted the
+call where it read the drain's ordinal: the boot's calls are keyed under step zero.
