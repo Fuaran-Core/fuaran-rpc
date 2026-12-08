@@ -1113,15 +1113,7 @@ const sendBatchOf = async (http: Http, base: string, items: readonly BatchItem<u
     return replies;
   }
   const outcomes: (Reply<unknown> | undefined)[] = items.map(() => undefined);
-  const keys = new Set<string>();
-  const sendable: { readonly at: number; readonly item: BatchItem<unknown>; readonly version: number }[] = [];
-  items.forEach((item, at) => {
-    if (item.key !== undefined && (!isKey(item.key) || keys.has(item.key))) outcomes[at] = fail(keyRefused(item.key));
-    else {
-      if (item.key !== undefined) keys.add(item.key);
-      sendable.push({ at, item, version: Math.max(...item.call.serves) });
-    }
-  });
+  const sendable = items.map((item, at) => ({ at, item, version: Math.max(...item.call.serves) }));
   const sendAlone = async (list: typeof sendable, version?: (s: (typeof sendable)[number]) => number) => {
     for (const s of list) outcomes[s.at] = await alone(http, base, s.item.call, s.item.key, version?.(s));
   };
@@ -1159,14 +1151,28 @@ const sendBatchOf = async (http: Http, base: string, items: readonly BatchItem<u
  * Send calls as batches and answer each call's outcome, at its own result type, in their order (section 11). More
  * than 32 calls are sent as several batches, one after another; one call is sent alone, as section 11.8 says a lone
  * call should be. Each call goes under the highest version its method serves and carries its key, which must be
- * of the form of section 11.4 and no other call's: a call whose key is not is refused unsent, `decode` with subject
- * `arguments`. A call answered `versionUnsupported` is sent once more, under the version section 7.4 chooses, in a
+ * of the form of section 11.4 and no other call's in the whole list, across its batches: a call whose key is not is
+ * refused unsent, `decode` with subject `arguments`, and the first call that carries a key is sent. A call answered `versionUnsupported` is sent once more, under the version section 7.4 chooses, in a
  * later batch. A server that answers `refused`, reason `unknownMethod`, serves no batches and ran nothing: each
  * call is then sent alone. A call of a method that declares `alone` is never put in a batch: it is sent alone, and
  * its outcome keeps its place. Nothing else is sent again, as `send` sends nothing again.
  */
-export const sendBatch = async <const I extends readonly BatchItem<unknown>[]>(http: Http, base: string, items: I): Promise<BatchReplies<I>> =>
-  (await sendBatchOf(http, base, items)) as BatchReplies<I>;
+export const sendBatch = async <const I extends readonly BatchItem<unknown>[]>(http: Http, base: string, items: I): Promise<BatchReplies<I>> => {
+  // Keys are checked over every call before a long run is split, so a key is no other call's in any of its batches.
+  const outcomes: Reply<unknown>[] = [];
+  const keys = new Set<string>();
+  const sendable: { readonly at: number; readonly item: BatchItem<unknown> }[] = [];
+  items.forEach((item, at) => {
+    if (item.key !== undefined && (!isKey(item.key) || keys.has(item.key))) outcomes[at] = fail(keyRefused(item.key));
+    else {
+      if (item.key !== undefined) keys.add(item.key);
+      sendable.push({ at, item });
+    }
+  });
+  const replies = await sendBatchOf(http, base, sendable.map((s) => s.item));
+  sendable.forEach((s, i) => (outcomes[s.at] = replies[i] ?? fail({ $type: "transport", message: "the call was not answered" })));
+  return outcomes as unknown as BatchReplies<I>;
+};
 
 // ---- streams (section 12) ----
 

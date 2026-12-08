@@ -1081,3 +1081,11 @@ is sent twice. This client looks across the whole `sendBatch`, as section 11.4's
 generated client is not changed here. `Fuaran.RPC.MVU` makes every key unique (`IdempotencyKey.make`) and a query's
 fetch carries none, so no drain meets either refusal, and its suites are unchanged.
 
+## D56 — The generated TypeScript `sendBatch` checks keys over the whole list before it splits; D55 amended (2026-12-08)
+
+**Decided.** The generated client's `sendBatch` refuses a malformed key, or one an earlier call of the same list
+carries, before it splits a run of more than 32 calls, so a key repeated across two of those batches is refused,
+`decode` with subject `arguments`, at its index, and the first call that carries it is sent (section 11.4). Within one
+batch nothing changes. The split is then made over the calls that are sent, as the F# client makes it. The difference
+D55 recorded is gone: the two clients now agree. The goldens' `client.ts` moves with the runtime it embeds.
+

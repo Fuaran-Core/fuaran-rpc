@@ -289,6 +289,17 @@ const batches = async (): Promise<void> => {
   same("batch: the batch itself carries no schema header", undefined, many.sent[0]?.headers["Fuaran-Rpc-Schema"]);
   same("batch: a call sent alone carries its key in the header", "k32", many.sent[1]?.headers["Fuaran-Rpc-Idempotency-Key"]);
 
+  // A key repeated across the split of a run of more than 32 calls is another call's key all the same (section 11.4).
+  const across = Array.from({ length: 33 }, (_, i) => ({ call: InventoryCalls.count(), key: i === 32 ? "k0" : "k" + i }));
+  const acrossFake = fake([{ status: 200, body: replies32 }]);
+  const acrossOutcomes = await sendBatch(acrossFake.http, "", across);
+  same("batch: a key repeated across the split is refused unsent; the first batch is sent", ["/$batch"], acrossFake.sent.map((r) => r.url));
+  same(
+    "batch: the call that repeats a key across the split is refused at its index, decode",
+    [0, 31, "decode"],
+    [acrossOutcomes[0]?.ok ? acrossOutcomes[0].value : -1, acrossOutcomes[31]?.ok ? acrossOutcomes[31].value : -1, acrossOutcomes[32]?.ok ? "" : acrossOutcomes[32]?.error.$type],
+  );
+
   const mixed = fake([{ status: 200, body: '{"replies":[{"$type":"result","value":' + stockText + '},{"$type":"error","error":{"$type":"declined","message":"no"}},{"$type":"done"}]}' }]);
   const typed = await sendBatch(mixed.http, "", [
     { call: InventoryCalls.get({ sku: "A-1" }) },
