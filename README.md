@@ -111,21 +111,27 @@ under the version negotiation chooses, never a third time. It sends a call again
 `transport`, or `cancelled` by the server) only for a method declared `idempotent`, under the transport's retry
 policy, backoff and deadline; any other method is sent once, and a known outcome is never retried.
 
-`Client.sendBinary` sends the same call in the binary encoding. The transport of `Fuaran.Transport` carries text
-bodies, so the bytes go through a function the caller supplies (`BinaryEgress`, from a `BinaryHttpRequest` to a
-`BinaryHttpResponse`); versions and retries are as above. A server that does not serve the profile answers status
-415 before it runs anything, and the call is then sent once more in JSON. A caller that never calls `sendBinary`
-sends what it sent before.
+Whether an outcome is unknown is the error envelope's to say, never the reply's status: an envelope `transport` or
+`cancelled` is sent again (for an idempotent method) whatever status it came with, any other envelope is the outcome
+whatever its status, and only a reply that is no envelope is judged by its status. `Client.classify` is that reading,
+which the client hands the transport's retry loop.
+
+`Client.sendBinary` sends the same call in the binary encoding, through the same transport (its `SendBytes`);
+versions and retries are as above. A server that does not serve the profile answers status 415 before it runs
+anything, and the call is then sent once more in JSON. A caller that never calls `sendBinary` sends what it sent
+before. The transport must carry bytes: build it with `HttpTransport.ofSendBytes`, or over an HTTP client that
+implements all four members; one built with `HttpTransport.ofSend` carries text alone.
 
 ```fsharp
-let! outcome = Client.sendBinary myByteSend client (Shop.Contracts.Catalogue.Calls.get { Id = "i-1" })
+let client = Client.create "https://shop.example/rpc" (HttpTransport.ofSendBytes myByteSend)
+let! outcome = Client.sendBinary client (Shop.Contracts.Catalogue.Calls.get { Id = "i-1" })
 ```
 
 `Client.sendBatch` sends several calls as one request of the batching profile, each with its key, and answers each
 call's outcome in their order; a run of more than 32 calls goes as several batches, one call goes alone, a call of a
 method declared `alone` goes alone, and a server that serves no batches is sent each call alone. `Client.stream` and `Client.watch` read a stream, or a job's watch,
-through a `StreamEgress` the caller supplies, whose response body is read piece by piece as it arrives, and hand each
-item over as its frame is read; a `StreamStop` abandons the request, and stopping a watch never cancels its job.
+through the transport's `StreamBytes`, whose response body is read piece by piece as it arrives, and hand each item
+over as its frame is read; a `StreamStop` abandons the transport's stream, and stopping a watch never cancels its job.
 `Client.startJob` starts a job and answers it with its handle.
 
 **`Fuaran.RPC.Server`** is the server core, with no web framework in it. A table is built from dispatch entries,
@@ -209,7 +215,8 @@ let interpreter: Interpreter<Msg, Effect, Resource> = {
   handed over as it arrives, and when the model stops listing it, its request is abandoned. A job is started as an
   effect (`<Contract>Job`), and answered with its handle; the model keeps the handle, and a watch
   (`<Contract>Watch`) is a resource keyed by it. Stopping a watch never cancels the job, and a session restored from
-  the model watches the job again by its handle. Both read through the `StreamEgress` the host sets in `Egress`.
+  the model watches the job again by its handle. Both read through the transport of the client the performer is built
+  with.
 - **Threads.** The performer is not synchronised. A host with one thread, such as a browser, needs nothing; a host
   with several sets `Enter` so that a sender's answer runs under the lock that guards its runtime.
 

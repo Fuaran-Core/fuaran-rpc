@@ -912,3 +912,82 @@ fields (`ContractDocument.Alone` and `Authors`, `MethodDescriptor.Alone` and `Au
 version on 0.x. The negative path index of
 section 6.9 needed no change here: `Envelope.read` already refused it at the item, as the specification now says
 (D2), and `negotiation/field-lines` needed none either: `Negotiation.version` already strips nothing (D15).
+
+## D51 — The client sends every profile through `IHttpTransport`, and the two egress seams retire; D27, D36 and D38 amended (2026-12-08, fuaran-core#786)
+
+**Decided.** `Fuaran.Transport` 0.2.0 gives `IHttpTransport` two byte members: `SendBytes`, a request and a response
+whose bodies are bytes, and `StreamBytes`, a response answered once its status and header fields have arrived, whose
+body is pulled piece by piece and which can be abandoned. The pin moves to it, and the client sends every profile
+through the one transport a caller gives it:
+
+- `Client.sendBinary` takes no egress. It sends through `SendBytes`, and is otherwise as D27 says: versions negotiated,
+  an idempotent method retried, and one resend in JSON after a 415. It stays a function of its own rather than folding
+  into `Client.send`: which encoding a call is sent in is the caller's choice, and `send` keeps the signature and the
+  wire it has.
+- `Client.stream` and `Client.watch` take no egress. Each opens its response through `StreamBytes`, under
+  `HttpByteStream.guard`, so that nothing is handed over after the response is abandoned whatever the host does, and
+  `Client.readStream` reads an `HttpByteStream`. A `StreamStop` abandons the transport's stream. The reading rules of
+  D36 are unchanged: the body is read to its end, and a stream is never sent again.
+- `PerformerOptions.Egress` is removed, and the performer reads a stream and a watch through `PerformerOptions.Client`.
+  Its branch for a host with no egress, which ended a stream at once in a transport error, has nothing left to stand
+  for: a client always has a transport.
+- Removed with the seams: `BinaryHttpRequest`, `BinaryHttpResponse`, `BinaryEgress`, `StreamResponse` and
+  `StreamEgress`. The transport's `HttpByteRequest`, `HttpByteResponse` and `HttpByteStream` are field for field what
+  they were.
+
+An error reply of the binary profile is still read strictly: bytes that are not UTF-8 are no envelope (section 2.1),
+where the transport's `HttpByteResponse.toText` reads them as U+FFFD. The client names its reader in full
+(`Fuaran.RPC.Utf8.decode`), because the transport's own `Utf8` module is internal on .NET but in scope under Fable,
+which compiles the package from source.
+
+A host builds a transport that carries bytes with `HttpTransport.ofSendBytes`, or implements the four members over its
+HTTP client. One built with `HttpTransport.ofSend` carries text alone and raises `NotSupportedException` from its byte
+members: with it the core profile and batches work, and the binary profile, a stream and a watch end in `transport`.
+
+**D36 corrected.** D36 says that "`Fuaran.Transport` carries whole bodies". That was not so when it was written: the
+transport's `Stream` member already delivered a success body to a callback in text chunks as it arrived. What the
+transport lacked, and what a stream of this binding needs, was a body of bytes, a reader that answers the status and
+the header fields before the body, so that `Content-Type` is checked first (section 12.5), and a way to abandon the
+response (section 12.6). The rest of D36 stands.
+
+**D27 and D38 amended.** D27's `BinaryEgress`, and its reason, a transport that carried text bodies alone, are gone.
+D27's note that the performer's sender sends through `Client.send` still holds: a sender over `Client.sendBinary` is
+no longer blocked by the transport, and is not added here, because nothing asks for it. D38's sentence that
+`PerformerOptions` gains `Egress`, and that `optionsOver` sets no egress, is replaced by the above. D25, D26 and D28
+to D32 were read for the seams: none describes one (D26's "a later seam" is a codec over bytes, not an egress), so
+none is amended.
+
+**Version.** Removing a public type, a parameter and a record field is breaking. It rides the draft slot 0.2.0, which
+fuaran-core#788 opened with a breaking change, and the number does not move (STABILITY).
+
+## D52 — The client tells the transport which replies are worth another attempt, by their envelope (2026-12-08, fuaran-core#786)
+
+**Decided.** `Client.classify` reads a reply that is not a success into the `TransportError` the transport's retry loop
+decides on, and the client hands it to the transport: `HttpCall.sendWith Client.classify` for every call sent as text
+(a call, a call sent alone, a batch and a job's start). It follows the specification's error envelope:
+
+> The envelope says what happened. The status is a courtesy to HTTP machinery between the two sides, and a caller
+> MUST NOT decide anything on it that the envelope decides. (section 5.5)
+
+> A caller MAY send a call again when it does not know whether the first ran (`transport`, or `cancelled` by the
+> server) only if the method declares `idempotent`. (section 5.7)
+
+and section 6.8, which lets a host send an envelope with another status than its default. So an envelope that leaves
+the outcome unknown, `transport` or `cancelled`, is `Transient`, with the server's `Retry-After`, whatever its status;
+any other envelope is `Permanent`, whatever its status, and is the outcome. A reply that is not an envelope is the
+outcome `transport` with its status (section 5.7, step 4), and with no envelope to decide, the status decides as the
+transport's own rule says: a 429 or a 5xx `Transient`, any other status `Permanent`. A call refused by an outbound
+budget before it was sent stays `Refused`. A method not declared idempotent is sent once, as before.
+
+What moved: an envelope `cancelled` or `transport` that arrives with a status other than 429 or a 5xx is now sent again
+for an idempotent method, where the transport's rule, read on the status, sent it once. A known outcome on a 5xx, such
+as `rejected` with category `system`, was already the outcome, and is still. `rejected` with category `rateLimit` is
+handed to the caller with its `retryAfterSeconds`, as before; the client does not wait it out on its own.
+
+**The binary profile drives the same loop itself.** `HttpCall.sendBytes` hands its classifier the response as the
+transport decodes it, leniently, and keeps that text in the error the outcome would be read from. `Client.sendBinary`
+therefore runs the transport's `RetryLoop.run` with the same classification over the body as the client reads it,
+strictly (D51), so the decision and the outcome see the same text.
+
+**A stream is never sent again (D36).** A stream and a watch are opened once, not under the retry loop, and the
+classification is never asked about them.

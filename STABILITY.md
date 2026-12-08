@@ -19,8 +19,8 @@ against them uses (the modules, members and types of `Contract.fs`, and the expo
 generated file is not surface beyond that: a build that holds committed output with `--check` regenerates it when it
 takes a new version of the tool.
 
-The public surface of `Fuaran.RPC.Client` is the records `Client`, `BinaryHttpRequest` and `BinaryHttpResponse`, the
-abbreviation `BinaryEgress` and the module `Client`. The public surface of `Fuaran.RPC.Server` is the records
+The public surface of `Fuaran.RPC.Client` is the records `Client` and `BatchItem`, the type `StreamStop` and the module
+`Client`. The public surface of `Fuaran.RPC.Server` is the records
 `ServerRequest`, `ServerReply`, `BinaryServerReply`, `Admission` and `ServerHost`, the union `RegistrationFault`, the
 type `ServerTable` (whose representation is private), and the module `Server`. What either
 sends or answers on the wire is surface too, under the rule for readers and writers below.
@@ -34,7 +34,7 @@ are surface too: a host's stored grants and a server's records name them.
 - **A new case of a closed union** (`CallError`, `RefusalReason`, `DecodeSubject`, `Category`, `Author`,
   `DocumentFault`, `ResultBinding`, `CborItem`, `Encoding`, `RegistrationFault`, `PerformerReport`) breaks every exhaustive match over
   it, and **a new field of a record** (`ContractDocument`, `MethodDescriptor`, `MethodBinding`, `Call`, `ReadCall`,
-  `DispatchEntry`, `MethodRegistration`, `BinaryCodec`, `Client`, `BinaryHttpRequest`, `BinaryHttpResponse`,
+  `DispatchEntry`, `MethodRegistration`, `BinaryCodec`, `Client`, `BatchItem`,
   `ServerRequest`, `ServerReply`, `BinaryServerReply`, `Admission`, `ServerHost`, `BatchElement`, `BatchSender`,
   `PerformerOptions`) breaks every construction of it. Both are breaking, though both are additions, and move the minor version while this repository
   is on 0.x. A new field of a seam record also breaks every file an earlier generator wrote, so it is taken together
@@ -54,7 +54,26 @@ than the slot already holds advances it.
 ## 0.2.0
 
 A draft slot: untagged and unpublished. fuaran-core#787 opened it at 0.1.1 with an additive change, and fuaran-core#788
-advanced it to 0.2.0 with a breaking one, against a moved specification pin. All five packages ship at it.
+advanced it to 0.2.0 with a breaking one, against a moved specification pin; fuaran-core#786 rides it with another
+breaking change, and the number does not move. All five packages ship at it.
+
+### fuaran-core#786: the client uses the one transport
+
+Breaking under the rules above: public types, a parameter and a record field are removed, and the client sends some
+calls again that it sent once before. The specification pin does not move. The `Fuaran.Transport` pin moves to 0.2.0,
+whose `IHttpTransport` carries bytes and abandons a stream (DECISIONS D51, D52):
+
+- `Fuaran.RPC.Client`, removed: the records `BinaryHttpRequest`, `BinaryHttpResponse` and `StreamResponse`, and the
+  abbreviations `BinaryEgress` and `StreamEgress`. `Client.sendBinary` loses its first parameter, the `BinaryEgress`,
+  and sends through the transport's `SendBytes`; `Client.stream` and `Client.watch` lose theirs, the `StreamEgress`,
+  and read through its `StreamBytes`; `Client.binaryRequest` answers an `HttpByteRequest`, `Client.readBinary` reads
+  an `HttpByteResponse` and `Client.readStream` an `HttpByteStream` (D51).
+- `Fuaran.RPC.Client`, added: `Client.classify`, the client's reading of a reply for the transport's retry loop.
+  Changed on the wire: an envelope `cancelled` or `transport` that arrives with a status other than 429 or a 5xx is
+  sent again for a method declared idempotent, where it was sent once (D52).
+- `Fuaran.RPC.MVU`, removed: the field `PerformerOptions.Egress`. A stream and a watch are read through
+  `PerformerOptions.Client`, and no longer end at once when a host gave no egress (D51).
+- `Fuaran.RPC.Generator`, `Fuaran.RPC` and `Fuaran.RPC.Server`: unchanged. No generated file changes.
 
 ### fuaran-core#788: the Fuaran.RPC specification 0.4.0
 
