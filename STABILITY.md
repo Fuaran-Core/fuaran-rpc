@@ -47,9 +47,22 @@ are surface too: a host's stored grants and a server's records name them.
 - **A move of the specification pin** (`<FuaranRpcSpecificationCommit>`) is the version's class of the specification
   change it adopts.
 - **A new function beside the existing ones** is additive.
+- **A fix that moves no public name and no wire text,** a dependency's floor that moves for a fix included, moves the
+  patch version: a released version names one set of packages, so even this cannot ride it.
 
 A draft slot (untagged, unpublished) carries an additive change without moving its number; a change of a higher class
 than the slot already holds advances it.
+
+## 0.2.1
+
+A fix. Draft slot: untagged and unpublished. The public surface and the wire are those of 0.2.0.
+
+- **`Fuaran.RPC.Client` — the `Fuaran.Transport` dependency is 0.2.1.** `Fuaran.Transport` 0.2.0 holds an internal
+  helper module named `Utf8`. Under Fable a package compiles from its sources and `internal` is not enforced, so in a
+  consumer compiled under Fable that opens `Fuaran.Transport` after `Fuaran.RPC`, a bare `Utf8.decode` resolved to the
+  transport's helper and not to this library's public `Utf8`: a type error, since the two return different types.
+  0.2.1 renames the helper. A dependency's version is a floor and restore takes the lowest version a range admits,
+  so a consumer of 0.2.0 got the fix only by pinning `Fuaran.Transport` itself.
 
 ## 0.2.0
 
