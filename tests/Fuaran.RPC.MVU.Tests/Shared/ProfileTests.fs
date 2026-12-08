@@ -62,7 +62,7 @@ type private Held(request: HttpByteRequest) =
     member _.Handle: string =
         match
             request.Body
-            |> Option.bind Utf8.decode
+            |> Option.bind Fuaran.RPC.Utf8.decode
             |> Option.defaultValue ""
             |> Job.readHandle
         with

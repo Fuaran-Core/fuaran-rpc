@@ -290,7 +290,7 @@ let private asText (reply: BinaryServerReply) : ServerReply = {
     Headers = reply.Headers
     Body =
         reply.Body
-        |> Option.map (fun bytes -> Utf8.decode bytes |> Option.defaultValue "")
+        |> Option.map (fun bytes -> Fuaran.RPC.Utf8.decode bytes |> Option.defaultValue "")
 }
 
 let private binaryMedia = Encoding.mediaType Encoding.Binary
@@ -516,7 +516,7 @@ let profileClient (document: ContractDocument) : ProfileSubject =
             // have made each call's outcome of it as the rule says.
             ReadReplies =
                 Some(fun methods bytes ->
-                    let text = Utf8.decode bytes |> Option.defaultValue ""
+                    let text = Fuaran.RPC.Utf8.decode bytes |> Option.defaultValue ""
 
                     let outcomes =
                         Client.readBatch methods {
@@ -606,7 +606,7 @@ let profileClient (document: ContractDocument) : ProfileSubject =
                     let response: HttpResponse = {
                         StatusCode = Job.Accepted
                         Headers = [ "Content-Type", "application/json" ]
-                        Body = Utf8.decode bytes |> Option.defaultValue ""
+                        Body = Fuaran.RPC.Utf8.decode bytes |> Option.defaultValue ""
                     }
 
                     // The job is started through the transport, which answers the vector's 202.
@@ -955,7 +955,7 @@ let profileServer (document: ContractDocument) : ProfileSubject =
             ReadHandle =
                 Some(fun bytes ->
                     let named =
-                        Utf8.decode bytes
+                        Fuaran.RPC.Utf8.decode bytes
                         |> Option.bind (fun text -> Job.readHandle text |> Result.toOption)
 
                     let d = methodNamed document "Catalogue.export"

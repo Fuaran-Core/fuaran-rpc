@@ -231,11 +231,12 @@ module Client =
 
     /// A response of the binary profile with its body as text: the body of an error reply is an envelope in JSON
     /// (section 10.5), and bytes that are not UTF-8 are no envelope. The client's own strict reading, not the
-    /// transport's `HttpByteResponse.toText`, which reads such bytes as U+FFFD.
+    /// transport's `HttpByteResponse.toText`, which reads such bytes as U+FFFD. Named in full, because under Fable the
+    /// transport's own internal `Utf8` is in scope too.
     let private asText (response: HttpByteResponse) : HttpResponse = {
         StatusCode = response.StatusCode
         Headers = response.Headers
-        Body = Utf8.decode response.Body |> Option.defaultValue ""
+        Body = Fuaran.RPC.Utf8.decode response.Body |> Option.defaultValue ""
     }
 
     /// The outcome of a reply to a request sent in the binary encoding (section 10.5). A 200 whose `Content-Type` is
@@ -665,7 +666,7 @@ module Client =
                     read (fun _ -> Error(CallError.Transport("a stream was answered with no stream", Some status))) {
                         StatusCode = status
                         Headers = response.Headers
-                        Body = Utf8.decode body |> Option.defaultValue ""
+                        Body = Fuaran.RPC.Utf8.decode body |> Option.defaultValue ""
                     }
         }
 
