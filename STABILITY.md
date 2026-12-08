@@ -57,6 +57,13 @@ A draft slot: untagged and unpublished. fuaran-core#787 opened it at 0.1.1 with 
 advanced it to 0.2.0 with a breaking one, against a moved specification pin; fuaran-core#786 and fuaran-core#790 ride
 it with further breaking changes, and the number does not move. All five packages ship at it.
 
+### A job started with a malformed idempotency key is refused unsent
+
+A behaviour change, with no change to any public type (DECISIONS D54). `Fuaran.RPC.Client`: `Client.startJob` given a
+key not of the form of specification section 11.4 now answers `Decode` with subject `Arguments` and sends nothing;
+before, it dropped the key and started the job with none. A key of that form is sent as before. The generated
+TypeScript `startJob` already refused such a key (D42). The other packages are unchanged.
+
 ### fuaran-core#790: the runtime enforces replies and places every effect
 
 Breaking under the rules above: a closed union loses a case, a record field changes type, the text of an idempotency

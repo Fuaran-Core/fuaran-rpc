@@ -1042,3 +1042,20 @@ element, and so the key, of the first.
 the cache and its staleness, and the `alone` partition (D47) are as they were. The keys, ordering and profile
 suites assert what they asserted, except that an expected key now reads the sequence of the step that emitted the
 call where it read the drain's ordinal: the boot's calls are keyed under step zero.
+
+## D54 — The F# client's `startJob` refuses a malformed idempotency key unsent; D42 amended (2026-12-08)
+
+**Decided.** `Client.startJob` given a key not of the form of specification section 11.4 answers
+`CallError.Decode(DecodeSubject.Arguments, _)`, code `OutOfRange`, and sends nothing, as `Client.watch` refuses a
+malformed handle and the generated TypeScript `startJob` refuses such a key (D42). Before, it filtered the key out and
+started the job with none.
+
+Section 11.4 decides it. A caller that gives a call a key MUST send that key on every attempt, and a field value not
+of the key's form is no key; section 13.1 says a key names a job's start across attempts. A caller that gave a
+malformed key therefore has no way to send the call as that section requires: dropping the key starts a job no key
+names, which a retry would start a second time, and sending it sends no key. Refusing it unsent is the one outcome
+that does not leave the caller believing its start is keyed. No new error case is added: the refusal is the one the
+client already answers for arguments it cannot send.
+
+D42's last sentence, that the F# client is not changed, is superseded by this entry. `Fuaran.RPC.MVU` makes every key
+it sends with `IdempotencyKey.make` and takes none from a caller, so it has no such filter.

@@ -386,4 +386,26 @@ let cases: Case list = [
 
         equal expect "the outcome" (Error CallError.Cancelled) (now (Client.send client get))
         equal expect "the attempts" 1 (List.length script.Sent)
+
+    case "a job started with a key not of the form of section 11.4 is refused unsent, and a key of that form is sent"
+    <| fun expect ->
+        let script = Scripted []
+
+        match now (Client.startJob (clientOver script) (Some "not a key") (Inventory.Calls.export ())) with
+        | Error(CallError.Decode(DecodeSubject.Arguments, _)) -> ()
+        | other -> expect (sprintf "a malformed key answered %A" other) false
+
+        equal expect "requests sent with a malformed key" 0 (List.length script.Sent)
+
+        let keyed = Scripted [ NoReply "the network is down" ]
+
+        now (Client.startJob (clientOver keyed) (Some "job-1") (Inventory.Calls.export ()))
+        |> ignore
+
+        equal
+            expect
+            "the key, in its field"
+            [ Some "job-1" ]
+            (keyed.Sent
+             |> List.map (fun r -> r.Headers |> List.tryFind (fun (n, _) -> n = Batch.KeyHeader) |> Option.map snd))
 ]

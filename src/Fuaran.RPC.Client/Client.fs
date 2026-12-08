@@ -791,19 +791,30 @@ module Client =
     /// Start a job: send a call of a method of shape `job` and answer the job as the server started it, with its
     /// handle (section 13.1). The call is sent as `send` sends one: its version negotiated, and sent again only when
     /// its outcome is unknown and its method is declared idempotent. `key`, when given, is sent in
-    /// `Fuaran-Rpc-Idempotency-Key`, so that a server that keeps keys starts one job however many times it is sent.
+    /// `Fuaran-Rpc-Idempotency-Key`, so that a server that keeps keys starts one job however many times it is sent. A
+    /// key not of the form of section 11.4 is no key, so the call is refused unsent, `Decode` with subject `Arguments`.
     let startJob (client: Client) (key: string option) (call: Call<'Result>) : Async<Result<Job<'Result>, CallError>> = async {
-        match call.Body with
-        | Error unsent -> return Error unsent
-        | Ok body ->
+        match call.Body, key with
+        | Error unsent, _ -> return Error unsent
+        | Ok _, Some k when not (Batch.isKey k) ->
+            return
+                Error(
+                    CallError.Decode(
+                        DecodeSubject.Arguments,
+                        [
+                            DecodeError.make
+                                DecodeCode.OutOfRange
+                                "an idempotency key (section 11.4)"
+                                $"'{k}' is not an idempotency key"
+                        ]
+                    )
+                )
+        | Ok body, _ ->
             let withKey = {
                 client with
                     Headers =
                         client.Headers
-                        @ (key
-                           |> Option.filter Batch.isKey
-                           |> Option.map (fun k -> Batch.KeyHeader, k)
-                           |> Option.toList)
+                        @ (key |> Option.map (fun k -> Batch.KeyHeader, k) |> Option.toList)
             }
 
             let under (version: int) =
