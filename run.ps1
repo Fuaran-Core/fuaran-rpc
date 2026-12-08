@@ -382,6 +382,19 @@ else {
     }
     Stop-OnFailure "generator (the client of the corpus's fixture contract)"
 
+    # And the client of the small contract with a method declared alone, for alone.ts.
+    $aloneClient = Join-Path "artifacts" "alone"
+    if (Test-Path -LiteralPath $aloneClient) { Remove-Item -LiteralPath $aloneClient -Recurse -Force }
+    $global:LASTEXITCODE = 0
+    $generateAlone = @("generate", "--contract", (Join-Path $suite "ts" "alone.contract.json"), "--namespace", "Fixture.Ledger", "--out", $aloneClient)
+    if ($SkipBuild) {
+        dotnet run --project $generator -c Debug -- @generateAlone
+    }
+    else {
+        dotnet run --project $generator -c Debug --no-build -- @generateAlone
+    }
+    Stop-OnFailure "generator (the client of the contract with a method declared alone)"
+
     # Installed compiler, type check, then the compiled clients run under Node.
     $ts = Join-Path $suite "ts"
     $tsOut = Join-Path $ts "output"
@@ -403,7 +416,7 @@ else {
     # tsc compiles each client.ts; the codec beside it is JavaScript already, so it is copied beside the compiled client.
     $global:LASTEXITCODE = 0
     $missing = @()
-    foreach ($client in @($sample, $fixture)) {
+    foreach ($client in @($sample, $fixture, $aloneClient)) {
         $compiled = Join-Path $tsOut $client
         if (Test-Path -LiteralPath (Join-Path $compiled "client.js") -PathType Leaf) {
             Copy-Item -LiteralPath (Join-Path $client "codec.js") -Destination (Join-Path $compiled "codec.js") -Force
@@ -424,6 +437,10 @@ else {
     $global:LASTEXITCODE = 0
     & $node.Source (Join-Path $tsOut $ts "corpus.js")
     Stop-OnFailure "generator (the fixture TypeScript client against the corpus's caller vectors)"
+
+    $global:LASTEXITCODE = 0
+    & $node.Source (Join-Path $tsOut $ts "alone.js")
+    Stop-OnFailure "generator (sendBatch sends a call of a method declared alone in its own request)"
 }
 
 # 9. conformance

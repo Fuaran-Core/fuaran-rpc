@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "contracts": [
+    {
+      "name": "Ledger",
+      "doc": "A ledger with one method declared alone, for the TypeScript client's batching.",
+      "methods": [
+        {
+          "id": "count",
+          "doc": "How many entries the ledger holds.",
+          "arguments": [],
+          "result": { "$type": "int" },
+          "effect": { "determinism": "deterministic", "host": "readsHost" },
+          "authority": ["ledger.read"],
+          "serves": [1]
+        },
+        {
+          "id": "total",
+          "doc": "The sum of the entries.",
+          "arguments": [],
+          "result": { "$type": "int" },
+          "effect": { "determinism": "deterministic", "host": "readsHost" },
+          "authority": ["ledger.read"],
+          "serves": [1]
+        },
+        {
+          "id": "close",
+          "doc": "Close the ledger; never sent in a batch.",
+          "arguments": [],
+          "result": { "$type": "int" },
+          "effect": { "determinism": "clock", "host": "writesHost" },
+          "authority": ["ledger.write"],
+          "serves": [1],
+          "alone": true
+        }
+      ]
+    }
+  ],
+  "records": [],
+  "unions": [],
+  "enums": [],
+  "kinds": [],
+  "nodeFields": [],
+  "defaults": [],
+  "harden": {
+    "gatedKind": "",
+    "placeholderField": "",
+    "placeholderKind": "",
+    "textLiteralCase": "",
+    "textLiteralField": "",
+    "transparentUnions": [],
+    "valueLiteralCase": "",
+    "valueLiteralField": ""
+  }
+}

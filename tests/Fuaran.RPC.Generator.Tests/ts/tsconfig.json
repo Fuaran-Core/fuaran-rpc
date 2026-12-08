@@ -15,5 +15,5 @@
     "rootDir": "../../..",
     "outDir": "output"
   },
-  "include": ["../../goldens/inventory/client.ts", "../../../artifacts/catalogue/client.ts", "node.d.ts", "smoke.ts", "corpus.ts"]
+  "include": ["../../goldens/inventory/client.ts", "../../../artifacts/catalogue/client.ts", "../../../artifacts/alone/client.ts", "node.d.ts", "smoke.ts", "corpus.ts", "alone.ts"]
 }
