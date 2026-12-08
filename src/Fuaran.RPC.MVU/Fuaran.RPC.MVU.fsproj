@@ -4,8 +4,8 @@
     call type, a reply type and the functions that hand them to this package's performer; the performer collects the
     calls one drain emits, sends them through the sender it is built with, and delivers their replies in emission
     order as one drain. It de-duplicates reads and never a write, answers a read from a cache held per identity while
-    the method's declared lifetime lasts, keeps a query fresh as a resource, and makes one idempotency key per call.
-    FSharp.Core, Fuaran.RPC, Fuaran.RPC.Client, Fuaran.MVU and Fuaran.Core.AiSurface only (DECISIONS.md D20).
+    the method's declared lifetime lasts, keeps a query fresh as a resource, and keys each call by the placement the
+    runtime hands it. FSharp.Core, Fuaran.RPC, Fuaran.RPC.Client and Fuaran.MVU only (DECISIONS.md D20).
     Fable-clean: the source ships under fable/ in the package, and the gate runs its suite under Fable.
 -->
 <Project Sdk="Microsoft.NET.Sdk">
@@ -33,8 +33,5 @@
   <ItemGroup>
     <PackageReference Include="FSharp.Core" />
     <PackageReference Include="Fuaran.MVU" />
-    <!-- Used by no source here. Fuaran.MVU 0.2.0 asks for Fuaran.Core.AiSurface at the Core version it was built on;
-         naming it at FuaranCoreVersion keeps this package's closure on one Fuaran.Core version (DECISIONS.md D20). -->
-    <PackageReference Include="Fuaran.Core.AiSurface" />
   </ItemGroup>
 </Project>

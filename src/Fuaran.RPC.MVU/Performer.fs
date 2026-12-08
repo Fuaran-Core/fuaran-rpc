@@ -28,9 +28,13 @@ module MethodKind =
     /// The id of the kind a method's query is decided under.
     let queryId (d: MethodDescriptor) : string = callId d + QuerySuffix
 
-    /// The reply kinds a method's call or query may produce: one, the reply that answers that method, named for
-    /// it. A kind lists these, and the performer delivers no reply of any other kind.
-    let replies (d: MethodDescriptor) : string list = [ MethodDescriptor.name d ]
+    /// The label of every message the performer hands over for a method, an answer, a query's reply, a stream's or a
+    /// watch's event: the method's name.
+    let reply (d: MethodDescriptor) : string = MethodDescriptor.name d
+
+    /// The reply kinds a method's kinds declare: one, `reply`. The runtime accepts no message of any other kind
+    /// (`NotAccepted.ReplyUndeclared`), and reports one to the host.
+    let replies (d: MethodDescriptor) : string list = [ reply d ]
 
     /// Whose content a method's answer is: what its `author` declares (specification section 3.3), and `answers`, the
     /// host's word, where the contract leaves it unstated.
@@ -99,8 +103,6 @@ type StreamEvent<'Item> =
 
 /// What the performer tells its host.
 type PerformerReport =
-    /// A reply of a kind its method's kind does not list was not delivered: the method, and the reply's kind.
-    | ReplyRefused of method: string * replyKind: string
     /// A sender answered a batch of `sent` elements with `answered` replies. No reply could be matched to its call,
     /// so every call of the batch ended in a transport error.
     | BatchMiscounted of sent: int * answered: int
@@ -135,13 +137,14 @@ type PerformerOptions = {
     Client: Client
 }
 
-/// One call waiting for its outcome. `read` turns the outcome into the delivery it makes and says whether the
-/// reply read as the method's result.
+/// One call waiting for its outcome, with the idempotency key it is sent under, if it has one. `read` turns the
+/// outcome into the delivery it makes and says whether the reply read as the method's result.
 [<Sealed>]
 type internal Slot
     (
         method: MethodDescriptor,
         body: Result<string, CallError>,
+        key: string option,
         refresh: bool,
         live: unit -> bool,
         read: ElementReply -> (unit -> unit) * bool
@@ -150,6 +153,7 @@ type internal Slot
 
     member _.Method = method
     member _.Body = body
+    member _.Key = key
 
     /// A query's fetch: never answered from the cache.
     member _.Refresh = refresh
@@ -184,34 +188,26 @@ type internal Watch
     member _.Stopped = stopped
     member _.Stop() = stopped <- true
 
+    /// A fetch of the query's answer. A resource is handed no placement by the runtime, so a fetch has no key.
     member _.Refresh() : Slot =
-        Slot(method, body, true, (fun () -> not stopped), read)
+        Slot(method, body, None, true, (fun () -> not stopped), read)
 
 module internal Delivery =
 
     /// How a call's outcome becomes its delivery: the reply is read at the method's result type, made the
-    /// contract's reply value, and handed over as the application's message only when its kind is one the method's
-    /// kind lists.
+    /// contract's reply value, and handed over as the application's message, labelled with the value's kind. The
+    /// runtime accepts it only when that kind is one the method's kind declares.
     let reader
-        (report: PerformerReport -> unit)
         (call: Call<'Result>)
         (reply: Result<'Result, CallError> -> 'reply)
         (kindOf: 'reply -> string)
         (toMsg: 'reply -> 'msg)
-        (deliver: 'msg -> unit)
+        (deliver: Fuaran.MVU.Deliver<'msg>)
         : ElementReply -> (unit -> unit) * bool =
         fun answer ->
             let outcome = answer |> Result.bind call.Read
             let value = reply outcome
-            let kind = kindOf value
-
-            let hand () =
-                if List.contains kind (MethodKind.replies call.Method) then
-                    deliver (toMsg value)
-                else
-                    report (ReplyRefused(MethodDescriptor.name call.Method, kind))
-
-            hand, Result.isOk outcome
+            (fun () -> deliver (kindOf value) (toMsg value)), Result.isOk outcome
 
     let invocation (kind: string) (origin: string) (call: Call<'Result>) : Fuaran.MVU.Invocation = {
         Kind = kind
@@ -224,8 +220,8 @@ module internal Delivery =
 
 /// The performer behind a contract's generated effects: it collects the calls a drain emits, sends them as one
 /// batch when the drain ends, and delivers the batch's replies in emission order as one drain. It answers a read from
-/// the cache while the method's declared lifetime lasts, keeps a query fresh, and gives every call its own
-/// idempotency key. It takes its transport through the sender it is built with and keeps no state outside itself.
+/// the cache while the method's declared lifetime lasts, keeps a query fresh, and keys every call by the placement
+/// the runtime hands it. It takes its transport through the sender it is built with and keeps no state outside itself.
 ///
 /// The host wires three things: each contract's `perform` in the interpreter's `Effect`, each contract's `start` in
 /// its `Resource`, and `DrainEnded` as the interpreter's `DrainEnded`.
@@ -235,20 +231,26 @@ type Performer(options: PerformerOptions) =
     let held = Queue<Slot>()
     let watches = ResizeArray<Watch>()
     let starts = Queue<unit -> unit>()
-    let mutable step = 0L
 
-    /// Follow a stream or a watch through the client's transport, handing each event to `emit` until it is stopped:
-    /// the resource it is, which stops it, abandoning the request in flight.
+    /// The key of the effect at `placement`: the session's, the sequence of the step that emitted it and its position
+    /// in that step. A restore hands an effect it sends again the placement it was first emitted under, so its key is
+    /// the one its first attempt carried.
+    let keyAt (placement: Fuaran.MVU.Placement) : string =
+        IdempotencyKey.make options.Session placement.Sequence placement.Position
+
+    /// Follow a stream or a watch through the client's transport, handing each event to `emit`, labelled `label`,
+    /// until it is stopped: the resource it is, which stops it, abandoning the request in flight.
     let follow
+        (label: string)
         (run: StreamStop -> ('item -> unit) -> Async<Result<unit, CallError>>)
         (toMsg: StreamEvent<'item> -> 'msg)
-        (emit: 'msg -> unit)
+        (emit: Fuaran.MVU.Deliver<'msg>)
         : IDisposable =
         let stop = StreamStop()
 
         let hand (event: StreamEvent<'item>) =
             if not stop.IsStopped then
-                options.Enter(fun () -> emit (toMsg event))
+                options.Enter(fun () -> emit label (toMsg event))
 
         Async.StartImmediate(
             async {
@@ -294,42 +296,40 @@ type Performer(options: PerformerOptions) =
     /// alone; the rest as one batch.
     let rec flush () =
         if pending.Count > 0 then
-            let slots = pending |> Seq.filter _.Live |> Seq.indexed |> List.ofSeq
+            let slots = pending |> Seq.filter _.Live |> List.ofSeq
             pending.Clear()
-            step <- step + 1L
-            let drain = step
             let principal = options.Principal()
 
             let alone, together =
                 slots
-                |> List.partition (fun (_, slot) ->
+                |> List.partition (fun slot ->
                     slot.Method.Alone
                     || options.Unbatched.Contains(MethodDescriptor.name slot.Method))
 
             if not together.IsEmpty then
-                send drain principal together
+                send principal together
 
             for one in alone do
-                send drain principal [ one ]
+                send principal [ one ]
 
-    /// One batch, its slots in emission order with their positions in the drain. A call whose arguments could not
+    /// One batch, its slots in emission order. A call whose arguments could not
     /// be written ends unsent. A read is answered from the cache while its answer may be reused, and otherwise
     /// shares one element with an equal read emitted since the last write; a write is always an element of its own,
     /// and no read after it in the batch is answered from the cache or merged with one before it.
-    and send (drain: int64) (principal: string) (slots: (int * Slot) list) =
+    and send (principal: string) (slots: Slot list) =
         let now = options.Clock()
         let planned = ResizeArray<BatchElement * ResizeArray<Slot>>()
         let mutable merged: Map<string * string, ResizeArray<Slot>> = Map.empty
         let mutable written = false
 
-        for position, slot in slots do
+        for slot in slots do
             match slot.Body with
             | Error unsent -> slot.Settle(Error unsent) |> ignore
             | Ok body ->
                 let element = {
                     Method = slot.Method
                     Body = body
-                    Key = IdempotencyKey.make options.Session drain position
+                    Key = slot.Key
                 }
 
                 if isWrite slot.Method then
@@ -355,10 +355,8 @@ type Performer(options: PerformerOptions) =
                             planned.Add((element, waiting))
                             merged <- merged.Add(same, waiting)
 
-        let all = slots |> List.map snd
-
         match List.ofSeq planned with
-        | [] -> finish all
+        | [] -> finish slots
         | planned ->
             Async.StartImmediate(
                 async {
@@ -369,7 +367,7 @@ type Performer(options: PerformerOptions) =
                             return Error(CallError.Transport(ex.Message, None))
                     }
 
-                    options.Enter(fun () -> settle principal all planned result)
+                    options.Enter(fun () -> settle principal slots planned result)
                 }
             )
 
@@ -453,9 +451,9 @@ type Performer(options: PerformerOptions) =
             while starts.Count > 0 do
                 starts.Dequeue () ()
 
-    /// A call as a handled effect: its invocation, and a performance that joins the drain's batch. `reply` makes
-    /// the contract's reply value of the outcome, `kindOf` names that value's kind, and `toMsg` is the application's
-    /// message for it.
+    /// A call as a handled effect: its invocation, and a performance that joins the drain's batch under the key of
+    /// the placement the runtime hands it. `reply` makes the contract's reply value of the outcome, `kindOf` names
+    /// that value's kind, the label it is handed over with, and `toMsg` is the application's message for it.
     member _.Call
         (
             call: Call<'Result>,
@@ -466,10 +464,10 @@ type Performer(options: PerformerOptions) =
         {
             Invocation = Delivery.invocation (MethodKind.callId call.Method) options.Origin call
             Perform =
-                fun () ->
+                fun placement ->
                     Fuaran.MVU.Performance.Reply(fun deliver ->
-                        let read = Delivery.reader options.Report call reply kindOf toMsg deliver
-                        pending.Add(Slot(call.Method, call.Body, false, (fun () -> true), read)))
+                        let read = Delivery.reader call reply kindOf toMsg deliver
+                        pending.Add(Slot(call.Method, call.Body, Some(keyAt placement), false, (fun () -> true), read)))
         }
 
     /// A cached read as a resource: while the model lists it, it delivers the answer held under the caller's
@@ -486,7 +484,7 @@ type Performer(options: PerformerOptions) =
             Invocation = Delivery.invocation (MethodKind.queryId call.Method) options.Origin call
             Start =
                 fun emit ->
-                    let read = Delivery.reader options.Report call reply kindOf toMsg emit
+                    let read = Delivery.reader call reply kindOf toMsg emit
                     let watch = Watch(call.Method, call.Body, read)
                     watches.Add watch
 
@@ -513,21 +511,24 @@ type Performer(options: PerformerOptions) =
     /// request is abandoned, and nothing more is handed over.
     member _.Stream(call: Call<'Item>, toMsg: StreamEvent<'Item> -> 'msg) : Fuaran.MVU.Started<'msg> = {
         Invocation = Delivery.invocation (MethodKind.callId call.Method) options.Origin call
-        Start = follow (fun stop deliver -> Client.stream options.Client call stop deliver) toMsg
+        Start =
+            follow
+                (MethodKind.reply call.Method)
+                (fun stop deliver -> Client.stream options.Client call stop deliver)
+                toMsg
     }
 
     /// The start of a job as a handled effect (specification section 13.1): the call is sent when the drain ends,
-    /// with an idempotency key of its own, and answered with the job as the server started it, its handle among it.
+    /// under the key of the placement the runtime hands it, and answered with the job as the server started it, its handle among it.
     /// Keep the handle in the model: a watch is keyed by it, and a session restored from the model watches the job
     /// again by it.
     member _.StartJob(call: Call<'Result>, toMsg: Result<Job<'Result>, CallError> -> 'msg) : Fuaran.MVU.Handled<'msg> = {
         Invocation = Delivery.invocation (MethodKind.callId call.Method) options.Origin call
         Perform =
-            fun () ->
+            fun placement ->
                 Fuaran.MVU.Performance.Reply(fun deliver ->
                     starts.Enqueue(fun () ->
-                        step <- step + 1L
-                        let key = IdempotencyKey.make options.Session step 0
+                        let key = keyAt placement
 
                         Async.StartImmediate(
                             async {
@@ -538,7 +539,7 @@ type Performer(options: PerformerOptions) =
                                         return Error(CallError.Transport(ex.Message, None))
                                 }
 
-                                options.Enter(fun () -> deliver (toMsg outcome))
+                                options.Enter(fun () -> deliver (MethodKind.reply call.Method) (toMsg outcome))
                             }
                         )))
     }
@@ -560,7 +561,11 @@ type Performer(options: PerformerOptions) =
                 Args = Job.writeHandle handle |> Result.toOption
                 Destination = Fuaran.MVU.Destination.Remote options.Origin
             }
-            Start = follow (fun stop deliver -> Client.watch options.Client d read handle stop deliver) toMsg
+            Start =
+                follow
+                    (MethodKind.reply d)
+                    (fun stop deliver -> Client.watch options.Client d read handle stop deliver)
+                    toMsg
         }
 
 /// What generated code calls, and how a host builds a performer's options.

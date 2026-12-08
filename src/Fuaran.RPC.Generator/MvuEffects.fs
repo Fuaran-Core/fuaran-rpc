@@ -275,8 +275,8 @@ module internal MvuEffects =
                 []
             else
                 [
-                    "    /// The kind of a reply: the name of the method it answers. A method's kind lists it, and the performer"
-                    "    /// delivers a reply of no other kind."
+                    "    /// The kind of a reply: the name of the method it answers, the label the performer hands it over with."
+                    "    /// A method's kind declares it, and the runtime accepts a reply of no other kind."
                     $"    let replyKind (reply: {c}Reply) : string ="
                     "        match reply with"
                 ]

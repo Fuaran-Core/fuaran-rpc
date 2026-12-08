@@ -28,11 +28,11 @@ let cases: Case list = [
         let element = {
             Method = Inventory.Methods.count.Method
             Body = "{}"
-            Key = IdempotencyKey.make (sessionAt 1) 1L 0
+            Key = Some(IdempotencyKey.make (sessionAt 1) 1L 0)
         }
 
         let elements: BatchElement list = [ element ]
-        equal expect "the key" "n0nce.1.1.0" elements.Head.Key
+        equal expect "the key" (Some "n0nce.1.1.0") elements.Head.Key
 
     case "a key is the nonce, the incarnation, the step and the position"
     <| fun expect -> equal expect "the key" "n0nce.3.4.2" (IdempotencyKey.make (sessionAt 3) 4L 2)
@@ -78,6 +78,53 @@ let cases: Case list = [
         let keys = keysSent rig
         expect "the session sent no call" (not keys.IsEmpty)
         equal expect "distinct keys" keys.Length (List.distinct keys).Length
+
+    case "a call's key is the session's and the placement the runtime handed its effect"
+    <| fun expect ->
+        let rig = build setup
+        session rig
+
+        equal
+            expect
+            "the keys sent"
+            [
+                for placement in rig.Placements ->
+                    IdempotencyKey.make setup.Session placement.Sequence placement.Position
+            ]
+            (keysSent rig)
+
+    case
+        "a call a restore sends again carries the key its first attempt carried, and the restored session makes no earlier key"
+    <| fun expect ->
+        // Two drains answered, then a read that is never answered: it is outstanding when the session is restored.
+        let before = build setup
+        emit before [ InventoryCall.Count ]
+        before.Wire.AnswerAll()
+        emit before [ find; put "B-2" ]
+        before.Wire.AnswerAll()
+        emit before [ get "A-1" ]
+        let outstanding = Seq.last before.Placements
+
+        // Restored from the log at the same incarnation: the read sent again under the placement it was first
+        // emitted under, and the steps after it numbered past the last the log recorded.
+        let after =
+            build {
+                setup with
+                    Resumed =
+                        Some(
+                            before.Runtime.Model,
+                            [ Fuaran.MVU.ResumedStep.Again(outstanding, Stock(get "A-1")) ],
+                            before.Runtime.Sequence
+                        )
+            }
+
+        equal expect "the key the read was sent again with" [ List.last (keysSent before) ] (keysSent after)
+        emit after [ InventoryCall.Count; find; put "B-2" ]
+        after.Wire.AnswerAll()
+        let earlier = set (keysSent before)
+        let fresh = keysSent after |> List.skip 1
+        equal expect "the calls the restored session sent" 4 (keysSent after).Length
+        equal expect "earlier keys the restored session's own calls made" [] (fresh |> List.filter earlier.Contains)
 
     case "a reload does not reproduce an earlier key"
     <| fun expect ->

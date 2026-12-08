@@ -277,6 +277,10 @@ type Setup = {
     /// Whether the performer keeps the sender `Performer.optionsOver` chooses, which sends a drain's calls as one
     /// batch. Otherwise each call is sent alone, with its key in a header field.
     DefaultSender: bool
+    /// A runtime resumed as a restore resumes it (`Runtime.Resume`): the model, the boot's steps, among them the
+    /// effects sent again under their first placements, and the last sequence the restored log recorded. `None`
+    /// boots from `Boot`.
+    Resumed: (Model * ResumedStep<Msg, Effect> list * int64) option
 }
 
 type Rig = {
@@ -287,6 +291,10 @@ type Rig = {
     /// The view of every render, in order: one render per drain.
     Views: ResizeArray<Model>
     Reports: ResizeArray<PerformerReport>
+    /// What the runtime reported to the host, its refusals at acceptance among them.
+    HostReports: ResizeArray<Report<Msg, Effect, Resource>>
+    /// The placement the runtime handed each call's effect, in the order the effects were performed.
+    Placements: ResizeArray<Placement>
     /// What the sender was handed, one entry per send.
     Batches: ResizeArray<BatchElement list>
     /// The identity calls are made under.
@@ -308,6 +316,7 @@ let setup: Setup = {
     Perform = fun performer call -> InventoryEffects.perform performer Got call
     Boot = []
     DefaultSender = false
+    Resumed = None
 }
 
 let build (setup: Setup) : Rig =
@@ -315,6 +324,8 @@ let build (setup: Setup) : Rig =
     let wire = Wire shelf.Answer
     let views = ResizeArray<Model>()
     let reports = ResizeArray<PerformerReport>()
+    let hostReports = ResizeArray<Report<Msg, Effect, Resource>>()
+    let placements = ResizeArray<Placement>()
     let batches = ResizeArray<BatchElement list>()
     let who = ref "ann"
     let time = ref 0L
@@ -335,7 +346,9 @@ let build (setup: Setup) : Rig =
                     if setup.DefaultSender then
                         over.Sender
                     else
-                        BatchSender.singlyWith (fun element -> [ KeyHeader, element.Key ]) client
+                        BatchSender.singlyWith
+                            (fun element -> element.Key |> Option.map (fun key -> KeyHeader, key) |> Option.toList)
+                            client
                 Report = reports.Add
                 Enter =
                     fun run ->
@@ -358,7 +371,16 @@ let build (setup: Setup) : Rig =
     let interpreter: Interpreter<Msg, Effect, Resource> = {
         Interpreter.create
             (InventoryEffects.kinds FirstParty)
-            (fun (Stock call) -> setup.Perform performer call)
+            (fun (Stock call) ->
+                let handled = setup.Perform performer call
+
+                {
+                    handled with
+                        Perform =
+                            fun placement ->
+                                placements.Add placement
+                                handled.Perform placement
+                })
             (fun _ (Fresh query) -> InventoryEffects.start performer Got query) with
             DrainEnded = performer.DrainEnded
     }
@@ -382,9 +404,14 @@ let build (setup: Setup) : Rig =
             7UL
             views.Add with
             Decide = decide
+            Report = hostReports.Add
     }
 
-    let runtime = Runtime(app, interpreter, host, setup.Boot)
+    let runtime =
+        match setup.Resumed with
+        | Some(model, boot, after) -> Runtime.Resume(app, interpreter, host, model, boot, after)
+        | None -> Runtime(app, interpreter, host, setup.Boot)
+
     runtime.Start()
 
     {
@@ -394,6 +421,8 @@ let build (setup: Setup) : Rig =
         Runtime = runtime
         Views = views
         Reports = reports
+        HostReports = hostReports
+        Placements = placements
         Batches = batches
         Who = who
         Time = time
@@ -445,3 +474,12 @@ let answers (call: InventoryCall) (reply: InventoryReply) : bool =
         outcome
         |> okAnd (fun held -> held.Sku = asked.Sku && held.Quantity = asked.Quantity)
     | _ -> false
+
+/// What the runtime refused at acceptance, in order, as it reported each to the host.
+let refusedAtAcceptance (rig: Rig) : NotAccepted list =
+    rig.HostReports
+    |> Seq.choose (fun report ->
+        match report with
+        | EnvelopeNotAccepted(why, _, _) -> Some why
+        | _ -> None)
+    |> List.ofSeq

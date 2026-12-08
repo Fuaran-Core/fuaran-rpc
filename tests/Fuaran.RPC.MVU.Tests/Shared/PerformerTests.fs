@@ -147,10 +147,12 @@ let private effects: Case list = [
         for reply, name in named do
             equal expect "the kind of a reply" name (InventoryEffects.replyKind reply)
 
-    case "a reply of a kind its method's kind does not list is refused, and reported"
+    case "a reply of a kind its method's kind does not declare is refused by the runtime, and reported to the host"
     <| fun expect ->
         // The generated line cannot mislabel a reply, so this interpreter is written by hand: it answers `get` with
-        // a reply of the kind `Inventory.count`, which the kind of `get` does not list.
+        // a reply of the kind `Inventory.count`, which the kind of `get` does not declare. The performer hands it over
+        // labelled as it is; the runtime refuses it at acceptance and tells the host, and the application receives
+        // nothing for the call, as it received nothing when the performer refused it.
         let rig =
             build {
                 setup with
@@ -170,7 +172,24 @@ let private effects: Case list = [
         emit rig [ get "A-1"; InventoryCall.Count ]
         rig.Wire.AnswerAll()
         equal expect "the replies delivered" [ counted ] (replies rig)
-        equal expect "the reports" [ ReplyRefused("Inventory.get", "Inventory.count") ] (List.ofSeq rig.Reports)
+
+        equal
+            expect
+            "what the runtime refused, as it told the host"
+            [ ReplyUndeclared("fuaran.rpc/Inventory.get", "Inventory.count") ]
+            (refusedAtAcceptance rig)
+
+        equal expect "the performer's reports" [] (List.ofSeq rig.Reports)
+
+    case "every reply a call or a query hands over is labelled with a kind its kind declares"
+    <| fun expect ->
+        let rig = build setup
+        watch rig [ query "A-1" ]
+        emit rig [ InventoryCall.Count; find; get "A-1"; put "A-1"; reserve "A-1" 1 ]
+        rig.Wire.AnswerAll()
+        // The query's fetch, its fetch again after the write, and one reply per call.
+        equal expect "the replies delivered" 7 (replies rig).Length
+        equal expect "what the runtime refused" [] (refusedAtAcceptance rig)
 ]
 
 let private batches: Case list = [
@@ -196,14 +215,14 @@ let private batches: Case list = [
 
         equal
             expect
-            "the keys: the drain, then the position in it"
-            [ "n0nce.1.1.0"; "n0nce.1.1.1"; "n0nce.1.2.0"; "n0nce.1.2.1"; "n0nce.1.2.2" ]
-            (rig.Batches |> Seq.collect (List.map _.Key) |> List.ofSeq)
+            "the keys: the sequence of the step that emitted the call, the boot's zero, then the position in it"
+            [ "n0nce.1.0.0"; "n0nce.1.0.1"; "n0nce.1.1.0"; "n0nce.1.1.1"; "n0nce.1.1.2" ]
+            (rig.Batches |> Seq.collect (List.choose _.Key) |> List.ofSeq)
 
         equal
             expect
             "the keys the requests carried"
-            (rig.Batches |> Seq.collect (List.map _.Key) |> List.ofSeq)
+            (rig.Batches |> Seq.collect (List.choose _.Key) |> List.ofSeq)
             (keysSent rig)
 
     case "equal reads share one element, and each still receives its reply"
@@ -279,7 +298,7 @@ let private batches: Case list = [
 
         equal
             expect
-            "the keys: each call's position in the drain"
+            "the keys: each call's position in the step that emitted it"
             [ "n0nce.1.1.0"; "n0nce.1.1.2"; "n0nce.1.1.1" ]
             (keysSent rig)
 
@@ -616,7 +635,7 @@ let private retries: Case list = [
         let element: BatchElement = {
             Method = Inventory.Methods.count.Method
             Body = "{}"
-            Key = "n0nce.1.1.0"
+            Key = Some "n0nce.1.1.0"
         }
 
         let answer = ref None

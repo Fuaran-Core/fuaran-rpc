@@ -200,17 +200,22 @@ let interpreter: Interpreter<Msg, Effect, Resource> = {
   each call alone, for a server that serves no batches.
 - **Only reads share an element.** Equal reads emitted since the last write of the drain are sent once and each
   receives the reply. A write is always sent on its own, and is never merged with an equal write.
-- **Every call has an idempotency key**: the session's nonce, the session's incarnation, the step and the call's
-  position in it. The nonce comes from a source the host supplies, and `Session.reload` advances the incarnation, so
-  a reload reproduces no earlier key. The key is handed to the sender with the call; `BatchSender.batched` states it
-  in the batch, and `BatchSender.singlyWith` in the header field the host names.
+- **Every call has an idempotency key**: the session's nonce, the session's incarnation, and the placement the
+  `Fuaran.MVU` runtime hands the call's effect, the sequence of the step that emitted it and its position in that
+  step. A restore of the runtime's log sends an outstanding call again under the placement it was first emitted
+  under, so a host that restores the session at the same incarnation sends it with the key its first attempt
+  carried. A host that boots the runtime afresh keeps the nonce and calls `Session.reload`, which advances the
+  incarnation, so a reload reproduces no earlier key. A query's fetch is a resource's, which the runtime places
+  nowhere, and carries no key. The key is handed to the sender with the call; `BatchSender.batched` states it in the
+  batch, and `BatchSender.singlyWith` in the header field the host names.
 - **A cached read is held per identity.** A method that declares a cache lifetime is answered from the answer held
   under the caller's identity while that lifetime lasts, and never from one held under another. A call that the
   contract says makes a method's answers stale drops them when it ran or may have run. The same method is also a
   query (`<Contract>Query`), a resource that delivers the held answer, then the fresh one, and the fresh one again
   after such a call.
-- **A kind lists the reply it may produce**, and the performer delivers no other: a reply of another kind is
-  dropped and reported.
+- **A kind declares the reply it may produce**, and the performer hands every answer, query reply, stream item and
+  job event over labelled with its kind. The runtime refuses a message of a kind the kind does not declare and
+  reports it to the host (`EnvelopeNotAccepted` with `ReplyUndeclared`); the application receives nothing for it.
 - **Streams and jobs are resources.** A stream is a resource the model lists (`<Contract>Stream`): each item is
   handed over as it arrives, and when the model stops listing it, its request is abandoned. A job is started as an
   effect (`<Contract>Job`), and answered with its handle; the model keeps the handle, and a watch

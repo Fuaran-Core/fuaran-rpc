@@ -199,12 +199,15 @@ type private Running = {
     Pipes: Pipes
     /// Every request that started a job.
     Starts: ResizeArray<HttpRequest>
+    /// What the runtime reported to the host.
+    Reports: ResizeArray<Report<Msg, Effect, Resource>>
 }
 
 /// A runtime over the application, restored from `boot`, whose jobs the server starts under `handle`.
 let private run (incarnation: int) (handle: string) (boot: Model) : Running =
     let pipes = Pipes()
     let starts = ResizeArray<HttpRequest>()
+    let reports = ResizeArray<Report<Msg, Effect, Resource>>()
 
     // The one transport: a job's start is sent whole, and a stream's or a watch's response is read as it arrives.
     let transport =
@@ -277,6 +280,7 @@ let private run (incarnation: int) (handle: string) (boot: Model) : Running =
             7UL
             ignore with
             Decide = decide
+            Report = reports.Add
     }
 
     let runtime = Runtime(app, interpreter, host, boot)
@@ -286,6 +290,7 @@ let private run (incarnation: int) (handle: string) (boot: Model) : Running =
         Runtime = runtime
         Pipes = pipes
         Starts = starts
+        Reports = reports
     }
 
 let private send (r: Running) (msg: Msg) : unit =
@@ -407,4 +412,55 @@ let private resources: Case list = [
             after.Runtime.Model.States
 ]
 
-let cases: Case list = batching @ resources
+let private labels: Case list = [
+    case "every event a stream, a job's start and a job's watch hands over is labelled with a kind its kind declares"
+    <| fun expect ->
+        let r = run 1 "J-1" fresh
+        send r (Listen true)
+        let stream = List.exactlyOne r.Pipes.All
+        stream.Push(lineFrame 0 3)
+        stream.Push(frame 1 Frame.End)
+        stream.Push None
+        send r Export
+        let watched = List.last r.Pipes.All
+        watched.Push(jobFrame 0 succeeded)
+        watched.Push(frame 1 Frame.End)
+        watched.Push None
+
+        equal
+            expect
+            "what the stream handed over"
+            [ StreamEvent.Item(line "A-1" 3); StreamEvent.Ended(Ok()) ]
+            r.Runtime.Model.Lines
+
+        equal expect "the handle the job's start handed over" (Some "J-1") r.Runtime.Model.Handle
+        equal expect "what the watch handed over" 2 r.Runtime.Model.States.Length
+
+        let refused =
+            r.Reports
+            |> Seq.filter (fun report ->
+                match report with
+                | EnvelopeNotAccepted _ -> true
+                | _ -> false)
+            |> Seq.length
+
+        equal expect "what the runtime refused" 0 refused
+
+    case "a job's start is keyed by the placement the runtime hands it"
+    <| fun expect ->
+        let r = run 1 "J-1" fresh
+        send r (Listen true)
+        send r Export
+
+        let keys =
+            r.Starts
+            |> Seq.collect _.Headers
+            |> Seq.filter (fun (name, _) -> name = KeyHeader)
+            |> Seq.map snd
+            |> List.ofSeq
+
+        // The boot is step zero and `Listen` step one: the start is the first effect of step two.
+        equal expect "the key the start carried" [ "n0nce.1.2.0" ] keys
+]
+
+let cases: Case list = batching @ resources @ labels

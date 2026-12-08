@@ -251,13 +251,7 @@ let private miscounted (expect: string -> bool -> unit) (label: string) (random:
         $"{label}: {broken} batches were broken, and only {markersFailed} reads ended in their failure"
         (markersFailed >= broken)
 
-    let reported =
-        rig.Reports
-        |> Seq.filter (fun report ->
-            match report with
-            | BatchMiscounted _ -> true
-            | _ -> false)
-        |> Seq.length
+    let reported = rig.Reports |> Seq.sumBy (fun (BatchMiscounted _) -> 1)
 
     equal expect $"{label}: the miscounts reported" miscounts reported
 

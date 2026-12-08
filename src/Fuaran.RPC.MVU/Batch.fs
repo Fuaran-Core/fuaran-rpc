@@ -6,14 +6,16 @@ namespace Fuaran.RPC.MVU
 open Fuaran.RPC
 
 /// One call of a batch as a sender is handed it: the method, its arguments document, and the key the call is
-/// recognised by when it is sent again.
+/// recognised by when it is sent again, when it has one.
 type BatchElement = {
     /// The method called.
     Method: MethodDescriptor
     /// The arguments document, in canonical text.
     Body: string
-    /// The call's idempotency key (`IdempotencyKey.make`): the same on every attempt, and no other call's.
-    Key: string
+    /// The call's idempotency key (`IdempotencyKey.make`), made from the placement the runtime handed its effect: the
+    /// same on every attempt, and no other call's. `None` for a query's fetch, which the runtime places nowhere: a read,
+    /// sent with no key (specification section 11.4). Equal reads share the element, and the key, of the first.
+    Key: string option
 }
 
 /// What came back for one element: `Some` body of a call that answered a value, `None` for one that answered
@@ -98,8 +100,8 @@ module BatchSender =
     let singly (client: Client) : BatchSender = singlyWith (fun _ -> []) client
 
     /// A drain's calls as one request of the batching profile (specification section 11), through `client`: each
-    /// element carries its key, and the replies come back in the elements' order. A drain of one call is sent alone,
-    /// with its key in `Fuaran-Rpc-Idempotency-Key`; more than 32 travel as several batches; a server that serves no
+    /// element carries its key when it has one, and the replies come back in the elements' order. A drain of one call
+    /// is sent alone, with its key in `Fuaran-Rpc-Idempotency-Key`; more than 32 travel as several batches; a server that serves no
     /// batches is sent each call alone. This is the sender `Performer.optionsOver` chooses.
     let batched (client: Client) : BatchSender = {
         Send =
@@ -110,7 +112,7 @@ module BatchSender =
                             {
                                 BatchItem.Method = element.Method
                                 BatchItem.Body = element.Body
-                                BatchItem.Key = Some element.Key
+                                BatchItem.Key = element.Key
                             }
                     ]
 

@@ -97,8 +97,8 @@ type InventoryJobEvent =
 [<RequireQualifiedAccess>]
 module InventoryEffects =
 
-    /// The kind of a reply: the name of the method it answers. A method's kind lists it, and the performer
-    /// delivers a reply of no other kind.
+    /// The kind of a reply: the name of the method it answers, the label the performer hands it over with.
+    /// A method's kind declares it, and the runtime accepts a reply of no other kind.
     let replyKind (reply: InventoryReply) : string =
         match reply with
         | InventoryReply.Count _ -> "Inventory.count"
