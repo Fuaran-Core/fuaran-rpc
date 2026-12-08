@@ -53,9 +53,13 @@ than the slot already holds advances it.
 
 ## 0.2.0
 
-A draft slot: untagged and unpublished. fuaran-core#787 opened it at 0.1.1 with an additive change, and fuaran-core#788
-advanced it to 0.2.0 with a breaking one, against a moved specification pin; fuaran-core#786 and fuaran-core#790 ride
-it with further breaking changes, and the number does not move. All five packages ship at it.
+Released: tagged `v0.2.0` and published to nuget.org on 2026-12-08, all five packages. What follows records how the
+version was built up while it was a draft slot. From the tag on, 0.2.0 names this one contract, and a change of any
+class takes a later version.
+
+fuaran-core#787 opened the slot at 0.1.1 with an additive change, and fuaran-core#788 advanced it to 0.2.0 with a
+breaking one, against a moved specification pin; fuaran-core#786 and fuaran-core#790 rode it with further breaking
+changes, and the number did not move.
 
 ### The generated TypeScript `sendBatch` checks keys over the whole list
 
