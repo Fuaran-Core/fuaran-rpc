@@ -44,7 +44,9 @@
                    tests/Fuaran.RPC.Generator.Tests/ts/package-lock.json pins (installed by `npm ci`, the stage's one
                    use of the network), then run under Node: the golden client against a fake HTTP function, and the
                    fixture client against every caller vector of the binary, batching, streaming and jobs profiles,
-                   each count held to the manifest's.
+                   each count held to the manifest's; and the client the generator writes for
+                   tests/Fuaran.RPC.Generator.Tests/ts/alone.contract.json (to artifacts/alone/), a contract with a
+                   method declared alone, run by alone.ts: each such call sent in its own request, the rest batched.
       9. conformance the client (src/Fuaran.RPC.Client) and the server core (src/Fuaran.RPC.Server), packed to
                    artifacts/pack/; then tests/Fuaran.RPC.Conformance.Tests: the client against every vector of the
                    core, binary, batching, streaming and jobs profiles for the caller role and the server core

@@ -129,7 +129,8 @@ let! outcome = Client.sendBinary client (Shop.Contracts.Catalogue.Calls.get { Id
 
 `Client.sendBatch` sends several calls as one request of the batching profile, each with its key, and answers each
 call's outcome in their order; a run of more than 32 calls goes as several batches, one call goes alone, a call of a
-method declared `alone` goes alone, and a server that serves no batches is sent each call alone. `Client.stream` and `Client.watch` read a stream, or a job's watch,
+method declared `alone` goes alone, and a server that serves no batches is sent each call alone. A call whose key is
+not of the form of section 11.4, or repeats an earlier call's key, is refused unsent and the others are sent. `Client.stream` and `Client.watch` read a stream, or a job's watch,
 through the transport's `StreamBytes`, whose response body is read piece by piece as it arrives, and hand each item
 over as its frame is read; a `StreamStop` abandons the transport's stream, and stopping a watch never cancels its job.
 `Client.startJob` starts a job and answers it with its handle.
@@ -263,7 +264,10 @@ profiles for the caller and the server roles, through the runtime and through th
 fail when the corpus is absent: they never skip. A binary vector is a pair, the bytes and the JSON text they are the
 image of, and the harness crosses each pair both ways. The generator stage also writes the TypeScript client of the
 corpus's fixture contract to `artifacts/catalogue/` and runs every caller vector of the binary, batching, streaming
-and jobs profiles against it, each count held to the manifest's. It installs one
+and jobs profiles against it, each count held to the manifest's. It also writes the TypeScript client of
+`tests/Fuaran.RPC.Generator.Tests/ts/alone.contract.json`, a small contract with a method declared `alone`, to
+`artifacts/alone/`, and runs `alone.ts` against it: `sendBatch` sends each such call in its own request, batches the
+rest, and answers every outcome at its call's index. It installs one
 npm package, the TypeScript compiler, at the version and integrity hash
 `tests/Fuaran.RPC.Generator.Tests/ts/package-lock.json` records; that install is the stage's only use of the network.
 
