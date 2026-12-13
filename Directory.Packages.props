@@ -9,7 +9,7 @@
     <FuaranTransportVersion>0.2.1</FuaranTransportVersion>
     <!-- The one version the Fuaran.MVU package is pinned at: one property for its producing repository. A public
          package on nuget.org, built on the Fuaran.Core version above, so its closure holds that one Core version. -->
-    <FuaranMvuVersion>0.3.0</FuaranMvuVersion>
+    <FuaranMvuVersion>0.4.0</FuaranMvuVersion>
   </PropertyGroup>
   <ItemGroup>
     <!-- The library references FSharp.Core and Fuaran.Core.* and nothing else (DECISIONS.md D1); a test pins the

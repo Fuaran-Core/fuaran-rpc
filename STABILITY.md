@@ -53,6 +53,21 @@ are surface too: a host's stored grants and a server's records name them.
 A draft slot (untagged, unpublished) carries an additive change without moving its number; a change of a higher class
 than the slot already holds advances it.
 
+## 0.3.0
+
+A draft slot: untagged and unpublished. Breaking, by a dependency's floor alone: the `Fuaran.MVU` dependency of
+`Fuaran.RPC.MVU` is 0.4.0, a breaking minor of that runtime, and the public surface of `Fuaran.RPC.MVU` names its types
+(`Trust`, `EffectKind` and others). No public name of this repository and no wire text changes (DECISIONS D57).
+
+- **`Fuaran.RPC.MVU` — the `Fuaran.MVU` dependency is 0.4.0** (was 0.3.0). `Fuaran.MVU` 0.4.0 is built on the
+  `Fuaran.Core` version this repository pins, 0.47.1, so the closure still holds one Core version. Its breaks are in
+  parts this repository does not use: `Queue.push` forwards a growing queue's refusal, the kernel's `DrainBuffer.Push`
+  returns whether it took the item, and `Fuaran.MVU.Browser` gains a resource and an answer for the browser's address.
+  `Fuaran.RPC.MVU` calls none of them, and its performer, kinds and keys are as they were.
+- The other four packages change only in version.
+
+**Migration.** A consumer raises its own `Fuaran.MVU` pin to 0.4.0 or later, so one runtime version is in its graph.
+
 ## 0.2.1
 
 A fix. Released: tagged `v0.2.1` and published to nuget.org on 2026-12-08, all five packages. The public surface and

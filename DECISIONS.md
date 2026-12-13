@@ -1089,3 +1089,20 @@ carries, before it splits a run of more than 32 calls, so a key repeated across 
 batch nothing changes. The split is then made over the calls that are sent, as the F# client makes it. The difference
 D55 recorded is gone: the two clients now agree. The goldens' `client.ts` moves with the runtime it embeds.
 
+
+## D57 — `Fuaran.RPC.MVU` depends on `Fuaran.MVU` 0.4.0, and the raise opens 0.3.0 (2026-12-13, fuaran-core#887)
+
+**Decided.** `FuaranMvuVersion` is 0.4.0, the runtime's newest tag, and `<Version>` advances to 0.3.0 as a draft slot.
+`Fuaran.MVU` 0.4.0 is built on `Fuaran.Core` 0.47.1, the version this repository pins, so a restore from nuget.org
+still resolves one Core version. Its breaks (`Queue.push` forwards a growing queue's refusal, the kernel's
+`DrainBuffer.Push` returns whether it took the item, and `Fuaran.MVU.Browser` gains the browser's address as a
+resource) are in parts `Fuaran.RPC.MVU` does not call, so no source of this repository changes.
+
+**Why the version moves although no name of this repository does.** The surface of `Fuaran.RPC.MVU` rendered from
+the package packed after the raise is the surface of the published 0.2.1, line for line. But that surface names
+`Fuaran.MVU` types (`MethodKind.call` takes a `Trust` and returns an `EffectKind`, among others), and the package's
+floor on `Fuaran.MVU` moves across a breaking minor of that runtime. A consumer that takes the new `Fuaran.RPC.MVU`
+takes the new runtime with it, and code of its own that uses one of the runtime's breaking parts may need to change. That is a
+change to the published contract by the dependency's floor alone, and a released version names one contract, so it
+cannot ride 0.2.1 as a patch; through 0.x a breaking class advances the minor. The migration is one line: a consumer
+raises its own `Fuaran.MVU` pin to 0.4.0 or later. 0.3.0 is not released by this change.
