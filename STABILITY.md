@@ -55,18 +55,29 @@ than the slot already holds advances it.
 
 ## 0.3.0
 
-A draft slot: untagged and unpublished. Breaking, by a dependency's floor alone: the `Fuaran.MVU` dependency of
-`Fuaran.RPC.MVU` is 0.4.0, a breaking minor of that runtime, and the public surface of `Fuaran.RPC.MVU` names its types
-(`Trust`, `EffectKind` and others). No public name of this repository and no wire text changes (DECISIONS D57).
+A draft slot: untagged and unpublished. Breaking on 0.x, for a change of behaviour in `Fuaran.RPC.MVU` and for the
+`Fuaran.MVU` dependency floor (DECISIONS D57, D58). No public name of this repository, no generated name or signature,
+and no wire text changes.
 
-- **`Fuaran.RPC.MVU` — the `Fuaran.MVU` dependency is 0.4.0** (was 0.3.0). `Fuaran.MVU` 0.4.0 is built on the
-  `Fuaran.Core` version this repository pins, 0.47.1, so the closure still holds one Core version. Its breaks are in
+- **`Fuaran.RPC.MVU` — a contract's `author` lowers an answer's trust and never raises it** (DECISIONS D58, superseding
+  D48). `MethodKind.answersOf` (and `MethodKind.call`, `query`, `stream`, `job` and `watch` over it) now answers the
+  `answers: Fuaran.MVU.Trust` the calling application passed when a method's contract declares `author` as `host`, as it
+  already did when `author` is unstated, instead of raising `host` to `Trust.FirstParty`. A `party` declaration still
+  answers `Trust.Untrusted` under that party's name whatever `answers` is (`FirstParty`, `Untrusted`, or `FromModel`).
+  Breaking in behaviour for any caller that passed a non-`FirstParty` `answers` and relied on a contract's `host`
+  declaration to answer `FirstParty`; unchanged for an application that passes `FirstParty` for its own service.
+- **`Fuaran.RPC.Generator` — generated `kinds` comment** (DECISIONS D58). The doc comment on `<Contract>Effects.kinds`
+  states that `answers` is the application's word for the service, which a method's `author` can lower and never
+  raises. No generated name or signature moves; a build using `--check` regenerates `Effects.fs`.
+- **`Fuaran.RPC.MVU` — the `Fuaran.MVU` dependency is 0.4.0** (was 0.3.0; DECISIONS D57). `Fuaran.MVU` 0.4.0 is built on
+  the `Fuaran.Core` version this repository pins, 0.47.1, so the closure still holds one Core version. Its breaks are in
   parts this repository does not use: `Queue.push` forwards a growing queue's refusal, the kernel's `DrainBuffer.Push`
   returns whether it took the item, and `Fuaran.MVU.Browser` gains a resource and an answer for the browser's address.
-  `Fuaran.RPC.MVU` calls none of them, and its performer, kinds and keys are as they were.
-- The other four packages change only in version.
+- The other three packages (`Fuaran.RPC`, `Fuaran.RPC.Client`, `Fuaran.RPC.Server`) change only in version.
 
-**Migration.** A consumer raises its own `Fuaran.MVU` pin to 0.4.0 or later, so one runtime version is in its graph.
+**Migration.** A consumer raises its own `Fuaran.MVU` pin to 0.4.0 or later, so one runtime version is in its graph, and
+regenerates committed `Effects.fs` files if its build holds them with `--check`. An application calling its own service
+passes `Trust.FirstParty` to `<Contract>Effects.kinds` (or `MethodKind.*`) and gets the kinds 0.2.x produced.
 
 ## 0.2.1
 

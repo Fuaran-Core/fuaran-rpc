@@ -425,6 +425,8 @@ let cases: Case list = [
                 "module InventoryEffects ="
                 "    let replyKind (reply: InventoryReply) : string ="
                 "    let error (reply: InventoryReply) : CallError option ="
+                "    /// start and its watch. `answers` is the application's word for this service, which a method's `author` can"
+                "    /// lower to a party's untrusted content and never raises."
                 "    let kinds (answers: Fuaran.MVU.Trust) : Fuaran.MVU.EffectKind list = ["
                 "    let perform"
                 "    let start"

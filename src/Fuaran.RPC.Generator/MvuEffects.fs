@@ -104,22 +104,32 @@ module internal MvuEffects =
                         carrying m arguments
                 ]
 
+        let line (doc: string list) (fn: string) (toMsg: string) (input: string) (output: string) (cases: string list) =
+            [ "" ]
+            @ doc
+            @ [
+                $"    let {fn}"
+                "        (performer: Fuaran.RPC.MVU.Performer)"
+                $"        (toMsg: {toMsg} -> 'msg)"
+                $"        ({input})"
+                $"        : Fuaran.MVU.{output}<'msg> ="
+            ]
+            @ cases
+
         let start =
             if List.isEmpty queries then
                 []
             else
-                [
-                    ""
-                    "    /// The interpreter's line for the contract's queries: the resource a query starts, its replies as the"
-                    "    /// application's message `toMsg` makes of them."
-                    "    let start"
-                    "        (performer: Fuaran.RPC.MVU.Performer)"
-                    $"        (toMsg: {c}Reply -> 'msg)"
-                    $"        (query: {c}Query)"
-                    "        : Fuaran.MVU.Started<'msg> ="
-                    "        match query with"
-                ]
-                @ handed (c + "Query") "query"
+                line
+                    [
+                        "    /// The interpreter's line for the contract's queries: the resource a query starts, its replies as the"
+                        "    /// application's message `toMsg` makes of them."
+                    ]
+                    "start"
+                    (c + "Reply")
+                    $"query: {c}Query"
+                    "Started"
+                    ("        match query with" :: handed (c + "Query") "query")
 
         let union (doc: string list) (typeName: string) (cases: string list) =
             [ "" ] @ doc @ [ "[<RequireQualifiedAccess>]"; $"type {typeName} =" ] @ cases
@@ -195,18 +205,6 @@ module internal MvuEffects =
                                $"    /// What a watch of `{name m}` hands over."
                                $"    | {m.CaseName} of Fuaran.RPC.MVU.StreamEvent<Job<{result}>>"
                        ])
-
-        let line (doc: string list) (fn: string) (toMsg: string) (input: string) (output: string) (cases: string list) =
-            [ "" ]
-            @ doc
-            @ [
-                $"    let {fn}"
-                "        (performer: Fuaran.RPC.MVU.Performer)"
-                $"        (toMsg: {toMsg} -> 'msg)"
-                $"        ({input})"
-                $"        : Fuaran.MVU.{output}<'msg> ="
-            ]
-            @ cases
 
         let profileLines =
             (if List.isEmpty streams then
@@ -300,18 +298,16 @@ module internal MvuEffects =
             if List.isEmpty calls then
                 []
             else
-                [
-                    ""
-                    "    /// The interpreter's line for the contract's calls: the call as a handled effect, its one reply as the"
-                    "    /// application's message `toMsg` makes of it. The performer carries the transport."
-                    "    let perform"
-                    "        (performer: Fuaran.RPC.MVU.Performer)"
-                    $"        (toMsg: {c}Reply -> 'msg)"
-                    $"        (call: {c}Call)"
-                    "        : Fuaran.MVU.Handled<'msg> ="
-                    "        match call with"
-                ]
-                @ handed (c + "Call") "call"
+                line
+                    [
+                        "    /// The interpreter's line for the contract's calls: the call as a handled effect, its one reply as the"
+                        "    /// application's message `toMsg` makes of it. The performer carries the transport."
+                    ]
+                    "perform"
+                    (c + "Reply")
+                    $"call: {c}Call"
+                    "Handled"
+                    ("        match call with" :: handed (c + "Call") "call")
 
         if List.isEmpty methods then
             []
@@ -330,8 +326,8 @@ module internal MvuEffects =
             @ callLines
             @ [
                 "    /// The kinds an interpreter registers: one per call, one per query, one per stream, and two per job, its"
-                "    /// start and its watch. Whose content a reply is, a method's `author` says; `answers` says it, as the host's"
-                "    /// to say, for a method whose contract leaves it unstated."
+                "    /// start and its watch. `answers` is the application's word for this service, which a method's `author` can"
+                "    /// lower to a party's untrusted content and never raises."
                 "    let kinds (answers: Fuaran.MVU.Trust) : Fuaran.MVU.EffectKind list = ["
             ]
             @ [

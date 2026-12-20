@@ -215,6 +215,12 @@ let interpreter: Interpreter<Msg, Effect, Resource> = {
   contract says makes a method's answers stale drops them when it ran or may have run. The same method is also a
   query (`<Contract>Query`), a resource that delivers the held answer, then the fresh one, and the fresh one again
   after such a call.
+- **`answers` is the application's word for the service, and a contract's `author` can only lower it.**
+  `<Contract>Effects.kinds` (and each `MethodKind` function) takes the `Trust` the application gives the service:
+  `FirstParty` for its own service, `Untrusted` for an outside one, `FromModel` for a model. A method whose contract
+  declares `author` as `host` or leaves it unstated answers at that trust; one that declares a `party` lowers it to
+  `Untrusted` under that party's name, whatever the application passed. A service's contract can never label its own
+  answers `FirstParty` in a caller's runtime.
 - **A kind declares the reply it may produce**, and the performer hands every answer, query reply, stream item and
   job event over labelled with its kind. The runtime refuses a message of a kind the kind does not declare and
   reports it to the host (`EnvelopeNotAccepted` with `ReplyUndeclared`); the application receives nothing for it.

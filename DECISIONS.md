@@ -1106,3 +1106,33 @@ takes the new runtime with it, and code of its own that uses one of the runtime'
 change to the published contract by the dependency's floor alone, and a released version names one contract, so it
 cannot ride 0.2.1 as a patch; through 0.x a breaking class advances the minor. The migration is one line: a consumer
 raises its own `Fuaran.MVU` pin to 0.4.0 or later. 0.3.0 is not released by this change.
+
+## D58 — A contract's `author` lowers the trust of an answer and never raises it; D48 superseded (2026-12-20)
+
+**Decided.** `MethodKind.answersOf` treats the `answers: Fuaran.MVU.Trust` the calling application passes as a ceiling:
+`Author.Host` and `Author.Unstated` both answer `answers`, and `Author.Party name` answers `Trust.Untrusted name`
+whatever `answers` is (`FirstParty`, `Untrusted`, or `FromModel`). The match is exhaustive over both `Author` and
+`Fuaran.MVU.Trust` (with `FS0025` as an error), so a case added to either union breaks compilation here until its place
+in the rule is decided. Every `MethodKind` builder (`call`, `query`, `stream`, `job`, `watch`) reads `answersOf`, and
+the generated `<Contract>Effects.kinds (answers: Fuaran.MVU.Trust)` keeps its name and signature while its comment
+states what `answers` means. This supersedes D48.
+
+**Why D48 is superseded.** D48 mapped `Author.Host` unconditionally to `Trust.FirstParty`. A contract document belongs
+to the service, not to its caller: an application that calls an outside service generates its effects from that
+service's contract and passes `Untrusted` (or `FromModel`) to `kinds`, yet under D48 any method whose contract declared
+`host` stamped its own replies `FirstParty` (`Principal.Host`) in the caller's runtime. In the specification (section
+3.3, specification D33), `host` says only that the answer's content is the serving host's own rather than a third
+party's; whether that serving host is the caller's first party is the caller's to say. An application calling its own
+service passes `FirstParty` and receives the exact kinds D48 gave.
+
+**Why `Author.Party name` gives `Untrusted name` even when `answers` is `FromModel`.** `Fuaran.MVU.Trust` is a closed
+three-case union (`FirstParty`, `FromModel`, `Untrusted`) carrying one principal per kind, not a pair of principals.
+When the application passed `FromModel(model, version, id)` and a method declares `Author.Party name`, keeping
+`FromModel` would author the reply as `Principal.Agent(model, version, id)` — an agent acting inside the application's
+boundary — for content the contract itself declares came from an outside party passed through the service, which could
+admit capabilities the host grants its agent and denies to `Foreign` principals. Inventing a composite string inside
+`Untrusted` was also rejected: `Untrusted` names the declared foreign party (`Foreign name`), and a synthetic source
+name would miss restrictions written against that party's name. In `Fuaran.MVU`'s trust order (`FirstParty` above
+`FromModel` above `Untrusted`), `Untrusted` (`Foreign`) is foreign content outside the trust boundary, at the bottom of
+the order; a host whose `Gate` restrictions follow that order (keeping `Foreign` principals at least as restricted as
+any `Agent` or other `Foreign` source) never reads `Untrusted name` as more trusted than either word alone.

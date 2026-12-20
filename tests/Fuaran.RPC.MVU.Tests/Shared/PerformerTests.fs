@@ -339,33 +339,53 @@ let private batches: Case list = [
         rig.Wire.AnswerAll()
         equal expect "the replies" [ counted; got "A-1" 3; got "B-2" 3 ] (replies rig)
 
-    case "whose content an answer is: the method's author, and the host's word where it is unstated"
+    case "whose content an answer is: the application's word, which a contract's author can lower and never raises"
     <| fun expect ->
         let count = (Inventory.Calls.count ()).Method
+        let fromModel = FromModel("model-a", "1.0", "agent-1")
 
-        let answers (author: Author) =
-            MethodKind.answersOf FirstParty { count with Author = author }
-
-        equal expect "unstated: the host's word" FirstParty (answers Author.Unstated)
-        equal expect "unstated, another word" (Untrusted "feed") (MethodKind.answersOf (Untrusted "feed") count)
-
+        // Premise test (t1), now holding the rule: an untrusted word passed for a method declared `host` stays at the
+        // application's word and is never raised to first-party.
         equal
             expect
-            "the host's own"
-            FirstParty
+            "host with an untrusted word keeps the application's word"
+            (Untrusted "feed")
             (MethodKind.answersOf (Untrusted "feed") { count with Author = Author.Host })
 
-        equal expect "a party's" (Untrusted "supplier") (answers (Author.Party "supplier"))
+        let builders = [
+            "call", MethodKind.call
+            "query", MethodKind.query
+            "stream", MethodKind.stream
+            "job", MethodKind.job
+            "watch", MethodKind.watch
+        ]
 
-        equal
-            expect
-            "the kind of a call carries it"
-            (Untrusted "supplier")
-            (MethodKind.call FirstParty {
-                count with
-                    Author = Author.Party "supplier"
-            })
-                .Answers
+        let matrix = [
+            "unstated", Author.Unstated, FirstParty, FirstParty
+            "unstated", Author.Unstated, Untrusted "feed", Untrusted "feed"
+            "unstated", Author.Unstated, fromModel, fromModel
+            "host", Author.Host, FirstParty, FirstParty
+            "host", Author.Host, Untrusted "feed", Untrusted "feed"
+            "host", Author.Host, fromModel, fromModel
+            "party", Author.Party "supplier", FirstParty, Untrusted "supplier"
+            "party", Author.Party "supplier", Untrusted "feed", Untrusted "supplier"
+            "party", Author.Party "supplier", fromModel, Untrusted "supplier"
+        ]
+
+        for label, author, word, expected in matrix do
+            let method = { count with Author = author }
+            equal expect $"answersOf ({label}, {word})" expected (MethodKind.answersOf word method)
+
+            for shape, build in builders do
+                equal expect $"{shape} kind ({label}, {word})" expected (build word method).Answers
+
+        // Passing first-party for a method declared `host` gives the exact kinds an unstated author gives.
+        for shape, build in builders do
+            equal
+                expect
+                $"first-party {shape} kind: host equals unstated"
+                (build FirstParty { count with Author = Author.Unstated })
+                (build FirstParty { count with Author = Author.Host })
 
     case "a call whose arguments cannot be written ends unsent, in its place among the replies"
     <| fun expect ->

@@ -36,15 +36,22 @@ module MethodKind =
     /// (`NotAccepted.ReplyUndeclared`), and reports one to the host.
     let replies (d: MethodDescriptor) : string list = [ reply d ]
 
-    /// Whose content a method's answer is: what its `author` declares (specification section 3.3), and `answers`, the
-    /// host's word, where the contract leaves it unstated.
+    /// Whose content a method's answer is: `answers`, the application's word for this service, when the contract
+    /// declares `host` or leaves `author` unstated (specification section 3.3), and untrusted under the party's name
+    /// when the contract declares a `party`. A contract lowers the application's word and never raises it.
     let answersOf (answers: Fuaran.MVU.Trust) (d: MethodDescriptor) : Fuaran.MVU.Trust =
-        match d.Author with
-        | Author.Host -> Fuaran.MVU.Trust.FirstParty
-        | Author.Party name -> Fuaran.MVU.Trust.Untrusted name
-        | Author.Unstated -> answers
+        match d.Author, answers with
+        | (Author.Host | Author.Unstated),
+          (Fuaran.MVU.Trust.FirstParty | Fuaran.MVU.Trust.Untrusted _ | Fuaran.MVU.Trust.FromModel _) -> answers
+        | Author.Party name, (Fuaran.MVU.Trust.FirstParty | Fuaran.MVU.Trust.Untrusted _ | Fuaran.MVU.Trust.FromModel _) ->
+            Fuaran.MVU.Trust.Untrusted name
 
-    let private kind (id: string) (shape: Fuaran.MVU.Shape) (answers: Fuaran.MVU.Trust) (d: MethodDescriptor) =
+    let private kind
+        (id: string)
+        (shape: Fuaran.MVU.Shape)
+        (answers: Fuaran.MVU.Trust)
+        (d: MethodDescriptor)
+        : Fuaran.MVU.EffectKind =
         let declared =
             d.Method.Effect.Determinism
             |> Set.map (fun factor ->
@@ -53,7 +60,7 @@ module MethodKind =
                 | DeterminismFactor.RandomFactor -> Fuaran.MVU.DeterminismSource.Random
                 | DeterminismFactor.NetworkFactor -> Fuaran.MVU.DeterminismSource.Network)
 
-        let kind: Fuaran.MVU.EffectKind = {
+        {
             Id = id
             Shape = shape
             // The authority the method declares, in the host's vocabulary: what a principal must be admitted to
@@ -65,10 +72,7 @@ module MethodKind =
             Replies = replies d
         }
 
-        kind
-
-    /// The kind of a method's call: one answer. Whose content an answer is, the method's `author` says, and `answers`
-    /// where it is unstated.
+    /// The kind of a method's call: one answer, at the trust `answersOf` gives.
     let call (answers: Fuaran.MVU.Trust) (d: MethodDescriptor) : Fuaran.MVU.EffectKind =
         kind (callId d) Fuaran.MVU.Shape.Call answers d
 
