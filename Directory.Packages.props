@@ -3,13 +3,19 @@
     <!-- The one version every Fuaran.Core.* package is pinned at: one property for the one producing repository, so the
          pins cannot drift apart. Public packages on nuget.org; the restore path is declared public in
          Directory.Build.props. -->
-    <FuaranCoreVersion>0.47.1</FuaranCoreVersion>
+    <FuaranCoreVersion>0.48.0</FuaranCoreVersion>
     <!-- The one version the Fuaran.Transport package is pinned at: one property for its producing repository. A public
          package on nuget.org, restored from there like every other. -->
     <FuaranTransportVersion>0.2.1</FuaranTransportVersion>
     <!-- The one version the Fuaran.MVU package is pinned at: one property for its producing repository. A public
          package on nuget.org, built on the Fuaran.Core version above, so its closure holds that one Core version. -->
-    <FuaranMvuVersion>0.4.0</FuaranMvuVersion>
+    <FuaranMvuVersion>0.5.0</FuaranMvuVersion>
+    <!-- The one version every Fuaran.Program.* package is pinned at: one property for its producing repository, built
+         on the Fuaran.Core version above. -->
+    <FuaranProgramVersion>0.21.0</FuaranProgramVersion>
+    <!-- The one version the Fuaran.Policy package is pinned at: one property for its producing repository, built on the
+         Fuaran.Core version above. -->
+    <FuaranPolicyVersion>0.1.0</FuaranPolicyVersion>
   </PropertyGroup>
   <ItemGroup>
     <!-- The library references FSharp.Core and Fuaran.Core.* and nothing else (DECISIONS.md D1); a test pins the
@@ -33,6 +39,12 @@
     <!-- MVU-ONLY. The runtime whose interpreter the generated effects are handed to: its kinds, its handled effects
          and its started resources. Fuaran.RPC.MVU references it; the runtime, the client and the server core do not. -->
     <PackageVersion Include="Fuaran.MVU" Version="$(FuaranMvuVersion)" />
+    <!-- PROGRAM-ONLY. The bounded action witness, worst-case budget evaluator, runtime effect registry, and pure policy
+         and capability-envelope verifier. Fuaran.RPC.Program references them; Fuaran.RPC, the client and the server
+         core do not. -->
+    <PackageVersion Include="Fuaran.Program.Bounded" Version="$(FuaranProgramVersion)" />
+    <PackageVersion Include="Fuaran.Program.Runtime" Version="$(FuaranProgramVersion)" />
+    <PackageVersion Include="Fuaran.Policy" Version="$(FuaranPolicyVersion)" />
     <!-- TEST-ONLY. Fable.Core for the Node runner's file access, at the version the Fuaran.Core.* packages require. -->
     <PackageVersion Include="Expecto" Version="10.2.3" />
     <PackageVersion Include="Fable.Core" Version="5.0.0" />

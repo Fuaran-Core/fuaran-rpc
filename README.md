@@ -235,6 +235,61 @@ let interpreter: Interpreter<Msg, Effect, Resource> = {
 
 It runs on .NET and under Fable.
 
+**`Fuaran.RPC.Program`** projects a `Fuaran.RPC` contract set into a closed `Fuaran.Program.Bounded` placement witness,
+`Fuaran.Program.Runtime.EffectRegistry` wiring, and a companion `Fuaran.Core.Idl` plan vocabulary (`CheckedIdl`),
+executing multi-step typed dataflow plans in a single turn under `Fuaran.Policy`:
+
+```fsharp
+open Fuaran.Core
+open Fuaran.Policy
+open Fuaran.RPC
+open Fuaran.RPC.Program
+
+let vocabulary =
+    ProgramProjector.projectWith ProjectionConfig.defaults [ document ]
+    |> Result.defaultWith (failwithf "%A")
+
+let plan: RpcPlan = {
+    Steps = [
+        PlanStep.Call {
+            StepId = "getLine"
+            Method = "Inventory.get"
+            Arguments = Map.ofList [ "sku", ValueExpr.Literal(JStr "SKU-1") ]
+        }
+        PlanStep.Call {
+            StepId = "holdStock"
+            Method = "Inventory.reserve"
+            Arguments =
+                Map.ofList [
+                    "sku", ValueExpr.Hole("getLine", [ "sku" ])
+                    "quantity", ValueExpr.Literal(JInt 2)
+                ]
+        }
+    ]
+    Outputs = [ "reference", ValueExpr.Hole("holdStock", [ "reference" ]) ]
+}
+
+let! outcome = ProgramExecutor.execute vocabulary invoker context plan
+```
+
+- **Closed witness and `Idl` projection.** Callable (`call`) methods project deterministically to `fuaran.rpc/<Contract>.<method>`
+  effect kinds, structural policy classes (`rpc:pure`, `rpc:reads-host`, `rpc:mutates-host`, `rpc:external-egress`,
+  `rpc:party-author` plus declared `Authority`), `AnswerTrust` provenance lowered by the method's `author` (never
+  raised), and a checked `Fuaran.Core.Idl` plan schema with typed `RpcHoleOrLiteral<'T>` holes.
+- **Zero raw intermediate exposure.** Intermediate step answers stay sealed inside `PlanStore` to satisfy downstream
+  holes and compensations; `SettledPlan.Output` carries only the plan's declared `Outputs`.
+- **Pre-execution `Budget` and single atomic `ApprovalGrant` gate.** Worst-case step, call, mutation, egress and
+  host-declared unit ceilings (`Fuaran.Program.Bounded.Budget`) and `Fuaran.Policy` are evaluated across every reachable
+  branch before step 1 runs. Any `Deny` leaf refuses the plan before step 1; multiple `NeedsApproval` leaves pause once
+  and admit execution under one digest-bound `Fuaran.Policy.ApprovalGrant` (`fuaran-core-v1\0` / `fuaran-grant-v1\0`),
+  refusing worker keys, tampered digests, replayed nonces and self-approvals.
+- **Bounded parallel read fan-out and prefix-only reverse-order compensation.** Independent `ReadsHost` branches run
+  concurrently up to `MaxReadConcurrency` and merge in declaration order (`WritesHost` inside `ParallelReads` is
+  statically refused); when a later step faults, committed `WritesHost` steps with a declared `CompensationSpec` run
+  their compensating RPC endpoints in strict reverse completion order.
+
+It runs on .NET and under Fable.
+
 ### The goldens
 
 `tests/goldens/inventory.contract.json` is a small contract with a call, a stream and a job, a read policy, an

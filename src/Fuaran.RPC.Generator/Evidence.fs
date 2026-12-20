@@ -41,38 +41,37 @@ module internal Evidence =
         Text = plan.Document.Text + "\n"
     }
 
-    let private capabilities (plan: Plan) : GeneratedFile =
-        let idl = plan.Document.Declaration
+    let private capabilities (plan: Plan) : Result<GeneratedFile, Refusal> =
+        Plan.checkedVocabulary plan.Document.Declaration
+        |> Result.map (fun checkedIdl ->
+            let entry (c: IdlContract) (m: MethodPlan) : JVal =
+                let d = m.Descriptor
 
-        let entry (c: IdlContract) (m: MethodPlan) : JVal =
-            let d = m.Descriptor
+                JObj [
+                    "method", JStr(MethodDescriptor.name d)
+                    "shape", JStr(Text.shape d.Method)
+                    "authority", JArr(d.Method.Authority |> List.map JStr)
+                    "capability",
+                    CapabilityCodec.encodeJson (ContractProjection.capabilityOf checkedIdl Placement.Server c d.Method)
+                ]
 
-            JObj [
-                "method", JStr(MethodDescriptor.name d)
-                "shape", JStr(Text.shape d.Method)
-                "authority", JArr(d.Method.Authority |> List.map JStr)
-                "capability",
-                CapabilityCodec.encodeJson (ContractProjection.capabilityOf idl Placement.Server c d.Method)
-            ]
-
-        {
-            Name = "capabilities.json"
-            Text =
-                Plan.contracts plan
-                |> List.collect (fun (c, methods) -> methods |> List.map (entry c))
-                |> JArr
-                |> Artifact.renderJson
-        }
+            {
+                Name = "capabilities.json"
+                Text =
+                    Plan.contracts plan
+                    |> List.collect (fun (c, methods) -> methods |> List.map (entry c))
+                    |> JArr
+                    |> Artifact.renderJson
+            })
 
     let private schema (plan: Plan) : Result<GeneratedFile, Refusal> =
         let projection = "the JSON Schema of the declarations"
 
-        emitted
-            projection
-            (Gen.jsonSchema {
-                plan.Document.Declaration with
-                    Contracts = []
-            })
+        Plan.checkedVocabulary {
+            plan.Document.Declaration with
+                Contracts = []
+        }
+        |> Result.bind (fun checkedIdl -> emitted projection (Gen.jsonSchema checkedIdl))
         |> Result.bind (readable projection)
         |> Result.map (fun value -> {
             Name = "schema.json"
@@ -82,7 +81,8 @@ module internal Evidence =
     let private argumentSchemas (plan: Plan) : Result<GeneratedFile, Refusal> =
         let projection = "the JSON Schema of the methods' arguments"
 
-        emitted projection (Gen.contractArgumentSchemas plan.Document.Declaration)
+        Plan.checkedVocabulary plan.Document.Declaration
+        |> Result.bind (fun checkedIdl -> emitted projection (Gen.contractArgumentSchemas checkedIdl))
         |> Result.bind (fun schemas ->
             (Ok [], plan.Methods)
             ||> List.fold (fun acc m ->
@@ -103,8 +103,11 @@ module internal Evidence =
         let added = Plan.added plan
 
         let verdicts =
-            FStarTarget.partition (Plan.withKinds plan)
-            |> List.filter (fun v -> List.contains v.Tag added)
+            match Declare.check (Plan.withKinds plan) with
+            | Error _ -> []
+            | Ok checkedIdl ->
+                FStarTarget.partition checkedIdl
+                |> List.filter (fun v -> List.contains v.Tag added)
 
         {
             Modelled = verdicts |> List.filter (fun v -> v.Refusal.IsNone) |> List.map _.Tag
@@ -121,44 +124,49 @@ module internal Evidence =
         match (verdict plan).Modelled with
         | [] -> Ok []
         | tags ->
-            let idl = Plan.withKinds plan
-            let modelName = modelStem plan + ".Model"
-            // The model's own header names its theorems' module `<model>Proofs`.
-            let proofsName = modelName + "Proofs"
+            Plan.checkedVocabulary (Plan.withKinds plan)
+            |> Result.bind (fun checkedIdl ->
+                let modelName = modelStem plan + ".Model"
+                // The model's own header names its theorems' module `<model>Proofs`.
+                let proofsName = modelName + "Proofs"
 
-            let provenance: Provenance = {
-                Origin = [
-                    $"the contract document {plan.Document.Identity},"
-                    "by Fuaran.RPC.Generator. DO NOT EDIT: regenerate it from that document and hold the"
-                    "committed file to a fresh generation."
-                ]
-                Proves = [
-                    "TYPES of the methods the contract document declares: each method's arguments and its result."
-                ]
-            }
+                let provenance: Provenance = {
+                    Origin = [
+                        $"the contract document {plan.Document.Identity},"
+                        "by Fuaran.RPC.Generator. DO NOT EDIT: regenerate it from that document and hold the"
+                        "committed file to a fresh generation."
+                    ]
+                    Proves = [
+                        "TYPES of the methods the contract document declares: each method's arguments and its result."
+                    ]
+                }
 
-            match
-                emitted "the F* model" (FStarTarget.vocabularyModuleFrom provenance modelName idl tags),
-                emitted "the F* theorems" (FStarTarget.proofsModuleFrom provenance proofsName modelName idl tags)
-            with
-            | Error e, _
-            | _, Error e -> Error e
-            | Ok modelText, Ok proofsText ->
-                Ok [
-                    {
-                        Name = modelName + ".fst"
-                        Text = (Text.lf modelText).TrimEnd('\n') + "\n"
-                    }
-                    {
-                        Name = proofsName + ".fst"
-                        Text = (Text.lf proofsText).TrimEnd('\n') + "\n"
-                    }
-                ]
+                match
+                    emitted "the F* model" (FStarTarget.vocabularyModuleFrom provenance modelName checkedIdl tags),
+                    emitted
+                        "the F* theorems"
+                        (FStarTarget.proofsModuleFrom provenance proofsName modelName checkedIdl tags)
+                with
+                | Error e, _
+                | _, Error e -> Error e
+                | Ok modelText, Ok proofsText ->
+                    Ok [
+                        {
+                            Name = modelName + ".fst"
+                            Text = (Text.lf modelText).TrimEnd('\n') + "\n"
+                        }
+                        {
+                            Name = proofsName + ".fst"
+                            Text = (Text.lf proofsText).TrimEnd('\n') + "\n"
+                        }
+                    ])
 
     /// The evidence files.
     let files (plan: Plan) : Result<GeneratedFile list, Refusal> =
-        match schema plan, argumentSchemas plan, model plan with
-        | Error e, _, _
-        | _, Error e, _
-        | _, _, Error e -> Error e
-        | Ok schema, Ok arguments, Ok fstar -> Ok([ contract plan; capabilities plan; schema; arguments ] @ fstar)
+        match capabilities plan, schema plan, argumentSchemas plan, model plan with
+        | Error e, _, _, _
+        | _, Error e, _, _
+        | _, _, Error e, _
+        | _, _, _, Error e -> Error e
+        | Ok capabilities, Ok schema, Ok arguments, Ok fstar ->
+            Ok([ contract plan; capabilities; schema; arguments ] @ fstar)

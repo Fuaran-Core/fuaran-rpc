@@ -218,11 +218,6 @@ module internal FSharpBinding =
         @ (idl.Unions |> List.map _.Name)
         @ (idl.Enums |> List.map _.Name)
 
-    /// Where `Gen.fsharpTypes` starts the node types it writes after a vocabulary's declarations. For a vocabulary
-    /// that declares no kind they are a union with no case, which does not compile and which a call never uses, so
-    /// the types end there.
-    let private nodeTypes = "\n\nand [<RequireQualifiedAccess>] NodeKind ="
-
     /// `Types.fs`, or nothing when neither the document nor its methods declare a type.
     let private types (plan: Plan) : Result<GeneratedFile list, Refusal> =
         let idl = Plan.withRecords plan
@@ -230,61 +225,32 @@ module internal FSharpBinding =
         if List.isEmpty (declarations idl) && List.isEmpty idl.Kinds then
             Ok []
         else
-            match Gen.fsharpTypes idl with
-            | Error e -> Error(Refusal.Emitter("the F# types", e))
-            | Ok emitted ->
-                let emitted = Text.lf emitted
+            Plan.checkedVocabulary idl
+            |> Result.bind (fun checkedIdl ->
+                match Gen.fsharpTypes checkedIdl with
+                | Error e -> Error(Refusal.Emitter("the F# types", e))
+                | Ok emitted ->
+                    let body = Text.lf emitted
 
-                let body =
-                    if not (List.isEmpty idl.Kinds) then
-                        Ok emitted
-                    else
-                        match emitted.IndexOf(nodeTypes, System.StringComparison.Ordinal) with
-                        | -1 ->
-                            Error(
-                                Refusal.EmitterShape(
-                                    "the F# types",
-                                    "the emitted types do not end with the node types of a vocabulary that declares no kind"
+                    Ok [
+                        {
+                            Name = "Types.fs"
+                            Text =
+                                Text.lines (
+                                    Text.header
+                                        "//"
+                                        plan
+                                        "The types of the document's vocabulary, and a record per method for its arguments and for its result."
+                                    @ [
+                                        $"module {plan.Namespace}.Types"
+                                        ""
+                                        "open Fuaran.Core"
+                                        ""
+                                        body.TrimEnd('\n')
+                                    ]
                                 )
-                            )
-                        | at -> Ok(emitted.Substring(0, at))
-
-                body
-                |> Result.map (fun body -> [
-                    {
-                        Name = "Types.fs"
-                        Text =
-                            Text.lines (
-                                Text.header
-                                    "//"
-                                    plan
-                                    "The types of the document's vocabulary, and a record per method for its arguments and for its result."
-                                @ [
-                                    $"module {plan.Namespace}.Types"
-                                    ""
-                                    "open Fuaran.Core"
-                                    ""
-                                    body.TrimEnd('\n')
-                                ]
-                            )
-                    }
-                ])
-
-    /// The one line of the emitted codec module that Fable refuses to compile: `Int64.Parse` handed a culture, which
-    /// Fable's library has no parameter for and reports as an error. The text it parses has already been held to
-    /// the canonical spelling of an int64 (an optional hyphen-minus and ASCII digits), and under Fable there is no
-    /// culture to depend on, so the Fable arm parses it bare; the .NET arm is the line as emitted.
-    let private int64Parse =
-        "    |> Result.map (fun s -> System.Int64.Parse(s, System.Globalization.CultureInfo.InvariantCulture))"
-
-    let private int64ParseOnBothHosts =
-        String.concat "\n" [
-            "#if FABLE_COMPILER"
-            "    |> Result.map (fun s -> System.Int64.Parse s)"
-            "#else"
-            int64Parse
-            "#endif"
-        ]
+                        }
+                    ])
 
     /// `Codec.fs`, or nothing when no method takes an argument or answers a value.
     let private codec (plan: Plan) : Result<GeneratedFile list, Refusal> =
@@ -301,23 +267,25 @@ module internal FSharpBinding =
                     |> Map.ofList
             }
 
-            match Gen.fsharpCodecModule GenSupport.Empty request (plan.Namespace + ".Codec") idl with
-            | Error e -> Error(Refusal.Emitter("the F# codecs", e))
-            | Ok emitted ->
-                Ok [
-                    {
-                        Name = "Codec.fs"
-                        Text =
-                            Text.lines (
-                                Text.header
-                                    "//"
-                                    plan
-                                    "The encoder and the strict decoder of each method's arguments and result."
-                            )
-                            + (Text.lf emitted).TrimEnd('\n').Replace(int64Parse, int64ParseOnBothHosts)
-                            + "\n"
-                    }
-                ]
+            Plan.checkedVocabulary idl
+            |> Result.bind (fun checkedIdl ->
+                match Gen.fsharpCodecModule GenSupport.Empty request (plan.Namespace + ".Codec") checkedIdl with
+                | Error e -> Error(Refusal.Emitter("the F# codecs", e))
+                | Ok emitted ->
+                    Ok [
+                        {
+                            Name = "Codec.fs"
+                            Text =
+                                Text.lines (
+                                    Text.header
+                                        "//"
+                                        plan
+                                        "The encoder and the strict decoder of each method's arguments and result."
+                                )
+                                + (Text.lf emitted).TrimEnd('\n')
+                                + "\n"
+                        }
+                    ])
 
     /// The binding of one method, inside the contract's `Methods` module.
     let private binding (m: MethodPlan) (arguments: string) (result: string) : string list =

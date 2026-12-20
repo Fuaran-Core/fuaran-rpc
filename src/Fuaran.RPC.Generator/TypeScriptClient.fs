@@ -153,49 +153,51 @@ module internal TypeScriptClient =
         let tags = Plan.added plan
         let discriminator = idl.Wire.Discriminator
 
-        match Gen.typescriptModule idl tags, Gen.typescriptDeclarations idl tags with
-        | Error e, _ -> Error(Refusal.Emitter("the TypeScript codec", e))
-        | _, Error e -> Error(Refusal.Emitter("the TypeScript declarations", e))
-        | Ok codec, Ok declarations ->
-            let specs = tags |> List.map (fun t -> t + "Spec")
+        Plan.checkedVocabulary idl
+        |> Result.bind (fun checkedIdl ->
+            match Gen.typescriptModule checkedIdl tags, Gen.typescriptDeclarations checkedIdl tags with
+            | Error e, _ -> Error(Refusal.Emitter("the TypeScript codec", e))
+            | _, Error e -> Error(Refusal.Emitter("the TypeScript declarations", e))
+            | Ok codec, Ok declarations ->
+                let specs = tags |> List.map (fun t -> t + "Spec")
 
-            let client =
-                Text.header "//" plan "The TypeScript client: the client runtime, then the calls of each contract."
-                @ [
-                    "import { decodeNode, encodeNode } from \"./codec.js\";"
-                    "import type { "
-                    + String.concat ", " ([ "DecodeRefusal"; "NodeKind" ] @ specs)
-                    + " } from \"./codec.js\";"
-                    ""
-                    "/** The identity of the contract document this client is generated from. */"
-                    $"export const contractIdentity = {js plan.Document.Identity};"
-                    ""
-                    "/** The member that tags a kind in the codec's documents. */"
-                    $"const discriminator = {js discriminator};"
-                    ""
-                    "/** The contract document in canonical text: the declared types the binary encoding is read and written by. */"
-                    $"const contractDocument = {js plan.Document.Text};"
-                    ""
-                    (template "client-runtime.ts").TrimEnd('\n')
-                    ""
-                    "// ---------------------------------------------------------------------------------------------------------------"
-                    "// The contracts."
-                    "// ---------------------------------------------------------------------------------------------------------------"
-                ]
-                @ (Plan.contracts plan
-                   |> List.collect (fun (c, methods) -> contractBlock discriminator c methods))
+                let client =
+                    Text.header "//" plan "The TypeScript client: the client runtime, then the calls of each contract."
+                    @ [
+                        "import { decodeNode, encodeNode } from \"./codec.js\";"
+                        "import type { "
+                        + String.concat ", " ([ "DecodeRefusal"; "NodeKind" ] @ specs)
+                        + " } from \"./codec.js\";"
+                        ""
+                        "/** The identity of the contract document this client is generated from. */"
+                        $"export const contractIdentity = {js plan.Document.Identity};"
+                        ""
+                        "/** The member that tags a kind in the codec's documents. */"
+                        $"const discriminator = {js discriminator};"
+                        ""
+                        "/** The contract document in canonical text: the declared types the binary encoding is read and written by. */"
+                        $"const contractDocument = {js plan.Document.Text};"
+                        ""
+                        (template "client-runtime.ts").TrimEnd('\n')
+                        ""
+                        "// ---------------------------------------------------------------------------------------------------------------"
+                        "// The contracts."
+                        "// ---------------------------------------------------------------------------------------------------------------"
+                    ]
+                    @ (Plan.contracts plan
+                       |> List.collect (fun (c, methods) -> contractBlock discriminator c methods))
 
-            Ok [
-                {
-                    Name = "codec.js"
-                    Text = (Text.lf codec).TrimEnd('\n') + "\n"
-                }
-                {
-                    Name = "codec.d.ts"
-                    Text = (Text.lf declarations).TrimEnd('\n') + "\n"
-                }
-                {
-                    Name = "client.ts"
-                    Text = Text.lines client
-                }
-            ]
+                Ok [
+                    {
+                        Name = "codec.js"
+                        Text = (Text.lf codec).TrimEnd('\n') + "\n"
+                    }
+                    {
+                        Name = "codec.d.ts"
+                        Text = (Text.lf declarations).TrimEnd('\n') + "\n"
+                    }
+                    {
+                        Name = "client.ts"
+                        Text = Text.lines client
+                    }
+                ])

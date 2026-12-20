@@ -1,8 +1,8 @@
 # Stability
 
 The version record of this repository's packages, `Fuaran.RPC`, `Fuaran.RPC.Generator`, `Fuaran.RPC.Client`,
-`Fuaran.RPC.Server` and `Fuaran.RPC.MVU`. All five ship at the one `<Version>` in `Directory.Build.props`. Newest
-first.
+`Fuaran.RPC.Server`, `Fuaran.RPC.MVU` and `Fuaran.RPC.Program`. All six ship at the one `<Version>` in
+`Directory.Build.props`. Newest first.
 
 ## How a change moves the version
 
@@ -31,12 +31,27 @@ module `BatchSender`; the type `ReadCache`; the module `MethodKind`; the union `
 `PerformerOptions`; and the type and the module `Performer`. The text of an idempotency key and the ids of the kinds
 are surface too: a host's stored grants and a server's records name them.
 
+The public surface of `Fuaran.RPC.Program` is the unions `AnswerTrust`, `CompensationValue`, `ValueExpr`, `PlanStep`,
+`PlanAction`, `ProjectionFault`, `PlanValidationFault`, `PlanUndoPosture`, `PlanGateVerdict`, `PlanRefusal`,
+`StepFailure` and `PlanOutcome`; the records `CompensationSpec`, `MethodAnnotation`, `ProjectionConfig`,
+`RpcInvocation`, `RpcPlan`, `MethodEntry`, `RpcEffect`, `RpcOp`, `PlanNode`, `ContractVocabulary`, `PlanFootprint`,
+`PlanBudget`, `GrantVerifierContext`, `PlanExecutionContext`, `CompensationReceipt`, `SettledPlan` and `FaultedPlan`;
+the type `PlanStore` (whose representation is internal) and the abbreviation `RpcInvoker`; and the modules
+`AnswerTrust`, `MethodAnnotation`, `ProjectionConfig`, `PlanBudget`, `ProgramProjector`, `PlanGate`, `RpcInvoker` and
+`ProgramExecutor`. The effect-kind prefix (`fuaran.rpc/`) and the plan-digest domain separator (`fuaran-core-v1\0`) are
+surface too: stored policy documents and signed approval grants bind to them.
+
 - **A new case of a closed union** (`CallError`, `RefusalReason`, `DecodeSubject`, `Category`, `Author`,
-  `DocumentFault`, `ResultBinding`, `CborItem`, `Encoding`, `RegistrationFault`, `PerformerReport`) breaks every exhaustive match over
+  `DocumentFault`, `ResultBinding`, `CborItem`, `Encoding`, `RegistrationFault`, `PerformerReport`, `AnswerTrust`,
+  `CompensationValue`, `ValueExpr`, `PlanStep`, `PlanAction`, `ProjectionFault`, `PlanValidationFault`,
+  `PlanUndoPosture`, `PlanGateVerdict`, `PlanRefusal`, `StepFailure`, `PlanOutcome`) breaks every exhaustive match over
   it, and **a new field of a record** (`ContractDocument`, `MethodDescriptor`, `MethodBinding`, `Call`, `ReadCall`,
   `DispatchEntry`, `MethodRegistration`, `BinaryCodec`, `Client`, `BatchItem`,
   `ServerRequest`, `ServerReply`, `BinaryServerReply`, `Admission`, `ServerHost`, `BatchElement`, `BatchSender`,
-  `PerformerOptions`) breaks every construction of it. Both are breaking, though both are additions, and move the minor version while this repository
+  `PerformerOptions`, `CompensationSpec`, `MethodAnnotation`, `ProjectionConfig`, `RpcInvocation`, `RpcPlan`,
+  `MethodEntry`, `RpcEffect`, `RpcOp`, `PlanNode`, `ContractVocabulary`, `PlanFootprint`, `PlanBudget`,
+  `GrantVerifierContext`, `PlanExecutionContext`, `CompensationReceipt`, `SettledPlan`, `FaultedPlan`) breaks every
+  construction of it. Both are breaking, though both are additions, and move the minor version while this repository
   is on 0.x. A new field of a seam record also breaks every file an earlier generator wrote, so it is taken together
   with the generator that writes it.
 - **A generated name that is renamed or removed, a refusal that is renamed, or an exit code that changes meaning** is
@@ -69,15 +84,24 @@ and no wire text changes.
 - **`Fuaran.RPC.Generator` — generated `kinds` comment** (DECISIONS D58). The doc comment on `<Contract>Effects.kinds`
   states that `answers` is the application's word for the service, which a method's `author` can lower and never
   raises. No generated name or signature moves; a build using `--check` regenerates `Effects.fs`.
-- **`Fuaran.RPC.MVU` — the `Fuaran.MVU` dependency is 0.4.0** (was 0.3.0; DECISIONS D57). `Fuaran.MVU` 0.4.0 is built on
-  the `Fuaran.Core` version this repository pins, 0.47.1, so the closure still holds one Core version. Its breaks are in
-  parts this repository does not use: `Queue.push` forwards a growing queue's refusal, the kernel's `DrainBuffer.Push`
-  returns whether it took the item, and `Fuaran.MVU.Browser` gains a resource and an answer for the browser's address.
-- The other three packages (`Fuaran.RPC`, `Fuaran.RPC.Client`, `Fuaran.RPC.Server`) change only in version.
+- **`Fuaran.RPC.Program` — new package** (DECISIONS D59). Deterministic projection of a `Fuaran.RPC` contract set into
+  a closed `Fuaran.Program.Bounded` placement witness (`RefusalReading.Halts`), `Fuaran.Program.Runtime.EffectRegistry`
+  wiring, and companion `Fuaran.Core.Idl` plan schema (`CheckedIdl`) with typed dataflow holes (`ValueExpr.Hole`);
+  pre-execution worst-case `Budget` and whole-plan `Fuaran.Policy` evaluation; single atomic digest-bound
+  `Fuaran.Policy.ApprovalGrant` plan co-signing (`fuaran-core-v1\0` / `fuaran-grant-v1\0`); bounded concurrent
+  `ReadsHost` fan-out; sealed intermediate store returning only declared `Outputs`; and prefix-only reverse-order saga
+  compensation on mid-plan fault. Depends on `FSharp.Core`, `Fuaran.RPC`, `Fuaran.Program.Bounded` `0.21.0`,
+  `Fuaran.Program.Runtime` `0.21.0`, and `Fuaran.Policy` `0.1.0`; Fable-clean.
+- **`Fuaran.Core.*` and `Fuaran.MVU` dependency floors** (DECISIONS D57, D59). `FuaranCoreVersion` is `0.48.0` (was
+  `0.47.1`) and `FuaranMvuVersion` is `0.5.0` (was `0.4.0`, built on `Fuaran.Core` `0.48.0`), so every package in the
+  restore graph resolves one `Fuaran.Core` version (`0.48.0`).
+- The other three packages (`Fuaran.RPC`, `Fuaran.RPC.Client`, `Fuaran.RPC.Server`) keep their public names and wire
+  unchanged (`Fuaran.RPC`'s `Fuaran.Core.*` floor moves to `0.48.0`).
 
-**Migration.** A consumer raises its own `Fuaran.MVU` pin to 0.4.0 or later, so one runtime version is in its graph, and
-regenerates committed `Effects.fs` files if its build holds them with `--check`. An application calling its own service
-passes `Trust.FirstParty` to `<Contract>Effects.kinds` (or `MethodKind.*`) and gets the kinds 0.2.x produced.
+**Migration.** A consumer raises its own `Fuaran.Core.*` pin to `0.48.0` or later and its `Fuaran.MVU` pin to `0.5.0`
+or later, so one runtime and Core version are in its graph, and regenerates committed generated files if its build
+holds them with `--check`. An application calling its own service passes `Trust.FirstParty` to `<Contract>Effects.kinds`
+(or `MethodKind.*`) and gets the kinds 0.2.x produced.
 
 ## 0.2.1
 

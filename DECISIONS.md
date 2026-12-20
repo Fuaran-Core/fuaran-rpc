@@ -1136,3 +1136,56 @@ name would miss restrictions written against that party's name. In `Fuaran.MVU`'
 `FromModel` above `Untrusted`), `Untrusted` (`Foreign`) is foreign content outside the trust boundary, at the bottom of
 the order; a host whose `Gate` restrictions follow that order (keeping `Foreign` principals at least as restricted as
 any `Agent` or other `Foreign` source) never reads `Untrusted name` as more trusted than either word alone.
+
+## D59 — `Fuaran.RPC.Program` projects a contract set onto `Fuaran.Program` and `Fuaran.Policy`, and raises the Core and MVU floors (2026-12-20, fuaran-core#911)
+
+**Decided.** A sixth Fable-clean package, `Fuaran.RPC.Program`, joins the solution on the open `0.3.0` draft slot,
+depending on `FSharp.Core`, `Fuaran.RPC`, `Fuaran.Program.Bounded` `0.21.0`, `Fuaran.Program.Runtime` `0.21.0`, and
+`Fuaran.Policy` `0.1.0`. `FuaranCoreVersion` advances from `0.47.1` to `0.48.0` and `FuaranMvuVersion` from `0.4.0` to
+`0.5.0` so every package in the restore graph shares one `Fuaran.Core` version (`0.48.0`), while `Fuaran.RPC`'s own
+dependency ceiling (`FSharp.Core` and `Fuaran.Core.*` only, D1) stays unchanged.
+
+**Contract-to-effect-witness and `Idl` mapping.** `ProgramProjector.projectWith` reads a list of `ContractDocument`s in
+canonical ordinal order (`<Contract>.<method>`), partitioning synchronous `MethodShape.Call` methods into the closed
+callable vocabulary and recording `Stream` and `Job` methods in `ExcludedNonCallMethods`:
+
+- Each callable method maps to an effect kind `fuaran.rpc/<Contract>.<method>`, a `Fuaran.Core.Function` `Capability`
+  at `Placement.Server`, and a `Fuaran.Program.Bounded` `LeafDeclaration` under `RefusalReading.Halts`.
+- `Method.Effect.Host` (`Pure`, `ReadsHost`, `WritesHost`) projects to structural policy classes `rpc:pure`,
+  `rpc:reads-host`, and `rpc:mutates-host`; `Method.Destination` (or a remote `RequestDestination`) adds
+  `rpc:external-egress`; `Author.Party` adds `rpc:party-author`; all are unioned with the method's declared
+  `Authority`.
+- Answer provenance follows D58 (`AnswerTrust.lower`): `Author.Host` and `Author.Unstated` preserve the host's service
+  ceiling (`FirstParty`, `Agent`, or `Untrusted`), while `Author.Party name` lowers any ceiling to
+  `AnswerTrust.Untrusted name` and projects to `RequestContext.ProgramAuthor` (`ForeignParty`), so `Fuaran.Policy`
+  `PrincipalCeilings` bind foreign-party answers automatically.
+- Structural worst-case leaf quantities (`rpc.calls`, `rpc.mutations`, `rpc.egress` in `Unit.dimensionless`) plus any
+  host-declared `QuantityDeclaration` weights are priced before execution through `Fuaran.Program.Bounded.Budget` and
+  `Demanded.checkProjection`.
+- The companion `Fuaran.Core.Idl` vocabulary (`PlanIdl` and `CheckedPlanIdl`, verified by `Declare.check`) merges the
+  contracts' types with `RpcHoleOrLiteral<'T>`, a closed `RpcCall` union with one identifier-safe case per callable
+  method, `RpcInvocationNode`, `RpcPlanStep` (`Call`, `ParallelReads`, `Choose`), `RpcOutputBinding`, and `RpcPlan`.
+  Typed dataflow holes (`ValueExpr.Hole(stepId, path)`) bind only to strictly preceding in-scope steps whose declared
+  result `IdlType` along `path` matches the consumer argument's declared `IdlType`.
+
+**Pre-execution whole-plan gate and atomic `ApprovalGrant` co-signing.** Before step 1 runs, `PlanGate.evaluatePolicy`
+validates the plan, enforces `PlanBudget` ceilings over all branches, computes a domain-separated canonical plan digest
+(`fuaran-core-v1\0` over sorted contract identities, canonical plan JSON, `PolicyHash`, `Principal`, and `Resource`),
+and evaluates `Fuaran.Policy` over every reachable step. Any `Deny` leaf refuses the whole plan before step 1 runs. One
+or more `NeedsApproval` leaves pause once with `PlanOutcome.NeedsApproval(planDigest, policyHash, gatedSteps, _)` when
+no grant is supplied, and admit the whole multi-step plan in one turn when presented with a single
+`Fuaran.Policy.ApprovalGrant` verified by `CapabilityEnvelopes.verifyGrant` (`fuaran-grant-v1\0`), refusing
+`KeyRole.Worker` and `KeyRole.Issuer` keys (`ForbiddenKeyRole`), tampered plans (`RequestDigestMismatch`), replayed
+nonces, and self-approvals. At dispatch time each step's concrete hole-resolved arguments are re-checked against
+`Fuaran.Policy` before the request is sent.
+
+**Bounded parallel read fan-out, sealed intermediates, and prefix-only reverse-order compensation.** Independent
+`Pure` and `ReadsHost` steps (`PlanStep.ParallelReads` and adjacent dataflow-independent read waves) execute
+concurrently up to `MaxReadConcurrency` and merge deterministically in declaration order; `WritesHost` inside
+`ParallelReads` is statically refused. Intermediate step payloads remain sealed inside `PlanStore`, exposing only the
+plan's declared `Outputs` on `SettledPlan.Output`. On `StateWitness.Undo`, `Pure` and `ReadsHost` ops classify as
+`UndoClass.Inverse`, `WritesHost` methods with a validated declarative `CompensationSpec` classify as
+`UndoClass.Compensate`, and uncompensated `WritesHost` methods classify as `UndoClass.OneWay`. Because
+`Fuaran.Program.Server` is .NET-only without `fable/` sources, `ProgramExecutor` runs the prefix-only compensation
+journal directly over `Fuaran.Program.Bounded`, invoking compensating RPC calls in strict reverse completion order over
+the committed `WritesHost` prefix whenever a later step faults.

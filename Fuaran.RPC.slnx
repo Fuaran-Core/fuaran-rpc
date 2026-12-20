@@ -5,6 +5,7 @@
     <Project Path="src/Fuaran.RPC.Client/Fuaran.RPC.Client.fsproj" />
     <Project Path="src/Fuaran.RPC.Server/Fuaran.RPC.Server.fsproj" />
     <Project Path="src/Fuaran.RPC.MVU/Fuaran.RPC.MVU.fsproj" />
+    <Project Path="src/Fuaran.RPC.Program/Fuaran.RPC.Program.fsproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Fuaran.RPC.Tests/Fuaran.RPC.Tests.fsproj" />

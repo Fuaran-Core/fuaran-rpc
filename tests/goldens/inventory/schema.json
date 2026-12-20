@@ -45,9 +45,7 @@
       ],
       "type": "object"
     },
-    "NodeKind": {
-      "oneOf": []
-    },
+    "NodeKind": false,
     "Reservation": {
       "properties": {
         "heldUntil": {

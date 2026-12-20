@@ -14,6 +14,7 @@ let private failed =
     + runAll "harness" (HarnessTests.cases host)
     + runAll "runtime" RuntimeTests.cases
     + runAll "contract" (RuntimeTests.fixtureCases host)
+    + runAll "program-projector" ProgramProjectorTests.cases
 
 if failed > 0 then
     failwithf "%d case(s) failed under Fable" failed

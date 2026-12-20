@@ -19,11 +19,13 @@
     <Compile Include="../Shared/Corpus.fs" />
     <Compile Include="../Shared/HarnessTests.fs" />
     <Compile Include="../Shared/RuntimeTests.fs" />
+    <Compile Include="../Shared/ProgramProjectorTests.fs" />
     <Compile Include="NodeHost.fs" />
     <Compile Include="Main.fs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../../src/Fuaran.RPC/Fuaran.RPC.fsproj" />
+    <ProjectReference Include="../../../src/Fuaran.RPC.Program/Fuaran.RPC.Program.fsproj" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="FSharp.Core" />

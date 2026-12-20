@@ -284,3 +284,8 @@ module Plan =
                         NodeEnvelope = NodeEnvelopeShape.NestedKind
                 }
         }
+
+    /// Admit an `Idl` vocabulary through `Declare.check`, mapping any fault to `Refusal.Document`.
+    let checkedVocabulary (idl: Idl) : Result<CheckedIdl, Refusal> =
+        Declare.check idl
+        |> Result.mapError (DocumentFault.Vocabulary >> Refusal.Document)

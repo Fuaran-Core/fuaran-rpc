@@ -416,7 +416,7 @@ module ContractDocument =
             | stripped, Ok own ->
                 match Artifact.ofJsonDetailed stripped with
                 | Error errors -> Error(DocumentFault.Unreadable errors)
-                | Ok idl -> Ok(idl, own)
+                | Ok checkedIdl -> Ok(checkedIdl.Idl, own)
 
     /// Read a contract document in any spelling section 2.6 reads. The document must declare a contract and be
     /// well-formed by its vocabulary's rules and by section 3.6; its identity is computed over the canonical text

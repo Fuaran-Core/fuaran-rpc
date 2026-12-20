@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Fuaran.RPC.Program: deterministic projection of a Fuaran.RPC contract set into a closed Fuaran.Program placement
+    witness and companion Fuaran.Core.Idl vocabulary with typed dataflow holes, worst-case pre-execution Budget and
+    Fuaran.Policy evaluation, single atomic digest-bound Fuaran.Policy.ApprovalGrant plan co-signing, bounded parallel
+    read fan-out, and prefix-only reverse-order saga compensation. FSharp.Core, Fuaran.RPC, Fuaran.Program.Bounded,
+    Fuaran.Program.Runtime and Fuaran.Policy only (DECISIONS.md D59). Fable-clean: the source ships under fable/ in the
+    package (Directory.Build.props), and the gate runs the suite under Fable.
+-->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <IsPackable>true</IsPackable>
+    <PackageId>Fuaran.RPC.Program</PackageId>
+    <Description>Fuaran.RPC.Program: deterministic Fuaran.RPC contract-to-Program effect-witness and Fuaran.Core.Idl plan-vocabulary projector with typed dataflow holes, pre-execution worst-case Budget and Fuaran.Policy evaluation, single atomic Fuaran.Policy.ApprovalGrant co-signing, bounded parallel read fan-out, and reverse-order saga compensation. Fable-clean.</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageTags>fsharp;fable;fuaran;rpc;program;policy;idl;effects;contract</PackageTags>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="/" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="Types.fs" />
+    <Compile Include="Projection.fs" />
+    <Compile Include="CoSigning.fs" />
+    <Compile Include="Execution.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Fuaran.RPC/Fuaran.RPC.fsproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="FSharp.Core" />
+    <PackageReference Include="Fuaran.Program.Bounded" />
+    <PackageReference Include="Fuaran.Program.Runtime" />
+    <PackageReference Include="Fuaran.Policy" />
+  </ItemGroup>
+</Project>

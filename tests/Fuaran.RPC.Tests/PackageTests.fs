@@ -6,10 +6,17 @@
 module Fuaran.RPC.Tests.PackageTests
 
 open System
+open System.Diagnostics
+open System.IO
+open System.Text.Json
+open System.Xml.Linq
 open Fuaran.RPC.Tests.Check
 
 [<Literal>]
 let private PackageId = "Fuaran.RPC"
+
+[<Literal>]
+let private ProgramPackageId = "Fuaran.RPC.Program"
 
 /// The dependency ceiling (DECISIONS.md D1): the package may depend on FSharp.Core and on Fuaran.Core.* packages, and
 /// on nothing else.
@@ -26,6 +33,64 @@ let private expected =
         "Fuaran.Core.Wire"
     ]
 
+let private programExpected =
+    set [
+        "FSharp.Core"
+        "Fuaran.RPC"
+        "Fuaran.Program.Bounded"
+        "Fuaran.Program.Runtime"
+        "Fuaran.Policy"
+    ]
+
+let private pinned (property: string) : string =
+    XDocument.Load(Path.Combine(Packed.root.Value, "Directory.Packages.props")).Descendants(XName.Get property)
+    |> Seq.map _.Value.Trim()
+    |> Seq.exactlyOne
+
+let private versionsOf (nuspec: XDocument) (id: string) : string list =
+    Packed.elements "dependency" nuspec
+    |> List.filter (fun d -> Packed.attribute "id" d = id)
+    |> List.map (Packed.attribute "version")
+
+let private packLock = obj ()
+
+let private ensurePacked (id: string) : string =
+    lock packLock (fun () ->
+        let packOut = Path.Combine(Packed.root.Value, "artifacts", "pack")
+        let path = Path.Combine(packOut, $"{id}.{Packed.version ()}.nupkg")
+
+        if not (File.Exists path) then
+            Directory.CreateDirectory packOut |> ignore
+            let project = Path.Combine(Packed.root.Value, "src", id, $"{id}.fsproj")
+
+            let builtDll =
+                Path.Combine(Packed.root.Value, "src", id, "bin", "Debug", "net10.0", $"{id}.dll")
+
+            let noBuild = if File.Exists builtDll then " --no-build" else ""
+
+            let psi =
+                ProcessStartInfo(
+                    FileName = "dotnet",
+                    Arguments = $"pack \"{project}\" -c Debug -o \"{packOut}\" --nologo{noBuild}",
+                    WorkingDirectory = Packed.root.Value,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false
+                )
+
+            match Process.Start psi with
+            | null -> failwith $"could not start dotnet pack for {id}"
+            | proc ->
+                use proc = proc
+                let stdout = proc.StandardOutput.ReadToEnd()
+                let stderr = proc.StandardError.ReadToEnd()
+                proc.WaitForExit()
+
+                if proc.ExitCode <> 0 then
+                    failwith $"dotnet pack {id} exited {proc.ExitCode}:\n{stdout}\n{stderr}"
+
+        Packed.nupkg id)
+
 let cases: Case list = [
     case "the package depends on FSharp.Core and Fuaran.Core.* and on nothing else"
     <| fun expect ->
@@ -40,6 +105,65 @@ let cases: Case list = [
     case "the package ships its sources and project file under fable/"
     <| fun expect ->
         let compiled, missing = Packed.fableSources PackageId
+        expect "the project compiles sources" (not compiled.IsEmpty)
+        equal expect "the entries missing from the package" [] missing
+]
+
+let programCases: Case list = [
+    case
+        $"""{ProgramPackageId} depends on {String.concat ", " programExpected} at their pinned versions and on nothing else"""
+    <| fun expect ->
+        let nupkg = ensurePacked ProgramPackageId
+        let nuspec = Packed.document nupkg $"{ProgramPackageId}.nuspec"
+        equal expect "dependencies" programExpected (Packed.dependencyIds nuspec)
+        equal expect "the version of Fuaran.RPC" [ Packed.version () ] (versionsOf nuspec "Fuaran.RPC")
+
+        equal
+            expect
+            "the version of Fuaran.Program.Bounded"
+            [ pinned "FuaranProgramVersion" ]
+            (versionsOf nuspec "Fuaran.Program.Bounded")
+
+        equal
+            expect
+            "the version of Fuaran.Program.Runtime"
+            [ pinned "FuaranProgramVersion" ]
+            (versionsOf nuspec "Fuaran.Program.Runtime")
+
+        equal expect "the version of Fuaran.Policy" [ pinned "FuaranPolicyVersion" ] (versionsOf nuspec "Fuaran.Policy")
+
+    case $"{ProgramPackageId}'s restore graph resolves one Fuaran.Core version, the pinned one"
+    <| fun expect ->
+        let _ = ensurePacked ProgramPackageId
+
+        let assets =
+            Path.Combine(Packed.root.Value, "src", ProgramPackageId, "obj", "project.assets.json")
+            |> File.ReadAllText
+            |> JsonDocument.Parse
+
+        let core = [
+            for library in assets.RootElement.GetProperty("libraries").EnumerateObject() do
+                match library.Name.Split '/' with
+                | [| name; version |] when name.StartsWith("Fuaran.Core.", StringComparison.Ordinal) ->
+                    yield name, version
+                | _ -> ()
+        ]
+
+        expect "Fuaran.Core packages are in the restore graph" (not core.IsEmpty)
+
+        equal
+            expect
+            "the Fuaran.Core versions resolved"
+            [ pinned "FuaranCoreVersion" ]
+            (core |> List.map snd |> List.distinct)
+
+    case $"{ProgramPackageId} ships its sources and project file under fable/ with forward-slash zip entries"
+    <| fun expect ->
+        let nupkg = ensurePacked ProgramPackageId
+        let entries = Packed.entries nupkg
+        let backslashes = entries |> List.filter (fun e -> e.Contains('\\'))
+        equal expect "entries containing backslashes" [] backslashes
+        let compiled, missing = Packed.fableSources ProgramPackageId
         expect "the project compiles sources" (not compiled.IsEmpty)
         equal expect "the entries missing from the package" [] missing
 ]

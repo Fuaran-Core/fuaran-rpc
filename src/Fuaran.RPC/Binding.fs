@@ -298,9 +298,35 @@ module MethodRegistration =
             Doc = None
         }
 
+        let capability =
+            match Declare.check d.Document.Declaration with
+            | Ok vocabulary -> ContractProjection.capabilityOf vocabulary placement contract d.Method
+            | Error _ ->
+                let idl = d.Document.Declaration
+                let name = Contract.methodName contract.Name d.Method.Id
+
+                let hole (a: IdlArgument) : SigEntry = {
+                    Addr = a.Name
+                    Name = a.Name
+                    Kind = ValueHole(ContractProjection.spaceOf idl a.Type a.Constraint)
+                    Required = (a.Opt = Required)
+                }
+
+                Capability.create
+                    name
+                    {
+                        Name = name
+                        Holes = d.Method.Arguments |> List.map hole
+                        Effect = d.Method.Effect
+                    }
+                    placement
+                    (match d.Method.Result with
+                     | Some t -> Returns.Value(ContractProjection.spaceOf idl t None)
+                     | None -> Returns.Nothing)
+
         {
             Method = d
-            Capability = ContractProjection.capabilityOf d.Document.Declaration placement contract d.Method
+            Capability = capability
             Authority = d.Method.Authority
         }
 
