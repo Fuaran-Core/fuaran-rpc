@@ -70,9 +70,10 @@ than the slot already holds advances it.
 
 ## 0.3.0
 
-A draft slot: untagged and unpublished. Breaking on 0.x, for a change of behaviour in `Fuaran.RPC.MVU` and for the
-`Fuaran.MVU` dependency floor (DECISIONS D57, D58). No public name of this repository, no generated name or signature,
-and no wire text changes.
+Released: tagged `v0.3.0` and published to nuget.org on 2026-12-20, all six packages. Breaking on 0.x, for a change of
+behaviour in `Fuaran.RPC.MVU`, for the `Fuaran.Core.*` and `Fuaran.MVU` dependency floors, and for the new
+`Fuaran.RPC.Program` package (DECISIONS D57, D58, D59). No existing public name of the five 0.2.x packages, no generated
+name or signature, and no wire text changes.
 
 - **`Fuaran.RPC.MVU` — a contract's `author` lowers an answer's trust and never raises it** (DECISIONS D58, superseding
   D48). `MethodKind.answersOf` (and `MethodKind.call`, `query`, `stream`, `job` and `watch` over it) now answers the
