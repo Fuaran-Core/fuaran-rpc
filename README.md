@@ -5,6 +5,8 @@ a server dispatch table and the evidence that ties them together. The protocol i
 specification and its conformance corpus, which live in a repository of their own:
 [fuaran-rpc-specification](https://github.com/Fuaran-Core/fuaran-rpc-specification).
 
+[Read a typed RPC rejection](docs/getting-started.md) - A runnable F# example.
+
 Apache-2.0. See `LICENSE` and `NOTICE`.
 
 ## The packages
