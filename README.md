@@ -17,7 +17,8 @@ Apache-2.0. See `LICENSE` and `NOTICE`.
 - `CallError`, the one error a call ends in: `Refused`, `Decode`, `Rejected`, `Transport`, `VersionUnsupported`,
   `Cancelled` and `Declined`. A reply is `Result<'T, CallError>`; `CallError.ofReply` takes the error out of a reply of
   any result type, and `CallError.defaultStatus` is the status a server sends it with.
-- `Envelope`: the error envelope, read by the specification's rules and written in canonical text.
+- `Envelope`: the error envelope, read by the specification's rules, validated directly as a wire value
+  (`Envelope.tryToJson`), and written in canonical text in a single pass (`Envelope.write`).
 - `Request` and `Reply`: the arguments document of a call and its result, read and written at the method's declared
   types.
 - `Negotiation`: the `Fuaran-Rpc-Schema` header, what a server answers a version it does not serve, and what a caller
@@ -143,12 +144,14 @@ and refuses a method that declares no authority, a method that is not a call and
 takes a request as data and answers a reply as data, running the specification's checks in their order (the route,
 the HTTP method, the media types, the schema version, the body's size, the arguments, then the host's admission and
 the method). A route the table does not hold is refused by name. What the core does not decide, the host supplies
-through `ServerHost`: the largest body it reads, and the admission of each call, where the authority the method
+through `ServerHost`: the largest body it reads, the maximum concurrency of contiguous read-only calls in a `$batch`
+request (`BatchConcurrency`, defaulting to `8` in `ServerHost.defaults`; `1` runs every batch call strictly serially),
+and the admission of each call, where the authority the method
 declares, policy and rate limits are judged:
 
 ```fsharp
 let table = Server.register (Shop.Contracts.Catalogue.entries implementation) |> Result.defaultWith (failwithf "%A")
-let host = { MaxBodyBytes = Some 65536; Admit = fun principal admission -> admit principal admission }
+let host = ServerHost.defaults (fun principal admission -> admit principal admission) |> ServerHost.withMaxBodyBytes (Some 65536)
 let! reply = Server.serve host table principal { Method = "POST"; Route = route; Headers = headers; Body = bytes }
 ```
 
@@ -162,8 +165,11 @@ ran, answered in one. Every failure is the error envelope in JSON. `Server.serve
 answers such a request with status 415 before it runs anything, as it did before the profile existed.
 
 `Server.serveProfiles` answers the three further profiles beside the core one, from a table that
-`Server.registerProfiles` builds from call entries, job entries and stream entries: a batch is answered call by call,
-in order, as `Server.serve` answers each; a stream's frames are written as the host's function hands its results over;
+`Server.registerProfiles` builds from call entries, job entries and stream entries: a batch executes contiguous
+read-only (`Pure` and `ReadsHost`) calls concurrently up to `host.BatchConcurrency` while treating `WritesHost` (and
+unregistered) calls as strict serial barriers, and assembles every call's reply in exact request order as `Server.serve`
+answers each (continuing to serve `alone` methods per specification section 11.8); a stream's frames are written as the
+host's function hands its results over;
 a job is started under a `JobStore` the host supplies with a source of handles and a scheduler, handed a progress
 reporter `(float -> unit)` built for that job alone (with `JobStore.Progress` and `JobStore.Complete` for work that runs
 out of process), and answered 202 with its handle, and `$watch` streams its state. Cancelling a watch's workflow

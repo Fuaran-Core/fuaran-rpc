@@ -331,8 +331,8 @@ module Batch =
                 |> Result.map (fun value -> JObj [ "$type", JStr "result"; "value", value ])
             | Ok None -> Ok(JObj [ "$type", JStr "done" ])
             | Error e ->
-                Envelope.write e
-                |> Result.map (fun _ -> JObj [ "$type", JStr "error"; "error", Envelope.toJson e ]))
+                Envelope.tryToJson e
+                |> Result.map (fun err -> JObj [ "$type", JStr "error"; "error", err ]))
         |> Strictly.all
         |> Result.bind (fun items -> Typed.render (JObj [ "replies", JArr items ]))
 
@@ -489,13 +489,15 @@ module Stream =
     /// The bytes of one frame at its position (section 12.3): `1E`, the canonical text of the frame, `0A`. A value
     /// or an envelope that has no canonical text is refused with the reason.
     let writeFrame (position: int) (frame: Frame<JVal>) : Result<byte[], string> =
-        let checkedEnvelope =
+        let value =
             match frame with
-            | Frame.Failed e -> Envelope.write e |> Result.map ignore
-            | _ -> Ok()
+            | Frame.Failed e ->
+                Envelope.tryToJson e
+                |> Result.map (fun err -> JObj [ "$type", JStr "error"; "error", err; "id", JInt position ])
+            | other -> Ok(frameValue position other)
 
-        checkedEnvelope
-        |> Result.bind (fun () -> Typed.render (frameValue position frame))
+        value
+        |> Result.bind Typed.render
         |> Result.map (fun text -> Array.concat [ [| separator |]; Hash.utf8Bytes text; [| lineFeed |] ])
 
     /// An item's value in canonical text, as a frame carries it.
@@ -817,8 +819,8 @@ module Job =
                 | Some _, None -> Error $"{MethodDescriptor.name d} answers a value, and the job holds none"
                 | None, Some _ -> Error $"{MethodDescriptor.name d} answers nothing, and the job holds a result"
             | JobState.Failed e ->
-                Envelope.write e
-                |> Result.map (fun _ -> JObj [ "$type", JStr "failed"; "error", Envelope.toJson e; handle ])
+                Envelope.tryToJson e
+                |> Result.map (fun err -> JObj [ "$type", JStr "failed"; "error", err; handle ])
 
     /// Write a job document in canonical text.
     let write (d: MethodDescriptor) (job: Job<string option>) : Result<string, string> =

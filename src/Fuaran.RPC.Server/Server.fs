@@ -66,12 +66,55 @@ type Admission = {
 type ServerHost<'Principal, 'Context> = {
     /// The largest body the host reads, in bytes (section 5.6, check 6). `None` sets no limit of the host's.
     MaxBodyBytes: int option
+    /// The maximum number of contiguous read-only (`Pure` or `ReadsHost`) calls a `$batch` request may overlap at once
+    /// (section 11.3). Values `<= 1` clamp to `1` (strictly serial execution); `WritesHost` and unresolved calls
+    /// always act as serial barriers.
+    BatchConcurrency: int
     /// Admit a call the server core has read (section 5.6, check 8), before the method runs: enforce the authority
     /// the method declares, the host's policy, any approval the call needs and the method's rate limit. Answer the
     /// context the method runs under, or the error that ends the call: `Rejected` with category `Auth` for authority
     /// the principal does not hold, `Refused` with reason `Policy` or `Approval`, `Rejected` with category `RateLimit`.
     Admit: 'Principal -> Admission -> Async<Result<'Context, CallError>>
 }
+
+/// Defaults and builders for `ServerHost`.
+[<RequireQualifiedAccess>]
+module ServerHost =
+
+    /// The default `BatchConcurrency` (`8`) for contiguous read-only `$batch` spans.
+    [<Literal>]
+    let DefaultBatchConcurrency = 8
+
+    /// Build a `ServerHost` with `MaxBodyBytes = None`, `BatchConcurrency = DefaultBatchConcurrency` (`8`), and the
+    /// admission given.
+    let defaults
+        (admit: 'Principal -> Admission -> Async<Result<'Context, CallError>>)
+        : ServerHost<'Principal, 'Context> =
+        {
+            MaxBodyBytes = None
+            BatchConcurrency = DefaultBatchConcurrency
+            Admit = admit
+        }
+
+    /// Set `MaxBodyBytes` on a `ServerHost`.
+    let withMaxBodyBytes
+        (maxBodyBytes: int option)
+        (host: ServerHost<'Principal, 'Context>)
+        : ServerHost<'Principal, 'Context> =
+        {
+            host with
+                MaxBodyBytes = maxBodyBytes
+        }
+
+    /// Set `BatchConcurrency` on a `ServerHost` (clamped at execution time so `<= 1` runs serially at `1`).
+    let withBatchConcurrency
+        (batchConcurrency: int)
+        (host: ServerHost<'Principal, 'Context>)
+        : ServerHost<'Principal, 'Context> =
+        {
+            host with
+                BatchConcurrency = batchConcurrency
+        }
 
 /// Why a table does not register an entry (section 5.6, check 1, and section 8.2).
 [<RequireQualifiedAccess>]
@@ -119,6 +162,17 @@ type ServerAnswer =
 type private WaitStep =
     | Immediate of (int * JobState<string option>) option
     | Parked of id: int
+
+[<RequireQualifiedAccess>]
+type private BatchSegment<'Context> =
+    | ReadSpan of items: (int * BatchCall * DispatchEntry<'Context>)[]
+    | Barrier of index: int * call: BatchCall * entry: DispatchEntry<'Context> option
+
+[<RequireQualifiedAccess>]
+type private SpanClaim =
+    | Run of index: int
+    | Stop
+    | Cancel
 
 /// One job a store holds: its owner, its method and its state, and who waits for the state to change.
 [<Sealed>]
@@ -526,22 +580,28 @@ module Server =
         | [ value ] when Batch.isKey value -> Some value
         | _ -> None
 
+    let private systemFallback = CallError.Rejected(Category.System, "")
+
     /// The envelope a server can send for an error: the error itself, or, for one with no canonical text (a message
     /// holding an unpaired surrogate), a `system` rejection with no message.
     let private sendable (e: CallError) : CallError =
-        match Envelope.write e with
+        match Envelope.tryToJson e with
         | Ok _ -> e
-        | Error _ -> CallError.Rejected(Category.System, "")
+        | Error _ -> systemFallback
 
     /// The reply that carries an envelope (section 5.5), with the status section 6.8 gives it, `Content-Type`,
-    /// `Cache-Control: no-store` (section 5.4) and, on a rate-limited rejection, `Retry-After`. An envelope with no
-    /// canonical text (a message holding an unpaired surrogate) is sent as a `system` rejection with no message; a
-    /// `decode` of a reply, which only a caller constructs, has no status of its own and is sent with 500.
+    /// `Cache-Control: no-store` (section 5.4) and, on a rate-limited rejection, `Retry-After`, rendered in a single
+    /// pass. An envelope with no canonical text (a message holding an unpaired surrogate) is sent as a `system`
+    /// rejection with no message; a `decode` of a reply, which only a caller constructs, has no status of its own and
+    /// is sent with 500.
     let errorReply (e: CallError) : ServerReply =
-        let e = sendable e
+        let e, wire =
+            match Envelope.tryToJson e with
+            | Ok j -> e, j
+            | Error _ -> systemFallback, Envelope.toJson systemFallback
 
         let body =
-            match Envelope.write e with
+            match Canonical.tryWrite Rendering.CrossHost wire with
             | Ok body -> body
             | Error reason -> failwith $"the system rejection has no canonical text: {reason}"
 
@@ -875,43 +935,257 @@ module Server =
                 return ServerAnswer.Reply failed
         }
 
-    /// One call of a batch, answered as the same call alone would be (section 11.3).
-    let private batchCall
+    /// One resolved call of a batch, answered as the same call alone would be (section 11.3).
+    let private batchCallEntry
         (host: ServerHost<'Principal, 'Context>)
-        (table: ServerTable<'Context>)
         (principal: 'Principal)
         (call: BatchCall)
+        (entry: DispatchEntry<'Context>)
         : Async<CallReply> =
         async {
-            match tryEntry table (call.Method.Replace('.', '/')) with
-            | Some entry ->
-                let d = entry.Method
+            let d = entry.Method
 
-                match Negotiation.serve d.Method.Serves (Some call.Schema) with
-                | Error unsupported -> return Error unsupported
-                | Ok version ->
+            match Negotiation.serve d.Method.Serves (Some call.Schema) with
+            | Error unsupported -> return Error unsupported
+            | Ok version ->
+                try
                     match entry.Read(Canonical.write Rendering.CrossHost call.Arguments) with
                     | Error refused -> return Error(sendable refused)
                     | Ok read ->
-                        try
-                            let! decided =
-                                host.Admit principal {
-                                    Method = d
-                                    Version = version
-                                    Arguments = read.Arguments
-                                    Key = call.Key
-                                }
+                        let! decided =
+                            host.Admit principal {
+                                Method = d
+                                Version = version
+                                Arguments = read.Arguments
+                                Key = call.Key
+                            }
 
-                            match decided with
-                            | Error refused -> return Error(sendable refused)
-                            | Ok context ->
-                                let! answer = read.Run context
-                                return settled d answer
-                        with _ ->
-                            return Error(CallError.Rejected(Category.System, "the host failed"))
-            | _ ->
-                return Error(CallError.Refused(RefusalReason.UnknownMethod, $"no method {call.Method} is registered"))
+                        match decided with
+                        | Error refused -> return Error(sendable refused)
+                        | Ok context ->
+                            let! answer = read.Run context
+                            return settled d answer
+                with _ ->
+                    return Error(CallError.Rejected(Category.System, "the host failed"))
         }
+
+    /// Run one batch call while isolating per-call exceptions (as `system` rejections) and per-call internal
+    /// cancellations (as `Cancelled` envelopes when `ct` itself was not cancelled), propagating cancellation only when
+    /// the outer batch request's `CancellationToken` has been cancelled.
+    let private guardBatchCall (ct: Threading.CancellationToken) (work: Async<CallReply>) : Async<CallReply> =
+        Async.FromContinuations(fun (resume, _, ccont) ->
+            if ct.IsCancellationRequested then
+                ccont (OperationCanceledException())
+            else
+                Async.StartWithContinuations(
+                    work,
+                    resume,
+                    (fun _ ->
+                        if ct.IsCancellationRequested then
+                            ccont (OperationCanceledException())
+                        else
+                            resume (Error(CallError.Rejected(Category.System, "the host failed")))),
+                    (fun oce ->
+                        if ct.IsCancellationRequested then
+                            ccont oce
+                        else
+                            resume (Error CallError.Cancelled)),
+                    ct
+                ))
+
+    let private isReadOnlyEffect (entry: DispatchEntry<'Context>) : bool =
+        match entry.Method.Method.Effect.Host with
+        | HostEffect.Pure
+        | HostEffect.ReadsHost -> true
+        | HostEffect.WritesHost -> false
+
+    let private partitionBatchCalls
+        (table: ServerTable<'Context>)
+        (calls: BatchCall list)
+        : BatchSegment<'Context> list =
+        let segments = ResizeArray<BatchSegment<'Context>>()
+        let currentReads = ResizeArray<int * BatchCall * DispatchEntry<'Context>>()
+
+        let flushReads () =
+            if currentReads.Count > 0 then
+                segments.Add(BatchSegment.ReadSpan(currentReads.ToArray()))
+                currentReads.Clear()
+
+        calls
+        |> List.iteri (fun idx call ->
+            match tryEntry table (call.Method.Replace('.', '/')) with
+            | Some entry when isReadOnlyEffect entry -> currentReads.Add(idx, call, entry)
+            | entryOpt ->
+                flushReads ()
+                segments.Add(BatchSegment.Barrier(idx, call, entryOpt)))
+
+        flushReads ()
+        List.ofSeq segments
+
+    /// Execute a contiguous read-only span concurrently up to `limit` on both .NET and Fable/Node, writing each call's
+    /// reply at its original batch index without recursive stack growth.
+    let private runReadSpan
+        (ct: Threading.CancellationToken)
+        (limit: int)
+        (replies: CallReply[])
+        (span: (int * Async<CallReply>)[])
+        : Async<unit> =
+        let total = span.Length
+
+        if total = 0 then
+            async.Return()
+        elif limit <= 1 || total = 1 then
+            async {
+                for i = 0 to total - 1 do
+                    let targetIdx, work = span.[i]
+                    let! reply = guardBatchCall ct work
+                    replies.[targetIdx] <- reply
+            }
+        else
+            Async.FromContinuations(fun (resume, econt, ccont) ->
+                if ct.IsCancellationRequested then
+                    ccont (OperationCanceledException())
+                else
+                    let sync = obj ()
+                    let mutable nextIndex = 0
+                    let mutable active = 0
+                    let mutable remaining = total
+                    let mutable pumping = false
+                    let mutable settled = false
+                    let mutable registration: IDisposable option = None
+
+                    let disposeRegistration (reg: IDisposable option) =
+                        match reg with
+                        | Some r -> r.Dispose()
+                        | None -> ()
+
+                    let cancelOuter (oce: OperationCanceledException) =
+                        let claimedReg =
+                            lock sync (fun () ->
+                                if settled then
+                                    ValueNone
+                                else
+                                    settled <- true
+                                    let reg = registration
+                                    registration <- None
+                                    ValueSome reg)
+
+                        match claimedReg with
+                        | ValueNone -> ()
+                        | ValueSome reg ->
+                            disposeRegistration reg
+                            ccont oce
+
+                    let rec pump () =
+                        let mutable keepGoing = true
+
+                        while keepGoing do
+                            let claim =
+                                lock sync (fun () ->
+                                    if settled then
+                                        pumping <- false
+                                        SpanClaim.Stop
+                                    elif ct.IsCancellationRequested then
+                                        pumping <- false
+                                        SpanClaim.Cancel
+                                    elif active < limit && nextIndex < total then
+                                        let i = nextIndex
+                                        nextIndex <- i + 1
+                                        active <- active + 1
+                                        SpanClaim.Run i
+                                    else
+                                        pumping <- false
+                                        SpanClaim.Stop)
+
+                            match claim with
+                            | SpanClaim.Stop -> keepGoing <- false
+                            | SpanClaim.Cancel ->
+                                keepGoing <- false
+                                cancelOuter (OperationCanceledException())
+                            | SpanClaim.Run i ->
+                                let targetIdx, work = span.[i]
+
+                                Async.StartWithContinuations(
+                                    guardBatchCall ct work,
+                                    (fun reply ->
+                                        let mutable regToDispose: IDisposable option = None
+
+                                        let action =
+                                            lock sync (fun () ->
+                                                if settled then
+                                                    0
+                                                elif ct.IsCancellationRequested then
+                                                    settled <- true
+                                                    regToDispose <- registration
+                                                    registration <- None
+                                                    3
+                                                else
+                                                    replies.[targetIdx] <- reply
+                                                    active <- active - 1
+                                                    remaining <- remaining - 1
+
+                                                    if remaining = 0 then
+                                                        settled <- true
+                                                        regToDispose <- registration
+                                                        registration <- None
+                                                        1
+                                                    elif not pumping && nextIndex < total then
+                                                        pumping <- true
+                                                        2
+                                                    else
+                                                        0)
+
+                                        if action = 1 then
+                                            disposeRegistration regToDispose
+                                            resume ()
+                                        elif action = 2 then
+                                            pump ()
+                                        elif action = 3 then
+                                            disposeRegistration regToDispose
+                                            ccont (OperationCanceledException())),
+                                    (fun ex ->
+                                        let claimedReg =
+                                            lock sync (fun () ->
+                                                if settled then
+                                                    ValueNone
+                                                else
+                                                    settled <- true
+                                                    let reg = registration
+                                                    registration <- None
+                                                    ValueSome reg)
+
+                                        match claimedReg with
+                                        | ValueNone -> ()
+                                        | ValueSome reg ->
+                                            disposeRegistration reg
+                                            econt ex),
+                                    cancelOuter,
+                                    ct
+                                )
+
+                    lock sync (fun () -> pumping <- true)
+                    pump ()
+
+                    let stillPending = lock sync (fun () -> not settled)
+
+                    if stillPending then
+                        let onCancel () =
+                            cancelOuter (OperationCanceledException())
+
+                        let reg = ct.Register(Action onCancel) :> IDisposable
+
+                        let disposeNow =
+                            lock sync (fun () ->
+                                if settled then
+                                    true
+                                else
+                                    registration <- Some reg
+                                    false)
+
+                        if disposeNow then
+                            reg.Dispose()
+                        elif ct.IsCancellationRequested then
+                            onCancel ())
 
     let private batch
         (host: ServerHost<'Principal, 'Context>)
@@ -926,13 +1200,32 @@ module Server =
                 match bodyText host request |> Result.bind Batch.read with
                 | Error refusal -> return refusedAt refusal
                 | Ok calls ->
-                    let replies = ResizeArray<CallReply>()
+                    let! ct = Async.CancellationToken
+                    let limit = max 1 host.BatchConcurrency
+                    let replies = Array.create (List.length calls) (Error CallError.Cancelled)
+                    let segments = partitionBatchCalls table calls
 
-                    for call in calls do
-                        let! reply = batchCall host table principal call
-                        replies.Add reply
+                    for segment in segments do
+                        match segment with
+                        | BatchSegment.ReadSpan items ->
+                            let span =
+                                items
+                                |> Array.map (fun (idx, call, entry) -> idx, batchCallEntry host principal call entry)
 
-                    match Batch.writeReplies (List.ofSeq replies) with
+                            do! runReadSpan ct limit replies span
+                        | BatchSegment.Barrier(idx, call, Some entry) ->
+                            let! reply = guardBatchCall ct (batchCallEntry host principal call entry)
+                            replies.[idx] <- reply
+                        | BatchSegment.Barrier(idx, call, None) ->
+                            replies.[idx] <-
+                                Error(
+                                    CallError.Refused(
+                                        RefusalReason.UnknownMethod,
+                                        $"no method {call.Method} is registered"
+                                    )
+                                )
+
+                    match Batch.writeReplies (List.ofArray replies) with
                     | Ok body ->
                         return {
                             Status = 200

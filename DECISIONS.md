@@ -1339,3 +1339,49 @@ are closed without changing any public signature or wire format:
    `global.Fuaran.*` (and `global.Microsoft.FSharp.Core.Result.mapError` in `MvuEffects`), so namespaces containing
    `Fuaran` and contracts or vocabulary types named `Calls`, `Jobs`, `Streams`, `Result`, `Fuaran`, or `RPC` compile
    without shadowing runtime modules. `tests/goldens/inventory/` is regenerated.
+
+## D64 — Contiguous read-only batch calls overlap up to `ServerHost.BatchConcurrency` across `WritesHost` barriers, and `Envelope.tryToJson` / `Server.errorReply` render in a single pass; D2 and D15 amended (2027-01-01, fuaran-core#863)
+
+**Decided.** Two runtime and server improvements are made across `Fuaran.RPC` and `Fuaran.RPC.Server`:
+
+1. **`ServerHost.BatchConcurrency` and barriered parallel read execution in `Server.batch` (`src/Fuaran.RPC.Server/Server.fs`, amending D15).**
+   `ServerHost<'Principal, 'Context>` gains `BatchConcurrency: int`, alongside a companion `ServerHost` module
+   (`ServerHost.DefaultBatchConcurrency = 8`, `ServerHost.defaults`, `ServerHost.withMaxBodyBytes`,
+   `ServerHost.withBatchConcurrency`). Values `<= 1` clamp to `1` (strictly serial execution). When serving a valid
+   `$batch` request, `Server.batch` partitions the batch's calls into contiguous read-only spans (registered `call`
+   entries whose declared host effect is `HostEffect.Pure` or `HostEffect.ReadsHost`) separated by serial barriers
+   (`HostEffect.WritesHost` entries and any route not registered in `ServerTable.Entries`). Each read-only span executes
+   concurrently up to `max 1 host.BatchConcurrency` through a host-neutral F# `Async` worker pool
+   (`Async.FromContinuations`, `Async.StartWithContinuations`, and `Operators.lock`, running concurrently across .NET
+   tasks and threads and cooperatively on single-threaded Fable/Node without `.NET`-only primitives or recursive stack
+   growth) and writes each call's reply into its original input index slot. Every preceding read span settles before a
+   `WritesHost` or unresolved-method barrier runs, the barrier executes alone, and subsequent calls start only after the
+   barrier completes.
+
+   **Compliance with specification sections 11.3 and 11.8 (and D47).** Specification section 11.3 requires replies in
+   exact request order and guarantees that a read placed after a write in one batch observes the write, while permitting
+   a server to overlap calls whose result cannot differ from running them one after another. Per-call exceptions raised
+   in `Read`, `Admit`, or `Run` remain isolated to that call's reply slot as `Rejected(Category.System, "the host failed")`
+   without leaking exception text (matching `Server.serve`), and per-call internal async cancellations (when the outer
+   batch request's `CancellationToken` has not been cancelled) isolate to that call's slot as `CallError.Cancelled`,
+   while outer request cancellation cancels the batch workflow promptly and starts no subsequent segment. Methods
+   declared `alone` continue to be served when received in `$batch` per specification section 11.8 and D47.
+
+   **Considered.** Keeping strictly sequential `for` execution in `Server.batch` (rejected: turns an $N$-query page load
+   into sum-of-latencies I/O even when every call is declared `Pure` or `ReadsHost`); unbounded `Async.Parallel` over
+   the whole batch (rejected: violates section 11.3 write-before-read ordering, allows a 32-call batch to fan out
+   unbounded downstream queries per HTTP request, and forces .NET ThreadPool hops on synchronous handlers).
+
+2. **Single-pass `Envelope.tryToJson`, `Envelope.write`, `Server.errorReply`, and profile error writers (`src/Fuaran.RPC/Envelope.fs`, `Profiles.fs`, `src/Fuaran.RPC.Server/Server.fs`, amending D2).**
+   Previously `Envelope.write` serialised `Envelope.toJson` through `Canonical.tryWrite` and immediately reparsed the
+   text through `Envelope.read` (`Reading.parse` + `Envelope.ofJson`) to enforce structural invariants and reject
+   unpaired UTF-16 surrogates; `Server.errorReply` invoked `Envelope.write` twice (`sendable` followed by `Envelope.write`);
+   and `Batch.writeReplies`, `Stream.writeFrame`, and `Job.toJson` invoked `Envelope.write` (discarding the string)
+   before calling `Envelope.toJson` again. `Envelope.tryToJson : CallError -> Result<JVal, string>` now validates all
+   seven `CallError` cases directly in memory (non-empty `Decode` errors, non-negative decode path indices, positive
+   `RateLimit` seconds, `Transport` status in `100..599`, non-empty strictly ascending positive `VersionUnsupported`
+   versions, and no unpaired UTF-16 surrogates in any string or decode path key) and builds the `JVal` once.
+   `Envelope.write` renders `Envelope.tryToJson` via `Canonical.tryWrite` in one pass with zero reparsing;
+   `Server.errorReply` validates and renders canonical JSON text in a single pass (degrading unsendable errors to
+   `Rejected(Category.System, "")`); and `Batch.writeReplies`, `Stream.writeFrame`, and `Job.toJson` embed the
+   validated `JVal` from `Envelope.tryToJson` directly.

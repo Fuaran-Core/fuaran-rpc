@@ -175,6 +175,7 @@ let private post (route: string) (headers: (string * string) list) (body: byte[]
 
 let private admitAll: ServerHost<unit, unit> = {
     MaxBodyBytes = None
+    BatchConcurrency = ServerHost.DefaultBatchConcurrency
     Admit = fun () _ -> async { return Ok() }
 }
 
@@ -197,6 +198,7 @@ let private readBy
 
     let host: ServerHost<unit, unit> = {
         MaxBodyBytes = None
+        BatchConcurrency = ServerHost.DefaultBatchConcurrency
         Admit =
             fun () admission ->
                 admitted.Value <- Some admission
@@ -669,6 +671,7 @@ let profileServer (document: ContractDocument) : ProfileSubject =
 
         let host: ServerHost<unit, unit> = {
             MaxBodyBytes = None
+            BatchConcurrency = 1
             Admit =
                 fun () admission ->
                     admissions.Add admission
@@ -760,6 +763,7 @@ let profileServer (document: ContractDocument) : ProfileSubject =
 
                     let host: ServerHost<unit, unit> = {
                         MaxBodyBytes = None
+                        BatchConcurrency = 1
                         Admit = fun () _ -> async { return Ok() }
                     }
 

@@ -80,9 +80,10 @@ let admit (principal: Principal) (admission: Admission) : Async<Result<string, C
             Error(CallError.Rejected(Category.Auth, $"""{principal.Name} lacks {String.concat ", " missing}"""))
 }
 
-/// The host's seam, filled: no body over 4096 bytes, and the admission above.
+/// The host's seam, filled: no body over 4096 bytes, default batch concurrency, and the admission above.
 let host: ServerHost<Principal, string> = {
     MaxBodyBytes = Some 4096
+    BatchConcurrency = ServerHost.DefaultBatchConcurrency
     Admit = admit
 }
 

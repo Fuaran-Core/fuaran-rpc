@@ -23,7 +23,8 @@ takes a new version of the tool.
 
 The public surface of `Fuaran.RPC.Client` is the records `Client` and `BatchItem`, the type `StreamStop` and the module
 `Client`. The public surface of `Fuaran.RPC.Server` is the records
-`ServerRequest`, `ServerReply`, `BinaryServerReply`, `Admission`, `ServerHost` and `StreamingReply`, the unions
+`ServerRequest`, `ServerReply`, `BinaryServerReply`, `Admission` and `StreamingReply`, `ServerHost` (the type and the
+module), the unions
 `RegistrationFault` and `ServerAnswer`, the types `ServerTable` (whose representation is private) and `JobStore`, and
 the module `Server`. What either
 sends or answers on the wire is surface too, under the rule for readers and writers below.
@@ -76,17 +77,35 @@ than the slot already holds advances it.
 
 ## 0.4.0
 
-Draft (untagged, unreleased), all six packages. Breaking on 0.x: `Fuaran.RPC` adds the `ReadJob` and `JobEntry` binding
-seam and bounded linear `Stream` framing (`DefaultMaxFrameBytes`, `feedWithMaxBytes`, `readWithMaxBytes`),
+Draft (untagged, unreleased), all six packages. Breaking on 0.x: `Fuaran.RPC` adds `Envelope.tryToJson`, the `ReadJob`
+and `JobEntry` binding seam, and bounded linear `Stream` framing (`DefaultMaxFrameBytes`, `feedWithMaxBytes`,
+`readWithMaxBytes`),
 `Fuaran.RPC.Client` adds `Client.MaxFrameBytes`, `Client.withMaxFrameBytes`, and `Client.readStreamWithMaxBytes`,
 `Fuaran.RPC.Generator` changes the generated F# server member signature and `<Contract>.jobs` type for methods of shape
 `job`, adds `Refresh` to generated `<Contract>Query` unions and routes it through `Performer.refreshQuery`, and fixes
 large-payload CBOR encoding, canonical float re-encoding, `"__proto__"` record decoding, and empty
 `serves` handling in `Templates/client-runtime.ts`, `Fuaran.RPC.MVU` changes `Performer.Query` / `Performer.query` so
 a query started while an answer is held within its cache lifetime sends no request (adding `Performer.RefreshQuery` and
-`Performer.refreshQuery` for the opt-in), and `Fuaran.RPC.Server` changes `JobStore.Start`,
+`Performer.refreshQuery` for the opt-in), and `Fuaran.RPC.Server` adds `ServerHost.BatchConcurrency` (and the
+`ServerHost` module) to overlap contiguous read-only `$batch` calls across `WritesHost` barriers, renders
+`Server.errorReply` in a single pass, and changes `JobStore.Start`,
 `Server.registerProfiles`, and `RegistrationFault` while making `JobStore` thread-safe and cleaning up disconnected or
-forgotten `$watch` waiters (DECISIONS D60, D61, D62, D63). No specification pin or corpus-pinned wire text moves.
+forgotten `$watch` waiters (DECISIONS D60, D61, D62, D63, D64). No specification pin or corpus-pinned wire text moves.
+
+- **`Fuaran.RPC.Server` — `ServerHost.BatchConcurrency`, `ServerHost` module, bounded parallel `$batch` read spans across `WritesHost` barriers, and single-pass `Server.errorReply`**
+  (`fuaran-core#863`, DECISIONS D64, amending D15). Breaking on 0.x (`ServerHost` gains `BatchConcurrency: int`, and
+  contiguous `Pure` / `ReadsHost` calls in `$batch` overlap up to `max 1 host.BatchConcurrency` rather than executing
+  strictly one by one; additive `ServerHost` module with `DefaultBatchConcurrency = 8`, `defaults`, `withMaxBodyBytes`,
+  and `withBatchConcurrency`). `WritesHost` and unknown-method batch items execute strictly serially between read spans,
+  replies always match input index order, `BatchConcurrency <= 1` clamps to `1` (strictly serial execution), `alone`
+  methods in `$batch` continue to be served per specification section 11.8, per-call exceptions and internal async
+  cancellations isolate to their own reply slot while outer request cancellation aborts the batch, and
+  `Server.errorReply` renders canonical JSON text in a single pass via `Envelope.tryToJson`.
+- **`Fuaran.RPC` — `Envelope.tryToJson` and single-pass `Envelope.write` / profile error writers** (`fuaran-core#863`,
+  DECISIONS D64, amending D2). Additive (`Envelope.tryToJson : CallError -> Result<JVal, string>`): validates
+  `CallError` structural invariants and unpaired UTF-16 surrogates directly in memory without serialising to text and
+  reparsing. `Envelope.write` renders `Envelope.tryToJson` in one pass, and `Batch.writeReplies`, `Stream.writeFrame`,
+  and `Job.toJson` embed the validated `JVal` directly without intermediate string round-trips.
 
 - **`Fuaran.RPC` — total `BinaryImage.ofWire` and RFC 9110 `Negotiation.admits` precedence** (`fuaran-core#862`,
   DECISIONS D63). Non-breaking bug fix: `BinaryImage.ofWire` (`Cbor.fs`) replaces throwing `uint64`,
@@ -177,7 +196,10 @@ query always sending a request on start even while a held answer is within its c
 `<Contract>Query.Refresh` (or call `Performer.RefreshQuery` / `Performer.refreshQuery` directly), and add `Refresh` to
 any hand-written exhaustive match over `<Contract>Query`. On a caller that constructs a `Client`
 record literal directly rather than through `Client.create`, add `MaxFrameBytes = Stream.DefaultMaxFrameBytes` (callers
-using `Client.create` need no change). On a server that implements a contract
+using `Client.create` need no change). On a server that constructs a `ServerHost` record literal directly, add
+`BatchConcurrency = ServerHost.DefaultBatchConcurrency` (`8`) or build it with `ServerHost.defaults admit` (set
+`BatchConcurrency = 1` on a host whose read handlers or admission must run strictly one at a time within a batch). On a
+server that implements a contract
 declaring a `job` method, add the `(float -> unit)` progress reporter parameter to each `job` field of
 `<Contract>.Server<'Context>` (calling it with values in `[0.0, 1.0]` to report progress, or ignoring it with `_`),
 pass `<Contract>.jobs server` as the second argument to

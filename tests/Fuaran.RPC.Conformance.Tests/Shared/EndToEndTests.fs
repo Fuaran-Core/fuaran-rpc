@@ -1069,4 +1069,391 @@ let cases (host: Host) : Case list = [
             "forgetting the job wakes Client.watch with NotFound"
             (Error(CallError.Rejected(Category.NotFound, "no job is held under this handle")))
             (awaitSettled (fun () -> forgottenOutcome.Value))
+
+    case
+        "Client.sendBatch overlaps contiguous reads up to BatchConcurrency, honours WritesHost barriers and serial mode, and isolates per-call faults"
+    <| fun expect ->
+        let batchItemOf (c: Call<'R>) : BatchItem = {
+            Method = c.Method
+            Body =
+                match c.Body with
+                | Ok body -> body
+                | Error e -> failwithf "call body failed: %A" e
+            Key = None
+        }
+
+        let testSync = obj ()
+        let parkedReads = ResizeArray<string * (int -> unit)>()
+        let parkedWrites = ResizeArray<string * (unit -> unit)>()
+        let events = ResizeArray<string>()
+        let inFlight = ref 0
+        let peakInFlight = ref 0
+        let onHandState = ref 5
+
+        let impl: Inventory.Server<string> = {
+            implementation with
+                get =
+                    fun _ args ->
+                        match args.Sku with
+                        | "boom" -> failwith "internal handler crash"
+                        | "abandoned" ->
+                            Async.FromContinuations(fun (_, _, ccont) -> ccont (System.OperationCanceledException()))
+                        | sku ->
+                            lock testSync (fun () ->
+                                inFlight.Value <- inFlight.Value + 1
+
+                                if inFlight.Value > peakInFlight.Value then
+                                    peakInFlight.Value <- inFlight.Value
+
+                                events.Add $"start:{sku}")
+
+                            Async.FromContinuations(fun (resume, _, _) ->
+                                lock testSync (fun () ->
+                                    parkedReads.Add(
+                                        sku,
+                                        fun qty ->
+                                            lock testSync (fun () ->
+                                                inFlight.Value <- inFlight.Value - 1
+                                                events.Add $"end:{sku}")
+
+                                            resume (Ok { line with Sku = sku; OnHand = qty })
+                                    )))
+                put =
+                    fun _ args ->
+                        let tag = args.Note |> Option.defaultValue "put"
+                        lock testSync (fun () -> events.Add $"start:{tag}")
+
+                        Async.FromContinuations(fun (resume, _, _) ->
+                            lock testSync (fun () ->
+                                parkedWrites.Add(
+                                    tag,
+                                    fun () ->
+                                        lock testSync (fun () ->
+                                            onHandState.Value <- args.Line.OnHand
+                                            events.Add $"end:{tag}")
+
+                                        resume (Ok())
+                                )))
+                reserve =
+                    fun caller args ->
+                        lock testSync (fun () -> events.Add $"start:{args.Sku}")
+
+                        Async.FromContinuations(fun (resume, _, _) ->
+                            lock testSync (fun () ->
+                                parkedWrites.Add(
+                                    args.Sku,
+                                    fun () ->
+                                        lock testSync (fun () ->
+                                            onHandState.Value <- onHandState.Value - args.Quantity
+                                            events.Add $"end:{args.Sku}")
+
+                                        resume (
+                                            Ok {
+                                                Reference = $"R-{caller}"
+                                                Sku = args.Sku
+                                                Quantity = args.Quantity
+                                                HeldUntil = heldUntil
+                                            }
+                                        )
+                                )))
+        }
+
+        let profiles =
+            match Server.registerProfiles (Inventory.entries impl) [] [] with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let jobs = JobStore<Principal>((fun () -> "unused"), ignore)
+
+        let clientFor (serverHost: ServerHost<Principal, string>) =
+            let transport =
+                HttpTransport.ofSend (fun req -> async {
+                    let! ans =
+                        Server.serveProfiles serverHost jobs profiles clerk {
+                            Method = req.Method
+                            Route = req.Url.Substring(Base.Length + 1)
+                            Headers = req.Headers
+                            Body = Hash.utf8Bytes (defaultArg req.Body "")
+                        }
+
+                    return
+                        match ans with
+                        | ServerAnswer.Reply r -> {
+                            StatusCode = r.Status
+                            Headers = r.Headers
+                            Body = defaultArg r.Body ""
+                          }
+                        | ServerAnswer.Streaming _ -> failwith "unexpected stream"
+                })
+
+            Client.create Base transport
+
+        // (a) 6 ReadsHost calls overlap concurrently when BatchConcurrency = 6 and return in exact request order.
+        let client6 = clientFor (ServerHost.withBatchConcurrency 6 Stock.host)
+        let sixCalls = [ for i in 1..6 -> Inventory.Calls.get { Sku = $"E2E-{i}" } ]
+        let outcome6 = ref (None: CallReply list option)
+
+        Async.StartWithContinuations(
+            Client.sendBatch client6 (sixCalls |> List.map batchItemOf),
+            (fun r -> lock testSync (fun () -> outcome6.Value <- Some r)),
+            (fun ex -> failwith ex.Message),
+            ignore
+        )
+
+        awaitSettled (fun () -> lock testSync (fun () -> if parkedReads.Count = 6 then Some() else None))
+
+        equal
+            expect
+            "EndToEnd: all 6 ReadsHost calls in flight concurrently"
+            6
+            (lock testSync (fun () -> parkedReads.Count))
+
+        equal expect "EndToEnd: peak in-flight = 6" 6 (lock testSync (fun () -> peakInFlight.Value))
+
+        let snap =
+            lock testSync (fun () ->
+                let s = parkedReads.ToArray()
+                parkedReads.Clear()
+                s)
+
+        for idx in [ 5; 4; 3; 2; 1; 0 ] do
+            let _, finish = snap.[idx]
+            finish (100 + idx)
+
+        let decoded6 =
+            (awaitSettled (fun () -> lock testSync (fun () -> outcome6.Value)))
+            |> List.zip sixCalls
+            |> List.map (fun (c, r) ->
+                match r with
+                | Ok text -> c.Read text |> Result.map (fun l -> l.Sku, l.OnHand)
+                | Error e -> Error e)
+
+        equal
+            expect
+            "EndToEnd: 6 concurrent reads returned in exact request order despite reverse completion"
+            [ for i in 1..6 -> Ok($"E2E-{i}", 99 + i) ]
+            decoded6
+
+        // (b) BatchConcurrency = 1 runs strictly serially end-to-end.
+        lock testSync (fun () ->
+            inFlight.Value <- 0
+            peakInFlight.Value <- 0
+            events.Clear()
+            parkedReads.Clear())
+
+        let client1 = clientFor (ServerHost.withBatchConcurrency 1 Stock.host)
+        let outcome1 = ref (None: CallReply list option)
+
+        Async.StartWithContinuations(
+            Client.sendBatch client1 (sixCalls |> List.map batchItemOf),
+            (fun r -> lock testSync (fun () -> outcome1.Value <- Some r)),
+            (fun ex -> failwith ex.Message),
+            ignore
+        )
+
+        for _ in 1..6 do
+            awaitSettled (fun () -> lock testSync (fun () -> if parkedReads.Count = 1 then Some() else None))
+            equal expect "EndToEnd serial: at most 1 call parked" 1 (lock testSync (fun () -> parkedReads.Count))
+
+            let finish =
+                lock testSync (fun () ->
+                    let _, f = parkedReads.[0]
+                    parkedReads.RemoveAt 0
+                    f)
+
+            finish 1
+
+        let _ = awaitSettled (fun () -> lock testSync (fun () -> outcome1.Value))
+        equal expect "EndToEnd serial: peak in-flight is 1" 1 (lock testSync (fun () -> peakInFlight.Value))
+
+        // (c) [Read1; Read2; WriteA; Read3; Read4; WriteB; Read5] end-to-end barrier ordering.
+        lock testSync (fun () ->
+            events.Clear()
+            parkedReads.Clear()
+            parkedWrites.Clear()
+            onHandState.Value <- 5)
+
+        let r1 = Inventory.Calls.get { Sku = "Read1" }
+        let r2 = Inventory.Calls.get { Sku = "Read2" }
+
+        let wa =
+            Inventory.Calls.put {
+                Line = { line with OnHand = 20 }
+                Note = Some "WriteA"
+            }
+
+        let r3 = Inventory.Calls.get { Sku = "Read3" }
+        let r4 = Inventory.Calls.get { Sku = "Read4" }
+        let wb = Inventory.Calls.reserve { Sku = "WriteB"; Quantity = 6 }
+        let r5 = Inventory.Calls.get { Sku = "Read5" }
+
+        let outcomeBarrier = ref (None: CallReply list option)
+
+        Async.StartWithContinuations(
+            Client.sendBatch (clientFor Stock.host) [
+                batchItemOf r1
+                batchItemOf r2
+                batchItemOf wa
+                batchItemOf r3
+                batchItemOf r4
+                batchItemOf wb
+                batchItemOf r5
+            ],
+            (fun r -> lock testSync (fun () -> outcomeBarrier.Value <- Some r)),
+            (fun ex -> failwith ex.Message),
+            ignore
+        )
+
+        awaitSettled (fun () -> lock testSync (fun () -> if parkedReads.Count = 2 then Some() else None))
+
+        equal
+            expect
+            "EndToEnd barrier: Read1 & Read2 overlap first"
+            [ "Read1"; "Read2" ]
+            (lock testSync (fun () -> [ for s, _ in parkedReads -> s ]))
+
+        equal
+            expect
+            "EndToEnd barrier: WriteA blocked by Read1 & Read2"
+            0
+            (lock testSync (fun () -> parkedWrites.Count))
+
+        let f1, f2, q0 =
+            lock testSync (fun () ->
+                let _, a = parkedReads.[0]
+                let _, b = parkedReads.[1]
+                parkedReads.Clear()
+                a, b, onHandState.Value)
+
+        f2 q0
+        f1 q0
+
+        awaitSettled (fun () -> lock testSync (fun () -> if parkedWrites.Count = 1 then Some() else None))
+
+        equal
+            expect
+            "EndToEnd barrier: WriteA runs alone"
+            [ "WriteA" ]
+            (lock testSync (fun () -> [ for w, _ in parkedWrites -> w ]))
+
+        let fwa =
+            lock testSync (fun () ->
+                let _, f = parkedWrites.[0]
+                parkedWrites.Clear()
+                f)
+
+        fwa ()
+
+        awaitSettled (fun () -> lock testSync (fun () -> if parkedReads.Count = 2 then Some() else None))
+
+        equal
+            expect
+            "EndToEnd barrier: Read3 & Read4 overlap after WriteA"
+            [ "Read3"; "Read4" ]
+            (lock testSync (fun () -> [ for s, _ in parkedReads -> s ]))
+
+        equal
+            expect
+            "EndToEnd barrier: WriteB blocked by Read3 & Read4"
+            0
+            (lock testSync (fun () -> parkedWrites.Count))
+
+        let f3, f4, q1 =
+            lock testSync (fun () ->
+                let _, a = parkedReads.[0]
+                let _, b = parkedReads.[1]
+                parkedReads.Clear()
+                a, b, onHandState.Value)
+
+        f4 q1
+        f3 q1
+
+        awaitSettled (fun () -> lock testSync (fun () -> if parkedWrites.Count = 1 then Some() else None))
+
+        equal
+            expect
+            "EndToEnd barrier: WriteB runs alone"
+            [ "WriteB" ]
+            (lock testSync (fun () -> [ for w, _ in parkedWrites -> w ]))
+
+        let fwb =
+            lock testSync (fun () ->
+                let _, f = parkedWrites.[0]
+                parkedWrites.Clear()
+                f)
+
+        fwb ()
+
+        awaitSettled (fun () -> lock testSync (fun () -> if parkedReads.Count = 1 then Some() else None))
+
+        equal
+            expect
+            "EndToEnd barrier: Read5 runs after WriteB"
+            [ "Read5" ]
+            (lock testSync (fun () -> [ for s, _ in parkedReads -> s ]))
+
+        let f5, q2 =
+            lock testSync (fun () ->
+                let _, a = parkedReads.[0]
+                parkedReads.Clear()
+                a, onHandState.Value)
+
+        f5 q2
+
+        match awaitSettled (fun () -> lock testSync (fun () -> outcomeBarrier.Value)) with
+        | [ ans1; ans2; ansWa; ans3; ans4; ansWb; ans5 ] ->
+            equal expect "Read1 OnHand" (Ok 5) (ans1 |> Result.bind r1.Read |> Result.map _.OnHand)
+            equal expect "Read2 OnHand" (Ok 5) (ans2 |> Result.bind r2.Read |> Result.map _.OnHand)
+            equal expect "WriteA settled" (Ok()) (ansWa |> Result.bind wa.Read)
+            equal expect "Read3 saw WriteA=20" (Ok 20) (ans3 |> Result.bind r3.Read |> Result.map _.OnHand)
+            equal expect "Read4 saw WriteA=20" (Ok 20) (ans4 |> Result.bind r4.Read |> Result.map _.OnHand)
+            equal expect "WriteB reserved 6" (Ok 6) (ansWb |> Result.bind wb.Read |> Result.map _.Quantity)
+            equal expect "Read5 saw WriteB=14" (Ok 14) (ans5 |> Result.bind r5.Read |> Result.map _.OnHand)
+        | other -> expect (sprintf "unexpected barrier answers: %A" other) false
+
+        // (d) Exception and internal cancellation in one batch leave Client.sendBatch well-formed per section 11.
+        lock testSync (fun () -> parkedReads.Clear())
+        let outcomeFaults = ref (None: CallReply list option)
+
+        let cOk1 = Inventory.Calls.get { Sku = "good-1" }
+        let cBoom = Inventory.Calls.get { Sku = "boom" }
+        let cCancel = Inventory.Calls.get { Sku = "abandoned" }
+        let cOk2 = Inventory.Calls.get { Sku = "good-2" }
+
+        Async.StartWithContinuations(
+            Client.sendBatch (clientFor Stock.host) [
+                batchItemOf cOk1
+                batchItemOf cBoom
+                batchItemOf cCancel
+                batchItemOf cOk2
+            ],
+            (fun r -> lock testSync (fun () -> outcomeFaults.Value <- Some r)),
+            (fun ex -> failwith ex.Message),
+            ignore
+        )
+
+        awaitSettled (fun () -> lock testSync (fun () -> if parkedReads.Count = 2 then Some() else None))
+
+        let goodResumes =
+            lock testSync (fun () ->
+                let s = parkedReads.ToArray()
+                parkedReads.Clear()
+                s)
+
+        for _, f in goodResumes do
+            f 9
+
+        match awaitSettled (fun () -> lock testSync (fun () -> outcomeFaults.Value)) with
+        | [ g1; crashed; cancelled; g2 ] ->
+            equal expect "good-1 succeeded" (Ok "good-1") (g1 |> Result.bind cOk1.Read |> Result.map _.Sku)
+
+            equal
+                expect
+                "boom isolated as Rejected System"
+                (Error(CallError.Rejected(Category.System, "the host failed")))
+                crashed
+
+            equal expect "abandoned isolated as Cancelled" (Error CallError.Cancelled) cancelled
+            equal expect "good-2 succeeded" (Ok "good-2") (g2 |> Result.bind cOk2.Read |> Result.map _.Sku)
+        | other -> expect (sprintf "unexpected fault answers: %A" other) false
 ]

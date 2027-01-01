@@ -179,15 +179,93 @@ module Envelope =
     let read (text: string) : Result<CallError, DecodeError> =
         Reading.parse text |> Result.bind ofJson
 
-    /// Write an envelope in canonical text. A `CallError` a reader of this version would refuse (no refusal under
-    /// `Decode`, a status outside 100 to 599, a retry-after or a version that is not positive, `served` empty or not
-    /// ascending, a path index below zero) or whose text would not read back as itself (a string holding an unpaired
-    /// surrogate) is refused with the reason, so a host never writes an envelope a caller cannot read.
+    let private hasUnpairedSurrogate (s: string) : bool =
+        let len = s.Length
+        let mutable i = 0
+        let mutable unpaired = false
+
+        while i < len && not unpaired do
+            let u = int s.[i]
+
+            if u >= 0xD800 && u <= 0xDBFF then
+                if i + 1 < len && int s.[i + 1] >= 0xDC00 && int s.[i + 1] <= 0xDFFF then
+                    i <- i + 2
+                else
+                    unpaired <- true
+            elif u >= 0xDC00 && u <= 0xDFFF then
+                unpaired <- true
+            else
+                i <- i + 1
+
+        unpaired
+
+    let private validText (s: string) : Result<unit, string> =
+        if hasUnpairedSurrogate s then
+            Error "the envelope holds an unpaired surrogate"
+        else
+            Ok()
+
+    let private validDecodeError (d: DecodeError) : Result<unit, string> =
+        let rec checkPath (segments: PathSegment list) =
+            match segments with
+            | [] -> Ok()
+            | PathSegment.Key k :: rest ->
+                if hasUnpairedSurrogate k then
+                    Error "the envelope holds an unpaired surrogate"
+                else
+                    checkPath rest
+            | PathSegment.Index idx :: rest ->
+                if idx < 0 then
+                    Error $"a path index must be zero or more, got {idx}"
+                else
+                    checkPath rest
+
+        validText d.Expected
+        |> Result.bind (fun () -> validText d.Message)
+        |> Result.bind (fun () -> checkPath d.Path)
+
+    let private validate (e: CallError) : Result<unit, string> =
+        match e with
+        | CallError.Refused(_, message) -> validText message
+        | CallError.Decode(_, []) -> Error "decode errors must hold one refusal or more"
+        | CallError.Decode(_, errors) ->
+            let rec checkAll =
+                function
+                | [] -> Ok()
+                | err :: rest -> validDecodeError err |> Result.bind (fun () -> checkAll rest)
+
+            checkAll errors
+        | CallError.Rejected(Category.RateLimit seconds, _) when seconds <= 0 ->
+            Error $"retryAfterSeconds must be a positive integer, got {seconds}"
+        | CallError.Rejected(_, message) -> validText message
+        | CallError.Transport(_, Some status) when status < 100 || status > 599 ->
+            Error $"transport status must be an HTTP status from 100 to 599, got {status}"
+        | CallError.Transport(message, _) -> validText message
+        | CallError.VersionUnsupported(Some requested, _) when requested <= 0 ->
+            Error $"requested version must be a positive integer, got {requested}"
+        | CallError.VersionUnsupported(_, servedVersions) ->
+            let strictlyAscending =
+                not (List.isEmpty servedVersions)
+                && List.forall (fun n -> n > 0) servedVersions
+                && (servedVersions |> List.pairwise |> List.forall (fun (a, b) -> a < b))
+
+            if strictlyAscending then
+                Ok()
+            else
+                Error "served must be positive integers, ascending, at least one"
+        | CallError.Cancelled -> Ok()
+        | CallError.Declined message -> validText message
+
+    /// The envelope as a validated wire value without serialising or reparsing text. Refuses any `CallError` a reader
+    /// of this version would refuse (no refusal under `Decode`, a status outside 100 to 599, a retry-after or a version
+    /// that is not positive, `served` empty or not ascending, a path index below zero) or whose text would not read
+    /// back as itself (a string holding an unpaired surrogate).
+    let tryToJson (e: CallError) : Result<JVal, string> =
+        validate e |> Result.map (fun () -> toJson e)
+
+    /// Write an envelope in canonical text in a single pass. A `CallError` a reader of this version would refuse (no
+    /// refusal under `Decode`, a status outside 100 to 599, a retry-after or a version that is not positive, `served`
+    /// empty or not ascending, a path index below zero) or whose text would not read back as itself (a string holding
+    /// an unpaired surrogate) is refused with the reason, so a host never writes an envelope a caller cannot read.
     let write (e: CallError) : Result<string, string> =
-        match Canonical.tryWrite Rendering.CrossHost (toJson e) with
-        | Error reason -> Error reason
-        | Ok text ->
-            match read text with
-            | Ok back when back = e -> Ok text
-            | Ok _ -> Error "the envelope's text does not read back as the same envelope"
-            | Error refused -> Error(DecodeError.render refused)
+        tryToJson e |> Result.bind (Canonical.tryWrite Rendering.CrossHost)
