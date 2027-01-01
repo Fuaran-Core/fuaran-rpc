@@ -6,6 +6,7 @@
     <Project Path="src/Fuaran.RPC.Server/Fuaran.RPC.Server.fsproj" />
     <Project Path="src/Fuaran.RPC.MVU/Fuaran.RPC.MVU.fsproj" />
     <Project Path="src/Fuaran.RPC.Program/Fuaran.RPC.Program.fsproj" />
+    <Project Path="src/Fuaran.RPC.AspNetCore/Fuaran.RPC.AspNetCore.fsproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Fuaran.RPC.Tests/Fuaran.RPC.Tests.fsproj" />
@@ -16,5 +17,6 @@
     <Project Path="tests/Fuaran.RPC.Conformance.Tests/Node/Fuaran.RPC.Conformance.Tests.Node.fsproj" />
     <Project Path="tests/Fuaran.RPC.MVU.Tests/Fuaran.RPC.MVU.Tests.fsproj" />
     <Project Path="tests/Fuaran.RPC.MVU.Tests/Node/Fuaran.RPC.MVU.Tests.Node.fsproj" />
+    <Project Path="tests/Fuaran.RPC.AspNetCore.Tests/Fuaran.RPC.AspNetCore.Tests.fsproj" />
   </Folder>
 </Solution>

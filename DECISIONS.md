@@ -1721,3 +1721,69 @@ in-memory witness, while job computation scheduling and caller ownership compari
 - Constructing a default `JobMemory` inside `Server` or `ServerHost.defaults`: rejected — a core-only server needs no
   job store, and a profile server must receive the store its host chose rather than silently falling back to process
   memory.
+
+## D71 — `Fuaran.RPC.AspNetCore` is a separate `.NET`-only HTTP adapter package over `Fuaran.RPC.Server`, leaving identity, authority, policy, audit, rate limits, replay records and job storage to the host (2027-01-01, fuaran-core#822)
+
+**Decided.** A thin ASP.NET Core adapter ships as its own package, `Fuaran.RPC.AspNetCore` (`namespace Fuaran.RPC.AspNetCore`,
+`src/Fuaran.RPC.AspNetCore/Adapter.fs`), at the repository's one version:
+
+1. **Why it is a separate `.NET`-only package and not part of `Fuaran.RPC.Server`.**
+   - `Fuaran.RPC.Server` stays pure data-in / data-out (`ServerRequest` to `ServerReply`, `BinaryServerReply`, and
+     `ServerAnswer`) with zero web-framework references (`FSharp.Core` and `Fuaran.RPC` only, D14), so it compiles and
+     certifies under Fable on Node as well as on .NET and can sit behind any HTTP host or test harness without pulling
+     ASP.NET Core into non-ASP.NET hosts.
+   - `Fuaran.RPC.AspNetCore` declares `<FrameworkReference Include="Microsoft.AspNetCore.App" />` and references
+     `Fuaran.RPC` and `Fuaran.RPC.Server` only. Because it binds directly to ASP.NET Core's `.NET` types (`HttpContext`,
+     `IEndpointRouteBuilder`, `IHttpResponseBodyFeature`), it sets `<FuaranDotNetOnly>true</FuaranDotNetOnly>`, and
+     `Directory.Build.props` excludes `fable/` source items when `FuaranDotNetOnly` is `true`. Package tests pin both
+     sides: `Fuaran.RPC.Server` carries no `FrameworkReference` and no web-framework dependency, while
+     `Fuaran.RPC.AspNetCore` depends on `FSharp.Core`, `Fuaran.RPC`, and `Fuaran.RPC.Server` at the repository's
+     version, declares `Microsoft.AspNetCore.App`, and ships zero `fable/` entries.
+
+2. **The HTTP mapping (`RpcAdapter`).**
+   - **Route extraction (`RpcAdapter.tryRoute`).** Strips `context.Request.PathBase` plus the mounted route prefix on a
+     segment boundary from the raw request target (`IHttpRequestFeature.RawTarget`, falling back to `PathBase + Path`
+     on synthetic contexts), drops any query component (section 5.1), and preserves exact case, percent-encoding, and
+     any trailing solidus so `Fuaran.RPC.Server` refuses non-canonical paths as `unknownMethod`. Endpoints register for
+     all HTTP verbs (`/{**route}` under the prefix) rather than `POST` alone so non-`POST` requests reach Check 1 and
+     Check 2 (`405` with `Allow: POST` and the canonical error envelope).
+   - **Headers and bounded body reading (`RpcAdapter.readHeaders`, `RpcAdapter.readRequest`).** Expands every request
+     header field line as `(name, value)` with only leading and trailing HTTP optional white space (`' '` and `'\t'`,
+     RFC 9110 section 5.5 and specification section 5.6) removed, leaving non-ASCII white space untouched so
+     `Server.statedVersion`, `Server.statedKey`, and `Server.statedTraceparent` reject malformed field lines per the
+     corpus. Clears Kestrel's raw `IHttpMaxRequestBodySizeFeature` throw when writable and reads at most `limit + 1`
+     bytes when `host.MaxBodyBytes` is `BodyLimit.Bytes limit`, so oversized requests allocate at most `limit + 1`
+     bytes while still running section 5.6's checks 1 to 6 in exact order and answering `413` with the canonical
+     `LimitExceeded` JSON error envelope.
+   - **Profile dispatch (`RpcAdapter.map`, `mapAsync`, `mapCore`, `mapBinary`, `mapProfiles`, `serve`).** `RpcAdapter.map`
+     (and `mapAsync` for asynchronous or pre-route-refusing caller identification) serves every profile from one
+     mounted prefix: routes matching `$batch`, `$watch`, `Server.tryJob`, or `Server.tryStream` run through
+     `Server.serveProfiles` (preserving `405` on non-`POST` and `415` on `application/cbor` for JSON-only profiles),
+     and all other routes (`call` entries and unknown routes) run through `Server.serveBinary` (serving both JSON and
+     CBOR for `call` entries and `404` `unknownMethod` for unknown routes). `mapCore`, `mapBinary`, and `mapProfiles`
+     expose the individual server entry points when a host serves a subset of profiles.
+   - **Streamed answers (`RpcAdapter.writeStreamingReply`).** For `stream` and `$watch` replies (`StreamingReply`),
+     disables response buffering via `IHttpResponseBodyFeature.DisableBuffering()`, starts and flushes the `200`
+     `application/json-seq` head immediately, flushes `Response.Body` after every frame, and runs `reply.Body` under a
+     token linked to `HttpContext.RequestAborted` so disconnecting the reader cancels the stream producer (without
+     invoking `ServerHost.OnFault`) or removes a watch's `JobStore.Wait` waiter while leaving the job itself running
+     (section 13.6).
+
+3. **What the adapter deliberately leaves to the host.**
+   Authentication (turning `HttpContext` into `'Principal`, or refusing before route lookup via `mapAsync`),
+   authorisation against `MethodDescriptor.Method.Authority`, policy and approval checks, audit logging, rate limiting,
+   idempotency replay storage (`ServerHost.Admit` and `ServerHost.Complete`), fault logging (`ServerHost.OnFault`), job
+   scheduling (`ServerHost.ScheduleJob`), and `JobStore<'Principal>` persistence stay entirely the host's through
+   `ServerHost` and `JobStore`; the adapter decides none of them.
+
+**Considered.**
+- Adding ASP.NET Core bindings directly to `Fuaran.RPC.Server`: rejected — breaks D14's zero-web-framework guarantee
+  and Fable compatibility for the server core.
+- Routing all `Content-Type: application/cbor` requests to `Server.serveBinary` regardless of route in `RpcAdapter.map`:
+  rejected — `Server.serveBinary` inspects `call` entries only, so a CBOR request to `$batch`, `$watch`, a `job`, or a
+  `stream` would wrongly answer `404` `unknownMethod` at Check 1 instead of `415` at Check 3 (or `405` at Check 2).
+- Trimming header values with `String.Trim()`: rejected — `.NET`'s `String.Trim()` strips Unicode non-breaking spaces
+  (`\u00A0`, `\u3000`) and vertical tabs (`\u000B`), which RFC 9110 section 5.5 and `corpus/negotiation/field-lines`
+  require the HTTP layer not to strip.
+- Shipping `fable/` source items in `Fuaran.RPC.AspNetCore`: rejected — the package compiles against
+  `Microsoft.AspNetCore.App` and has no Fable target.

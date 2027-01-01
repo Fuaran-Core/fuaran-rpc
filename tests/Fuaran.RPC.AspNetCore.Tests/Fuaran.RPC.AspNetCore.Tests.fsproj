@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    The ASP.NET Core adapter suite, on .NET:
+      * the generated client of the sample contract (tests/goldens/inventory/, compiled as written) calling
+        Fuaran.RPC.AspNetCore over the HttpClient an in-memory Microsoft.AspNetCore.TestHost TestServer gives across
+        every profile: core JSON calls (value and 204), binary CBOR calls, batches, refusals with status and envelope,
+        streams read frame by frame with buffering disabled, streams whose reader disconnects so server work stops,
+        jobs started and watched to completion, two concurrent jobs reporting independent progress, and the 0.4.0
+        ServerHost seams (replay/Complete, OnFault, BodyLimit, traceparent, and JobStore port);
+      * the package cases, reading Fuaran.RPC.AspNetCore.<Version>.nupkg and holding Fuaran.RPC.Server free of any web
+        framework.
+-->
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../Fuaran.RPC.Tests/Shared/Check.fs" Link="Harness/Check.fs" />
+    <Compile Include="../Fuaran.RPC.Tests/Packed.fs" Link="Harness/Packed.fs" />
+    <!-- The goldens: what the generator wrote for the sample contract, compiled as written. -->
+    <Compile Include="../goldens/inventory/Types.fs" Link="Generated/Types.fs" />
+    <Compile Include="../goldens/inventory/Codec.fs" Link="Generated/Codec.fs" />
+    <Compile Include="../goldens/inventory/Contract.fs" Link="Generated/Contract.fs" />
+    <Compile Include="AdapterTests.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Fuaran.RPC/Fuaran.RPC.fsproj" />
+    <ProjectReference Include="../../src/Fuaran.RPC.Client/Fuaran.RPC.Client.fsproj" />
+    <ProjectReference Include="../../src/Fuaran.RPC.Server/Fuaran.RPC.Server.fsproj" />
+    <ProjectReference Include="../../src/Fuaran.RPC.AspNetCore/Fuaran.RPC.AspNetCore.fsproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="FSharp.Core" />
+    <PackageReference Include="Fuaran.Transport" />
+    <PackageReference Include="Expecto" />
+    <PackageReference Include="Microsoft.AspNetCore.TestHost" />
+  </ItemGroup>
+</Project>

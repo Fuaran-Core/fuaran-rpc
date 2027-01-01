@@ -80,7 +80,7 @@ than the slot already holds advances it.
 
 ## 0.4.0
 
-Draft (untagged, unreleased), all six packages. Breaking on 0.x: `Fuaran.RPC` adds `Envelope.tryToJson`, the `ReadJob`
+Draft (untagged, unreleased), all seven packages (`Fuaran.RPC.AspNetCore` added). Breaking on 0.x: `Fuaran.RPC` adds `Envelope.tryToJson`, the `ReadJob`
 and `JobEntry` binding seam, bounded linear `Stream` framing (`DefaultMaxFrameBytes`, `feedWithMaxBytes`,
 `readWithMaxBytes`), and the total W3C Trace Context v00 reader (`Trace`),
 `Fuaran.RPC.Client` adds `Client.MaxFrameBytes`, `Client.withMaxFrameBytes`, `Client.readStreamWithMaxBytes`, and
@@ -103,9 +103,24 @@ and stops cancelled calls, batches, and streams as cancelled without invoking `O
 four-act `JobStore<'Principal>` record port (`JobSnapshot`, `JobRecord`, `JobMoveRefusal`) and its bounded thread-safe
 in-memory witness `JobMemory<'Principal>` (`Jobs.fs`) while moving job computation scheduling onto
 `ServerHost.ScheduleJob` (`ServerHost.scheduleNow`, `ServerHost.withScheduleJob`) and caller ownership comparison into
-`Server.serveProfiles`, and updates `Server.registerProfiles` and `RegistrationFault`
-(DECISIONS D60, D61, D62, D63, D64, D65, D66, D67, D68, D69, D70). No specification pin or corpus-pinned wire
+`Server.serveProfiles`, updates `Server.registerProfiles` and `RegistrationFault`, and adds the `.NET`-only
+`Fuaran.RPC.AspNetCore` HTTP adapter package (`RpcAdapter`) over `Fuaran.RPC.Server`
+(DECISIONS D60, D61, D62, D63, D64, D65, D66, D67, D68, D69, D70, D71). No specification pin or corpus-pinned wire
 text moves.
+
+- **`Fuaran.RPC.AspNetCore` — thin ASP.NET Core endpoint adapter for `Fuaran.RPC.Server`**
+  (`fuaran-core#822`, DECISIONS D71). Additive new `.NET`-only package (`namespace Fuaran.RPC.AspNetCore`,
+  `<FrameworkReference Include="Microsoft.AspNetCore.App" />`, depending on `FSharp.Core`, `Fuaran.RPC`, and
+  `Fuaran.RPC.Server` only and shipping no `fable/` sources; `Fuaran.RPC.Server` continues to reference zero web
+  frameworks). `RpcAdapter` maps `HttpContext` to `ServerRequest` (`tryRoute`, RFC 9110 OWS-only `readHeaders`, and
+  `ServerHost.MaxBodyBytes`-bounded `readRequest`) and writes `ServerReply`, `BinaryServerReply`, `StreamingReply`, and
+  `ServerAnswer` back (`writeReply`, `writeBinaryReply`, `writeStreamingReply`, `writeAnswer`, `serve`), disabling
+  response buffering (`IHttpResponseBodyFeature.DisableBuffering`), flushing each `stream` and `$watch` frame as it is
+  produced, and linking `HttpContext.RequestAborted` so reader disconnects stop stream producers and clean up watch
+  waiters without faulting. `RpcAdapter.map` (plus `mapAsync`, `mapCore`, `mapBinary`, and `mapProfiles`) maps a route
+  prefix onto a registered `ServerTable` across the core JSON, binary CBOR, `$batch`, `stream`, `job` start, and
+  `$watch` profiles while leaving principal identification, authority, policy, audit, rate limits, replay records, and
+  job storage to the host.
 
 - **`Fuaran.RPC.Server` — four-act `JobStore<'Principal>` port, `JobMemory<'Principal>` witness, and `ServerHost.ScheduleJob`**
   (`fuaran-core#995`, DECISIONS D70, amending D15, D35, D60 and D68). Breaking on 0.x: `JobStore<'Principal>` moves to

@@ -234,6 +234,34 @@ their own.
 
 Both packages run on .NET and under Fable.
 
+**`Fuaran.RPC.AspNetCore`** is the thin ASP.NET Core HTTP adapter for `Fuaran.RPC.Server` (.NET only, over
+`Microsoft.AspNetCore.App`; `Fuaran.RPC.Server` itself references no web framework). One call maps a route prefix onto a
+registered `ServerTable` across every profile (core JSON, binary CBOR, `$batch`, `stream`, `job` start, and `$watch`),
+disabling response buffering and flushing each stream or watch frame as it is produced while propagating
+`HttpContext.RequestAborted` when a reader disconnects; who the caller is, authority, policy, audit, rate limits,
+replay records, and job storage stay with the host:
+
+```fsharp
+open Fuaran.RPC
+open Fuaran.RPC.AspNetCore
+
+let table =
+    Server.registerProfiles
+        (Shop.Contracts.Catalogue.entries implementation)
+        (Shop.Contracts.Catalogue.jobs implementation)
+        (Shop.Contracts.Catalogue.streams implementation)
+    |> Result.defaultWith (failwithf "%A")
+
+let jobs = JobMemory.store newJobHandle
+RpcAdapter.map "/rpc" host jobs table principalOf app |> ignore
+```
+
+`RpcAdapter.mapAsync` accepts an asynchronous or pre-route-refusing caller identifier
+(`HttpContext -> Async<Result<'Principal, CallError>>`), `RpcAdapter.mapCore`, `mapBinary`, and `mapProfiles` mount a
+subset of profiles, and `RpcAdapter.tryRoute`, `readHeaders`, `readRequest`, `writeReply`, `writeBinaryReply`,
+`writeStreamingReply`, `writeAnswer`, and `serve` expose the `HttpContext` mapping primitives directly for custom
+middleware.
+
 **`Fuaran.RPC.MVU`** makes a contract's calls effects of a [`Fuaran.MVU`](https://www.nuget.org/packages/Fuaran.MVU)
 application. The generator writes the types (`Effects.fs`, above); this package holds the performer behind them. An
 `update` returns a call as a value, and receives its reply as a message:
@@ -377,14 +405,17 @@ dotnet run --project src/Fuaran.RPC.Generator -- generate --contract tests/golde
 
 ## Building and testing
 
-`pwsh ./run.ps1` runs every check, in ten stages: tool restore, the publication-boundary sweep, the corpus, a
+`pwsh ./run.ps1` runs every check, in eleven stages: tool restore, the publication-boundary sweep, the corpus, a
 Fantomas check, the build, the package and its suite on .NET, the suite under Fable on Node, the generator (the
 goldens held to a fresh generation, the tool packed, its suite on .NET, the golden F# under Fable, and the golden
 TypeScript client type-checked and run, and the client the generator writes for the corpus's fixture contract run
 against the corpus's caller vectors of the binary, batching, streaming and jobs profiles), the conformance stage (the client and the server core packed, each run
 against every corpus vector of its role, each on its own, and the two against each other in process, on .NET and
-under Fable), and the mvu stage (`Fuaran.RPC.MVU` packed, and the generated effects run in a `Fuaran.MVU` runtime
-over a virtual transport, with the batcher's ordering property over listed seeds, on .NET and under Fable). It needs PowerShell 7, git, the .NET SDK `global.json` pins, Node 22 or
+under Fable), the mvu stage (`Fuaran.RPC.MVU` packed, and the generated effects run in a `Fuaran.MVU` runtime
+over a virtual transport, with the batcher's ordering property over listed seeds, on .NET and under Fable), and the
+aspnetcore stage (`Fuaran.RPC.AspNetCore` packed, and the sample contract's generated client run over an in-memory
+ASP.NET Core `TestServer` `HttpClient` across JSON and binary calls, batches, refusals, streams, reader disconnects,
+and concurrent jobs). It needs PowerShell 7, git, the .NET SDK `global.json` pins, Node 22 or
 later with npm, and a checkout of the specification at the commit `Directory.Build.props` pins in
 `<FuaranRpcSpecificationCommit>`:
 

@@ -45,8 +45,10 @@
     <PackageVersion Include="Fuaran.Program.Bounded" Version="$(FuaranProgramVersion)" />
     <PackageVersion Include="Fuaran.Program.Runtime" Version="$(FuaranProgramVersion)" />
     <PackageVersion Include="Fuaran.Policy" Version="$(FuaranPolicyVersion)" />
-    <!-- TEST-ONLY. Fable.Core for the Node runner's file access, at the version the Fuaran.Core.* packages require. -->
+    <!-- TEST-ONLY. Fable.Core for the Node runner's file access, at the version the Fuaran.Core.* packages require;
+         Microsoft.AspNetCore.TestHost for the in-memory ASP.NET Core adapter suite. -->
     <PackageVersion Include="Expecto" Version="10.2.3" />
     <PackageVersion Include="Fable.Core" Version="5.0.0" />
+    <PackageVersion Include="Microsoft.AspNetCore.TestHost" Version="10.0.8" />
   </ItemGroup>
 </Project>
