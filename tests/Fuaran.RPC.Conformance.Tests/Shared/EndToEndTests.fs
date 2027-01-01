@@ -1754,4 +1754,254 @@ let cases (host: Host) : Case list = [
                 "watch delivers terminal Succeeded payload"
                 (Some(JobState.Succeeded [| 7uy; 8uy; 9uy |]))
                 (watchedStates |> Seq.tryLast |> Option.map _.State)
+
+    case
+        "end-to-end: a client built with Client.withTraceparent delivers that traceparent to server admission, completion and fault sink across every profile"
+    <| fun expect ->
+        let tpCall = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        let tpWatch = "00-99999999999999999999999999999999-8888888888888888-01"
+
+        let sync = obj ()
+        let admitted = ResizeArray<string * AdmissionKind * string option>()
+        let completed = ResizeArray<string * string option>()
+        let faults = ResizeArray<string * string option * string>()
+        let abandoned = ref false
+
+        let mutable failCount = false
+
+        let impl: Inventory.Server<string> = {
+            implementation with
+                count =
+                    fun _ () -> async {
+                        if failCount then
+                            failCount <- false
+                            return failwith "e2e-trace-boom"
+                        else
+                            return Ok 7
+                    }
+        }
+
+        let profileTable =
+            match Server.registerProfiles (Inventory.entries impl) (Inventory.jobs impl) (Inventory.streams impl) with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let callOnlyTable =
+            match Server.register (Inventory.entries impl) with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let jobs =
+            JobStore<Principal>(
+                (let mutable n = 0 in
+
+                 fun () ->
+                     n <- n + 1
+                     $"e2e-tp-job-{n}"),
+                fun work -> work ()
+            )
+
+        let tracingHost =
+            ServerHost.defaults (BodyLimit.Bytes 4096) (fun principal admission -> async {
+                lock sync (fun () ->
+                    admitted.Add(MethodDescriptor.name admission.Method, admission.Kind, admission.Traceparent))
+
+                return! admit principal admission
+            })
+            |> ServerHost.withComplete (fun _ admission _ -> async {
+                lock sync (fun () -> completed.Add(MethodDescriptor.name admission.Method, admission.Traceparent))
+            })
+            |> ServerHost.withOnFault (fun methodName _ tp ex ->
+                lock sync (fun () -> faults.Add(methodName, tp, ex.Message)))
+
+        let transport: IHttpTransport =
+            { new IHttpTransport with
+                member _.Send request = async {
+                    let! answered =
+                        Server.serveProfiles tracingHost jobs profileTable clerk {
+                            Method = request.Method
+                            Route = request.Url.Substring(Base.Length + 1)
+                            Headers = request.Headers
+                            Body = Hash.utf8Bytes (defaultArg request.Body "")
+                        }
+
+                    return
+                        match answered with
+                        | ServerAnswer.Reply reply -> {
+                            StatusCode = reply.Status
+                            Headers = reply.Headers
+                            Body = defaultArg reply.Body ""
+                          }
+                        | ServerAnswer.Streaming _ -> failwith "unexpected stream on Send"
+                }
+
+                member _.Stream(_, _) = async { return failwith "unused Stream" }
+
+                member _.SendBytes request = async {
+                    let! reply =
+                        Server.serveBinary tracingHost callOnlyTable clerk {
+                            Method = request.Method
+                            Route = request.Url.Substring(Base.Length + 1)
+                            Headers = request.Headers
+                            Body = defaultArg request.Body [||]
+                        }
+
+                    return {
+                        HttpByteResponse.StatusCode = reply.Status
+                        Headers = reply.Headers
+                        Body = defaultArg reply.Body [||]
+                    }
+                }
+
+                member _.StreamBytes request = async {
+                    let! answered =
+                        Server.serveProfiles tracingHost jobs profileTable clerk {
+                            Method = request.Method
+                            Route = request.Url.Substring(Base.Length + 1)
+                            Headers = request.Headers
+                            Body = defaultArg request.Body [||]
+                        }
+
+                    let status, headers, body =
+                        match answered with
+                        | ServerAnswer.Reply reply ->
+                            reply.Status,
+                            reply.Headers,
+                            reply.Body |> Option.map Hash.utf8Bytes |> Option.defaultValue [||]
+                        | ServerAnswer.Streaming reply -> reply.Status, reply.Headers, Subjects.collected reply
+
+                    let media = headers |> Headers.tryFind "Content-Type" |> Option.defaultValue ""
+                    return Subjects.streamResponse status media 16 body abandoned
+                }
+            }
+
+        let baseClient = Client.create Base transport
+
+        let tracedClient =
+            match Client.withTraceparent tpCall baseClient with
+            | Ok c -> c
+            | Error reason -> failwith reason
+
+        let watchClient =
+            match Client.withTraceparent tpWatch tracedClient with
+            | Ok c -> c
+            | Error reason -> failwith reason
+
+        // 1. Single JSON call
+        equal expect "traced JSON call succeeds" (Ok 7) (now (Client.send tracedClient (Inventory.Calls.count ())))
+
+        // 2. Single CBOR binary call
+        equal
+            expect
+            "traced binary call succeeds"
+            (Ok 7)
+            (now (Client.sendBinary tracedClient (Inventory.Calls.count ())))
+
+        // 3. Batch call (2 members share tpCall)
+        let getCall = Inventory.Calls.get { Sku = "A-1" }
+        let countCall = Inventory.Calls.count ()
+
+        let bodyOf (c: Call<'R>) =
+            match c.Body with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let batchReplies =
+            now (
+                Client.sendBatch tracedClient [
+                    {
+                        Method = countCall.Method
+                        Body = bodyOf countCall
+                        Key = None
+                    }
+                    {
+                        Method = getCall.Method
+                        Body = bodyOf getCall
+                        Key = None
+                    }
+                ]
+            )
+
+        equal expect "traced batch answers 2 replies" 2 batchReplies.Length
+
+        // 4. Stream call
+        let streamed = ResizeArray<Types.StockLine>()
+
+        equal
+            expect
+            "traced stream succeeds"
+            (Ok())
+            (now (
+                Client.stream
+                    tracedClient
+                    (Inventory.Calls.watch { Filter = Types.Filter.All })
+                    (StreamStop())
+                    streamed.Add
+            ))
+
+        equal expect "traced stream delivered 1 line" 1 streamed.Count
+
+        // 5. Job start (tpCall) and watch (distinct tpWatch)
+        let exportCall = Inventory.Calls.export ()
+
+        match now (Client.startJob tracedClient None exportCall) with
+        | Error e -> expect $"expected startJob Ok, got {e}" false
+        | Ok started ->
+            let watched = ResizeArray<Job<byte[]>>()
+
+            equal
+                expect
+                "traced watch succeeds"
+                (Ok())
+                (now (
+                    Client.watch watchClient exportCall.Method exportCall.Read started.Handle (StreamStop()) watched.Add
+                ))
+
+            equal expect "traced watch delivered terminal state" true (watched.Count > 0)
+
+        // 6. Faulting call reports tpCall to OnFault
+        failCount <- true
+
+        match now (Client.send tracedClient (Inventory.Calls.count ())) with
+        | Error(CallError.Rejected(Category.System, _)) -> ()
+        | other -> expect $"expected system rejection, got {other}" false
+
+        let admList, cmpList, fltList =
+            lock sync (fun () -> List.ofSeq admitted, List.ofSeq completed, List.ofSeq faults)
+
+        // Expect 7 call admissions carrying tpCall + 1 watch admission carrying tpWatch.
+        let callAdmissions =
+            admList
+            |> List.filter (fun (_, kind, _) ->
+                match kind with
+                | AdmissionKind.Call _ -> true
+                | AdmissionKind.Watch _ -> false)
+
+        let watchAdmissions =
+            admList
+            |> List.filter (fun (_, kind, _) ->
+                match kind with
+                | AdmissionKind.Watch _ -> true
+                | AdmissionKind.Call _ -> false)
+
+        equal expect "7 call admissions recorded" 7 callAdmissions.Length
+
+        equal
+            expect
+            "every call admission received tpCall"
+            true
+            (callAdmissions |> List.forall (fun (_, _, tp) -> tp = Some tpCall))
+
+        equal expect "1 watch admission recorded" 1 watchAdmissions.Length
+
+        equal
+            expect
+            "watch admission received tpWatch"
+            [ Some tpWatch ]
+            (watchAdmissions |> List.map (fun (_, _, tp) -> tp))
+
+        equal expect "7 completions recorded" 7 cmpList.Length
+        equal expect "every completion received tpCall" true (cmpList |> List.forall (fun (_, tp) -> tp = Some tpCall))
+
+        equal expect "fault sink received tpCall" [ "Inventory.count", Some tpCall, "e2e-trace-boom" ] fltList
 ]

@@ -91,6 +91,26 @@ module Client =
             MaxFrameBytes = maxFrameBytes
     }
 
+    /// A copy of `client` whose requests carry the W3C Trace Context `traceparent` field set to `traceparent`,
+    /// replacing any existing `traceparent` field on `client.Headers` (matched ASCII case-insensitively) so repeated
+    /// calls never emit a duplicate header. Refuses any value `Trace.tryRead` does not accept with `Error`, without
+    /// throwing.
+    let withTraceparent (traceparent: string) (client: Client) : Result<Client, string> =
+        match Trace.tryRead traceparent with
+        | None ->
+            Error
+                "traceparent must be a 55-character W3C Trace Context version-00 value (00-<32 lower-case hex>-<16 lower-case hex>-<2 lower-case hex>, with non-zero trace and parent ids)"
+        | Some valid ->
+            let kept =
+                client.Headers
+                |> List.filter (fun (name, _) ->
+                    not (String.Equals(name, Trace.Header, StringComparison.OrdinalIgnoreCase)))
+
+            Ok {
+                client with
+                    Headers = kept @ [ Trace.Header, valid ]
+            }
+
     /// The request of one call (section 5.2): `POST` to the method's route, `Content-Type: application/json`, the
     /// schema version the body is written under, `Accept: application/json`, the caller's own fields, and the
     /// arguments document as the body, always present.

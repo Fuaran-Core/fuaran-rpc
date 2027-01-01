@@ -2903,7 +2903,7 @@ let private sharedCases: Case list = [
         let testSync = obj ()
         let faults = ResizeArray<string * Principal * exn>()
 
-        let recordFault (methodName: string) (principal: Principal) (ex: exn) =
+        let recordFault (methodName: string) (principal: Principal) (_: string option) (ex: exn) =
             lock testSync (fun () -> faults.Add(methodName, principal, ex))
 
         let drainFaults () =
@@ -3444,7 +3444,7 @@ let private sharedCases: Case list = [
                 admitCalled.Value <- admitCalled.Value + 1
                 admit p a)
             |> ServerHost.withComplete (fun _ _ _ -> async { completeCalled.Value <- completeCalled.Value + 1 })
-            |> ServerHost.withOnFault (fun m p ex -> faults.Add(m, p, ex))
+            |> ServerHost.withOnFault (fun m p _ ex -> faults.Add(m, p, ex))
 
         let decoderBoom = System.InvalidOperationException("secret-decoder-boom")
 
@@ -3653,7 +3653,7 @@ let private sharedCases: Case list = [
 
         let explodingSinkHost =
             ServerHost.defaults BodyLimit.Unbounded admit
-            |> ServerHost.withOnFault (fun _ _ _ ->
+            |> ServerHost.withOnFault (fun _ _ _ _ ->
                 sinkHits.Value <- sinkHits.Value + 1
                 failwith "sink-itself-exploded")
 
@@ -3793,7 +3793,7 @@ let private sharedCases: Case list = [
         let testSync = obj ()
         let faults = ResizeArray<string * Principal * exn>()
 
-        let recordFault m p ex =
+        let recordFault m p _ ex =
             lock testSync (fun () -> faults.Add(m, p, ex))
 
         let runExpectingCancelled (label: string) (ct: System.Threading.CancellationToken) (work: Async<'T>) =
@@ -4232,7 +4232,7 @@ let private sharedCases: Case list = [
                 | _ -> return! admit principal admission
             })
             |> ServerHost.withComplete (fun _ admission _ -> async { completions.Add admission })
-            |> ServerHost.withOnFault (fun m p ex -> faults.Add(m, p, ex))
+            |> ServerHost.withOnFault (fun m p _ ex -> faults.Add(m, p, ex))
 
         let watchReq (handle: string) : ServerRequest = {
             Method = "POST"
@@ -4805,6 +4805,852 @@ let private sharedCases: Case list = [
                 ])
                 frames
         | ServerAnswer.Reply r -> expect $"expected streaming watch, got {r.Status}" false
+
+    case
+        "Trace.tryRead, Trace.isTraceparent and Trace.tryFromHeaders accept every well-formed v00 shape, reject every malformed class and never throw"
+    <| fun expect ->
+        let validCases = [
+            "standard", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+            "flags 00", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00"
+            "flags 02", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-02"
+            "flags ff", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-ff"
+            "min trace trailing 1", "00-00000000000000000000000000000001-0000000000000001-00"
+            "min trace leading 1", "00-10000000000000000000000000000000-1000000000000000-01"
+            "all hex digits", "00-0123456789abcdef0123456789abcdef-fedcba9876543210-a9"
+            "max hex digits", "00-ffffffffffffffffffffffffffffffff-ffffffffffffffff-ff"
+        ]
+
+        for label, value in validCases do
+            equal expect $"isTraceparent ({label})" true (Trace.isTraceparent value)
+            equal expect $"tryRead ({label})" (Some value) (Trace.tryRead value)
+
+        let malformedCases = [
+            "empty", ""
+            "short (54 chars)", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0"
+            "long (56 chars)", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-010"
+            "trailing extension", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra"
+            "leading space", " 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+            "trailing space", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01 "
+            "leading tab", "\t00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+            "trailing crlf", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n"
+            "version ff", "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+            "version 01", "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+            "version 0a", "0a-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+            "version 10", "10-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+            "version uppercase", "0A-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+            "uppercase trace start", "00-Abf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+            "uppercase trace mid", "00-4bf92f3577b34da6A3ce929d0e0e4736-00f067aa0ba902b7-01"
+            "uppercase trace end", "00-4bf92f3577b34da6a3ce929d0e0e473F-00f067aa0ba902b7-01"
+            "uppercase parent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00F067aa0ba902b7-01"
+            "uppercase flags", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0A"
+            "all-zero trace id", "00-00000000000000000000000000000000-00f067aa0ba902b7-01"
+            "all-zero parent id", "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01"
+            "both ids all-zero", "00-00000000000000000000000000000000-0000000000000000-00"
+            "wrong first delimiter", "00_4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+            "wrong second delimiter", "00-4bf92f3577b34da6a3ce929d0e0e4736_00f067aa0ba902b7-01"
+            "wrong third delimiter", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7_01"
+            "shifted delimiters 31/17", "00-4bf92f3577b34da6a3ce929d0e0e473-600f067aa0ba902b7-01"
+            "shifted delimiters 33/15", "00-4bf92f3577b34da6a3ce929d0e0e47360-0f067aa0ba902b7-01"
+            "non-hex g in trace", "00-4bf92f3577b34da6g3ce929d0e0e4736-00f067aa0ba902b7-01"
+            "non-hex z in parent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067az0ba902b7-01"
+            "non-hex g in flags", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0g"
+            "nul byte in trace", "00-4bf92f3577b34da6\u00003ce929d0e0e4736-00f067aa0ba902b7-01"
+            "comma-joined pair",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01, 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+            "unicode digits", "00-\u0664bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        ]
+
+        for label, value in malformedCases do
+            equal expect $"isTraceparent rejects ({label})" false (Trace.isTraceparent value)
+            equal expect $"tryRead rejects ({label})" None (Trace.tryRead value)
+
+        // Arbitrary text and null inputs never throw on .NET or under Fable.
+        let arbitraryInputs = [
+            Unchecked.defaultof<string>
+            ""
+            "-"
+            "---"
+            String.replicate 200 "a"
+            "\u0000\u0001\u001f\u007f"
+            "{\"traceparent\":\"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\"}"
+            "\ud800-not-a-traceparent"
+            "00-😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀-00f067aa0ba902b7-01"
+            String.replicate 55 "0"
+            String.replicate 55 "-"
+        ]
+
+        for text in arbitraryInputs do
+            equal expect "arbitrary input isTraceparent is false" false (Trace.isTraceparent text)
+            equal expect "arbitrary input tryRead is None" None (Trace.tryRead text)
+
+        // Header-list extraction: case-insensitive single header accepted; absent, malformed, or repeated -> None.
+        let tp1 = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        let tp2 = "00-11111111111111111111111111111111-2222222222222222-00"
+
+        equal expect "absent header" None (Trace.tryFromHeaders [])
+        equal expect "other headers only" None (Trace.tryFromHeaders [ "Content-Type", "application/json" ])
+        equal expect "single lowercase" (Some tp1) (Trace.tryFromHeaders [ "traceparent", tp1 ])
+        equal expect "single mixed-case" (Some tp1) (Trace.tryFromHeaders [ "Traceparent", tp1 ])
+        equal expect "single uppercase" (Some tp1) (Trace.tryFromHeaders [ "TRACEPARENT", tp1 ])
+
+        equal
+            expect
+            "single among other headers"
+            (Some tp1)
+            (Server.statedTraceparent [
+                "Authorization", "Bearer tok"
+                "Traceparent", tp1
+                "Accept", "application/json"
+            ])
+
+        equal expect "single malformed" None (Trace.tryFromHeaders [ "traceparent", "not-valid" ])
+
+        equal
+            expect
+            "repeated two valid same case"
+            None
+            (Trace.tryFromHeaders [ "traceparent", tp1; "traceparent", tp2 ])
+
+        equal
+            expect
+            "repeated two valid mixed case"
+            None
+            (Trace.tryFromHeaders [ "traceparent", tp1; "Traceparent", tp2 ])
+
+        equal
+            expect
+            "repeated valid then malformed"
+            None
+            (Trace.tryFromHeaders [ "traceparent", tp1; "Traceparent", "bad" ])
+
+        equal
+            expect
+            "repeated malformed then valid"
+            None
+            (Trace.tryFromHeaders [ "traceparent", "bad"; "traceparent", tp1 ])
+
+        equal
+            expect
+            "null header name/value never throws"
+            None
+            (Trace.tryFromHeaders [ Unchecked.defaultof<string>, Unchecked.defaultof<string> ])
+
+    case
+        "server threads the request traceparent to admission, completion and fault sink across single, binary, batch, job, stream and watch"
+    <| fun expect ->
+        let tpSingle = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        let tpBinary = "00-11111111111111111111111111111111-aaaaaaaaaaaaaaaa-01"
+        let tpBatch = "00-22222222222222222222222222222222-bbbbbbbbbbbbbbbb-00"
+        let tpJob = "00-33333333333333333333333333333333-cccccccccccccccc-01"
+        let tpWatch = "00-44444444444444444444444444444444-dddddddddddddddd-01"
+        let tpStream = "00-55555555555555555555555555555555-eeeeeeeeeeeeeeee-00"
+
+        let sync = obj ()
+        let admissions = ResizeArray<string * AdmissionKind * string option>()
+        let completions = ResizeArray<string * string option * CallOutcome>()
+        let faults = ResizeArray<string * Principal * string option * string>()
+
+        let clearAll () =
+            lock sync (fun () ->
+                admissions.Clear()
+                completions.Clear()
+                faults.Clear())
+
+        let snapshot () =
+            lock sync (fun () -> List.ofSeq admissions, List.ofSeq completions, List.ofSeq faults)
+
+        let mutable failNextAdmit = false
+        let mutable failNextComplete = false
+        let mutable failNextHandler = false
+        let mutable failNextJobWork = false
+        let mutable failNextStreamProd = false
+
+        let recordingHost =
+            ServerHost.defaults BodyLimit.Unbounded (fun principal admission -> async {
+                lock sync (fun () ->
+                    admissions.Add(MethodDescriptor.name admission.Method, admission.Kind, admission.Traceparent))
+
+                if failNextAdmit then
+                    failNextAdmit <- false
+                    return failwith "admit-trace-boom"
+                else
+                    return! admit principal admission
+            })
+            |> ServerHost.withComplete (fun _ admission outcome -> async {
+                lock sync (fun () ->
+                    completions.Add(MethodDescriptor.name admission.Method, admission.Traceparent, outcome))
+
+                if failNextComplete then
+                    failNextComplete <- false
+                    return failwith "complete-trace-boom"
+            })
+            |> ServerHost.withOnFault (fun methodName principal tp ex ->
+                lock sync (fun () -> faults.Add(methodName, principal, tp, ex.Message)))
+
+        let impl: Inventory.Server<string> = {
+            implementation with
+                count =
+                    fun _ () -> async {
+                        if failNextHandler then
+                            failNextHandler <- false
+                            return failwith "handler-trace-boom"
+                        else
+                            return Ok 7
+                    }
+                export =
+                    fun _ () report -> async {
+                        if failNextJobWork then
+                            failNextJobWork <- false
+                            return failwith "job-work-trace-boom"
+                        else
+                            report 1.0
+                            return Ok [| 1uy; 2uy; 3uy |]
+                    }
+                watch =
+                    fun _ _ deliver -> async {
+                        if failNextStreamProd then
+                            failNextStreamProd <- false
+                            return failwith "stream-prod-trace-boom"
+                        else
+                            let! _ = deliver line
+                            return Ok()
+                    }
+        }
+
+        let profiles =
+            match Server.registerProfiles (Inventory.entries impl) (Inventory.jobs impl) (Inventory.streams impl) with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        // 1. Single JSON call: valid (mixed-case header), absent, malformed, repeated; plus admit/handler/complete/decoder faults.
+        clearAll ()
+
+        let singleOk =
+            now (
+                Server.serve
+                    recordingHost
+                    profiles
+                    clerk
+                    (request "Inventory/count" "{}" |> withHeader "Traceparent" tpSingle)
+            )
+
+        equal expect "single JSON ok status" 200 singleOk.Status
+        let adm1, cmp1, flt1 = snapshot ()
+        equal expect "single JSON admission traceparent" [ Some tpSingle ] (adm1 |> List.map (fun (_, _, tp) -> tp))
+        equal expect "single JSON completion traceparent" [ Some tpSingle ] (cmp1 |> List.map (fun (_, tp, _) -> tp))
+        equal expect "single JSON no faults" [] flt1
+
+        // Absent, malformed, repeated headers all yield None at admission & completion.
+        for label, extraHeaders in
+            [
+                "absent", []
+                "malformed", [ Trace.Header, "00-00000000000000000000000000000000-00f067aa0ba902b7-01" ]
+                "repeated", [ Trace.Header, tpSingle; "Traceparent", tpBinary ]
+            ] do
+            clearAll ()
+
+            let r = {
+                request "Inventory/count" "{}" with
+                    Headers = (request "Inventory/count" "{}").Headers @ extraHeaders
+            }
+
+            let reply = now (Server.serve recordingHost profiles clerk r)
+            equal expect $"single JSON ({label}) status" 200 reply.Status
+            let a, c, _ = snapshot ()
+            equal expect $"single JSON ({label}) admission traceparent" [ None ] (a |> List.map (fun (_, _, tp) -> tp))
+            equal expect $"single JSON ({label}) completion traceparent" [ None ] (c |> List.map (fun (_, tp, _) -> tp))
+
+        // Faults on single JSON call (admit, handler, complete, decoder) all carry tpSingle.
+        clearAll ()
+        failNextAdmit <- true
+
+        let _ =
+            now (
+                Server.serve
+                    recordingHost
+                    profiles
+                    clerk
+                    (request "Inventory/count" "{}" |> withHeader Trace.Header tpSingle)
+            )
+
+        failNextHandler <- true
+
+        let _ =
+            now (
+                Server.serve
+                    recordingHost
+                    profiles
+                    clerk
+                    (request "Inventory/count" "{}" |> withHeader Trace.Header tpSingle)
+            )
+
+        failNextComplete <- true
+
+        let _ =
+            now (
+                Server.serve
+                    recordingHost
+                    profiles
+                    clerk
+                    (request "Inventory/count" "{}" |> withHeader Trace.Header tpSingle)
+            )
+
+        let throwingDecoderTable =
+            match
+                Server.register [
+                    DispatchEntry.ofBinding
+                        {
+                            Inventory.Methods.count with
+                                DecodeArguments = fun _ -> failwith "decoder-trace-boom"
+                        }
+                        impl.count
+                ]
+            with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let _ =
+            now (
+                Server.serve
+                    recordingHost
+                    throwingDecoderTable
+                    clerk
+                    (request "Inventory/count" "{}" |> withHeader Trace.Header tpSingle)
+            )
+
+        let _, _, fltSingle = snapshot ()
+
+        equal
+            expect
+            "single JSON faults carry traceparent"
+            [
+                "Inventory.count", clerk, Some tpSingle, "admit-trace-boom"
+                "Inventory.count", clerk, Some tpSingle, "handler-trace-boom"
+                "Inventory.count", clerk, Some tpSingle, "complete-trace-boom"
+                "Inventory.count", clerk, Some tpSingle, "decoder-trace-boom"
+            ]
+            fltSingle
+
+        // 2. Single CBOR binary call: valid traceparent at admission, completion, and fault sink.
+        clearAll ()
+
+        let cborCountBody =
+            match Request.writeBinary Inventory.Methods.count.Method [] with
+            | Ok b -> b
+            | Error reason -> failwith reason
+
+        let binReq: ServerRequest = {
+            Method = "POST"
+            Route = "Inventory/count"
+            Headers = [
+                "Content-Type", Encoding.mediaType Encoding.Binary
+                Negotiation.Header, "2"
+                Trace.Header, tpBinary
+            ]
+            Body = cborCountBody
+        }
+
+        let binOk = now (Server.serveBinary recordingHost profiles clerk binReq)
+        equal expect "binary call ok status" 200 binOk.Status
+        let admBin, cmpBin, _ = snapshot ()
+        equal expect "binary admission traceparent" [ Some tpBinary ] (admBin |> List.map (fun (_, _, tp) -> tp))
+        equal expect "binary completion traceparent" [ Some tpBinary ] (cmpBin |> List.map (fun (_, tp, _) -> tp))
+
+        clearAll ()
+        failNextHandler <- true
+        let binErr = now (Server.serveBinary recordingHost profiles clerk binReq)
+        equal expect "binary fault status" 500 binErr.Status
+        let _, _, fltBin = snapshot ()
+
+        equal expect "binary fault traceparent" [ "Inventory.count", clerk, Some tpBinary, "handler-trace-boom" ] fltBin
+
+        // 3. Batch: every member (concurrent ReadSpan AND serial WritesHost Barrier) shares the batch request's traceparent.
+        clearAll ()
+
+        let batchBody =
+            match
+                Batch.write [
+                    {
+                        Method = "Inventory.count"
+                        Schema = 2
+                        Arguments = JObj []
+                        Key = None
+                    }
+                    {
+                        Method = "Inventory.get"
+                        Schema = 2
+                        Arguments = JObj [ "sku", JStr "A-1" ]
+                        Key = None
+                    }
+                    {
+                        Method = "Inventory.reserve"
+                        Schema = 2
+                        Arguments = JObj [ "sku", JStr "A-1"; "quantity", JInt 1 ]
+                        Key = Some "batch-tp-res"
+                    }
+                    {
+                        Method = "Inventory.count"
+                        Schema = 2
+                        Arguments = JObj []
+                        Key = None
+                    }
+                ]
+            with
+            | Ok text -> Hash.utf8Bytes text
+            | Error reason -> failwith reason
+
+        let batchReq: ServerRequest = {
+            Method = "POST"
+            Route = Batch.Route
+            Headers = [
+                "Content-Type", "application/json"
+                "Accept", "application/json"
+                Trace.Header, tpBatch
+            ]
+            Body = batchBody
+        }
+
+        let batchHost = recordingHost |> ServerHost.withBatchConcurrency 2
+
+        let jobs =
+            JobStore<Principal>(
+                (let mutable n = 0 in
+
+                 fun () ->
+                     n <- n + 1
+                     $"job-tp-{n}"),
+                fun work -> work ()
+            )
+
+        match now (Server.serveProfiles batchHost jobs profiles clerk batchReq) with
+        | ServerAnswer.Reply r -> equal expect "batch ok status" 200 r.Status
+        | ServerAnswer.Streaming _ -> expect "expected batch Reply" false
+
+        let admBatch, cmpBatch, fltBatch = snapshot ()
+        equal expect "batch admitted 4 members" 4 admBatch.Length
+
+        equal
+            expect
+            "batch every admission carries tpBatch"
+            [ Some tpBatch; Some tpBatch; Some tpBatch; Some tpBatch ]
+            (admBatch |> List.map (fun (_, _, tp) -> tp))
+
+        equal expect "batch completed 4 members" 4 cmpBatch.Length
+
+        equal
+            expect
+            "batch every completion carries tpBatch"
+            [ Some tpBatch; Some tpBatch; Some tpBatch; Some tpBatch ]
+            (cmpBatch |> List.map (fun (_, tp, _) -> tp))
+
+        equal expect "batch no faults" [] fltBatch
+
+        // Fault inside batch member carries batch request's traceparent.
+        clearAll ()
+        failNextHandler <- true
+        let _ = now (Server.serveProfiles batchHost jobs profiles clerk batchReq)
+        let _, _, fltBatchErr = snapshot ()
+
+        equal
+            expect
+            "batch member fault carries tpBatch"
+            [ "Inventory.count", clerk, Some tpBatch, "handler-trace-boom" ]
+            fltBatchErr
+
+        // 4. Job start & background job work carry tpJob; $watch carries its OWN tpWatch (distinct from tpJob).
+        clearAll ()
+        let pendingWork = ResizeArray<unit -> unit>()
+
+        let deferredJobs =
+            JobStore<Principal>(
+                (let mutable n = 0 in
+
+                 fun () ->
+                     n <- n + 1
+                     $"job-def-{n}"),
+                pendingWork.Add
+            )
+
+        let jobStartReq = request "Inventory/export" "{}" |> withHeader Trace.Header tpJob
+
+        match now (Server.serveProfiles recordingHost deferredJobs profiles clerk jobStartReq) with
+        | ServerAnswer.Reply r -> equal expect "job start status" 202 r.Status
+        | ServerAnswer.Streaming _ -> expect "expected job start Reply" false
+
+        let admJob, cmpJob, fltJobStart = snapshot ()
+        equal expect "job start admission traceparent" [ Some tpJob ] (admJob |> List.map (fun (_, _, tp) -> tp))
+        equal expect "job start completion traceparent" [ Some tpJob ] (cmpJob |> List.map (fun (_, tp, _) -> tp))
+        equal expect "job start no faults" [] fltJobStart
+
+        // Watch the started job with a DIFFERENT traceparent (tpWatch).
+        clearAll ()
+
+        let watchReqWithTp (handle: string) (extra: (string * string) list) : ServerRequest = {
+            Method = "POST"
+            Route = Job.WatchRoute
+            Headers = [ "Content-Type", "application/json"; "Accept", Stream.MediaType ] @ extra
+            Body = Hash.utf8Bytes $"""{{"handle":"{handle}"}}"""
+        }
+
+        match
+            now (
+                Server.serveProfiles
+                    recordingHost
+                    deferredJobs
+                    profiles
+                    clerk
+                    (watchReqWithTp "job-def-1" [ Trace.Header, tpWatch ])
+            )
+        with
+        | ServerAnswer.Streaming _ -> ()
+        | ServerAnswer.Reply r -> expect $"expected watch Streaming, got {r.Status}" false
+
+        let admWatch, cmpWatch, fltWatch = snapshot ()
+
+        equal
+            expect
+            "watch admission sees its own tpWatch"
+            [ "Inventory.export", AdmissionKind.Watch "job-def-1", Some tpWatch ]
+            admWatch
+
+        equal expect "watch does not call Complete" [] cmpWatch
+        equal expect "watch no faults" [] fltWatch
+
+        // Watch admission fault sees watch's own tpWatch.
+        clearAll ()
+        failNextAdmit <- true
+
+        let _ =
+            now (
+                Server.serveProfiles
+                    recordingHost
+                    deferredJobs
+                    profiles
+                    clerk
+                    (watchReqWithTp "job-def-1" [ Trace.Header, tpWatch ])
+            )
+
+        let _, _, fltWatchAdmit = snapshot ()
+
+        equal
+            expect
+            "watch admit fault sees tpWatch"
+            [ "Inventory.export", clerk, Some tpWatch, "admit-trace-boom" ]
+            fltWatchAdmit
+
+        // Watch without traceparent sees None (does NOT inherit tpJob).
+        clearAll ()
+
+        let _ =
+            now (Server.serveProfiles recordingHost deferredJobs profiles clerk (watchReqWithTp "job-def-1" []))
+
+        let admWatchNone, _, _ = snapshot ()
+
+        equal expect "watch without header sees None" [ Some tpWatch <> None, None ] [
+            true, (admWatchNone |> List.head |> (fun (_, _, tp) -> tp))
+        ]
+
+        // Background job work faulting AFTER serveProfiles returned still carries tpJob (the request that opened the job).
+        clearAll ()
+        failNextJobWork <- true
+
+        for work in pendingWork do
+            work ()
+
+        let _, _, fltJobWork = snapshot ()
+
+        equal
+            expect
+            "background job work fault carries tpJob"
+            [ "Inventory.export", clerk, Some tpJob, "job-work-trace-boom" ]
+            fltJobWork
+
+        // 5. Stream opening & stream producer fault carry tpStream.
+        clearAll ()
+
+        let streamReq: ServerRequest = {
+            Method = "POST"
+            Route = "Inventory/watch"
+            Headers = [
+                "Content-Type", "application/json"
+                Negotiation.Header, "2"
+                "Accept", Stream.MediaType
+                Trace.Header, tpStream
+            ]
+            Body = Hash.utf8Bytes """{"filter":"All"}"""
+        }
+
+        match now (Server.serveProfiles recordingHost jobs profiles clerk streamReq) with
+        | ServerAnswer.Streaming streaming ->
+            let admStream, cmpStream, fltStreamOpen = snapshot ()
+
+            equal
+                expect
+                "stream opening admission carries tpStream"
+                [ Some tpStream ]
+                (admStream |> List.map (fun (_, _, tp) -> tp))
+
+            equal
+                expect
+                "stream opening completion carries tpStream"
+                [ "Inventory.watch", Some tpStream, CallOutcome.StreamOpened ]
+                cmpStream
+
+            equal expect "stream opening no faults" [] fltStreamOpen
+
+            // Drain normal stream.
+            now (streaming.Body(fun _ -> async.Return true))
+        | ServerAnswer.Reply r -> expect $"expected stream Streaming, got {r.Status}" false
+
+        // Producer fault while streaming carries tpStream.
+        clearAll ()
+        failNextStreamProd <- true
+
+        match now (Server.serveProfiles recordingHost jobs profiles clerk streamReq) with
+        | ServerAnswer.Streaming streaming ->
+            now (streaming.Body(fun _ -> async.Return true))
+            let _, _, fltStreamProd = snapshot ()
+
+            equal
+                expect
+                "stream producer fault carries tpStream"
+                [ "Inventory.watch", clerk, Some tpStream, "stream-prod-trace-boom" ]
+                fltStreamProd
+        | ServerAnswer.Reply r -> expect $"expected stream Streaming, got {r.Status}" false
+
+    case
+        "every reply is byte-identical with a valid traceparent, without one, with a malformed one, and with repeated headers"
+    <| fun expect ->
+        let tpValid = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        let tpOther = "00-11111111111111111111111111111111-2222222222222222-00"
+
+        let variants: (string * (string * string) list) list = [
+            "absent", []
+            "valid", [ Trace.Header, tpValid ]
+            "malformed uppercase", [ Trace.Header, "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01" ]
+            "malformed all-zero", [ Trace.Header, "00-00000000000000000000000000000000-00f067aa0ba902b7-01" ]
+            "malformed short", [ Trace.Header, "00-short" ]
+            "repeated", [ Trace.Header, tpValid; "Traceparent", tpOther ]
+        ]
+
+        let replyBytes (r: ServerReply) : int * (string * string) list * byte[] option =
+            r.Status, r.Headers, r.Body |> Option.map Hash.utf8Bytes
+
+        let binaryBytes (r: BinaryServerReply) : int * (string * string) list * byte[] option =
+            r.Status, r.Headers, r.Body
+
+        let streamBytes (s: StreamingReply) : int * (string * string) list * byte[] =
+            let chunks = ResizeArray<byte[]>()
+
+            now (
+                s.Body(fun chunk -> async {
+                    chunks.Add chunk
+                    return true
+                })
+            )
+
+            s.Status, s.Headers, Array.concat chunks
+
+        let assertSameAcrossVariants (label: string) (runVariant: (string * string) list -> 'T) =
+            let baseline = runVariant (snd variants.Head)
+
+            for vLabel, extra in variants.Tail do
+                equal expect $"{label} ({vLabel} vs absent)" baseline (runVariant extra)
+
+        let faultyImpl: Inventory.Server<string> = {
+            implementation with
+                count = fun _ () -> async { return failwith "boom-for-byte-check" }
+        }
+
+        let faultyTable =
+            match Server.register (Inventory.entries faultyImpl) with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let profiles =
+            match
+                Server.registerProfiles
+                    (Inventory.entries implementation)
+                    (Inventory.jobs implementation)
+                    (Inventory.streams implementation)
+            with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        // 1. Single JSON 200 value
+        assertSameAcrossVariants "single JSON 200" (fun extra ->
+            let r = request "Inventory/get" """{"sku":"A-1"}"""
+
+            now (Server.serve host table clerk { r with Headers = r.Headers @ extra })
+            |> replyBytes)
+
+        // 2. Single JSON 204 nothing
+        assertSameAcrossVariants "single JSON 204" (fun extra ->
+            let r = request "Inventory/put" $"""{{"line":{lineText}}}"""
+
+            now (Server.serve host table clerk { r with Headers = r.Headers @ extra })
+            |> replyBytes)
+
+        // 3. Single JSON Declined
+        assertSameAcrossVariants "single JSON Declined" (fun extra ->
+            let r = request "Inventory/reserve" """{"quantity":99,"sku":"A-1"}"""
+
+            now (Server.serve host table clerk { r with Headers = r.Headers @ extra })
+            |> replyBytes)
+
+        // 4. Single JSON Auth refusal
+        assertSameAcrossVariants "single JSON Auth refusal" (fun extra ->
+            let r = request "Inventory/put" $"""{{"line":{lineText}}}"""
+
+            now (Server.serve host table reader { r with Headers = r.Headers @ extra })
+            |> replyBytes)
+
+        // 5. Single JSON Decode refusal
+        assertSameAcrossVariants "single JSON Decode refusal" (fun extra ->
+            let r = request "Inventory/get" """{"sku":123}"""
+
+            now (Server.serve host table clerk { r with Headers = r.Headers @ extra })
+            |> replyBytes)
+
+        // 6. Single JSON 500 host fault
+        assertSameAcrossVariants "single JSON 500" (fun extra ->
+            let r = request "Inventory/count" "{}"
+
+            now (Server.serve host faultyTable clerk { r with Headers = r.Headers @ extra })
+            |> replyBytes)
+
+        // 7. Single CBOR 200 binary reply
+        let cborGetBody =
+            match Request.writeBinary Inventory.Methods.get.Method [ "sku", VStr "A-1" ] with
+            | Ok b -> b
+            | Error reason -> failwith reason
+
+        assertSameAcrossVariants "single CBOR 200" (fun extra ->
+            now (
+                Server.serveBinary host table clerk {
+                    Method = "POST"
+                    Route = "Inventory/get"
+                    Headers =
+                        [ "Content-Type", Encoding.mediaType Encoding.Binary; Negotiation.Header, "2" ]
+                        @ extra
+                    Body = cborGetBody
+                }
+            )
+            |> binaryBytes)
+
+        // 8. Single CBOR 500 host fault (JSON error bytes)
+        let cborCountBody =
+            match Request.writeBinary Inventory.Methods.count.Method [] with
+            | Ok b -> b
+            | Error reason -> failwith reason
+
+        assertSameAcrossVariants "single CBOR 500" (fun extra ->
+            now (
+                Server.serveBinary host faultyTable clerk {
+                    Method = "POST"
+                    Route = "Inventory/count"
+                    Headers =
+                        [ "Content-Type", Encoding.mediaType Encoding.Binary; Negotiation.Header, "2" ]
+                        @ extra
+                    Body = cborCountBody
+                }
+            )
+            |> binaryBytes)
+
+        // 9. Batch reply (success + decline + unknown)
+        let batchBody =
+            match
+                Batch.write [
+                    {
+                        Method = "Inventory.count"
+                        Schema = 2
+                        Arguments = JObj []
+                        Key = None
+                    }
+                    {
+                        Method = "Inventory.reserve"
+                        Schema = 2
+                        Arguments = JObj [ "sku", JStr "A-1"; "quantity", JInt 99 ]
+                        Key = None
+                    }
+                    {
+                        Method = "Inventory.nope"
+                        Schema = 2
+                        Arguments = JObj []
+                        Key = None
+                    }
+                ]
+            with
+            | Ok text -> Hash.utf8Bytes text
+            | Error reason -> failwith reason
+
+        assertSameAcrossVariants "batch reply" (fun extra ->
+            let jobs = JobStore<Principal>((fun () -> "unused"), ignore)
+
+            match
+                now (
+                    Server.serveProfiles host jobs profiles clerk {
+                        Method = "POST"
+                        Route = Batch.Route
+                        Headers = [ "Content-Type", "application/json"; "Accept", "application/json" ] @ extra
+                        Body = batchBody
+                    }
+                )
+            with
+            | ServerAnswer.Reply r -> replyBytes r
+            | ServerAnswer.Streaming _ -> failwith "expected batch Reply")
+
+        // 10. Job start reply (202)
+        assertSameAcrossVariants "job start 202" (fun extra ->
+            let jobs = JobStore<Principal>((fun () -> "job-fixed-id"), ignore)
+            let r = request "Inventory/export" "{}"
+
+            match now (Server.serveProfiles host jobs profiles clerk { r with Headers = r.Headers @ extra }) with
+            | ServerAnswer.Reply rep -> replyBytes rep
+            | ServerAnswer.Streaming _ -> failwith "expected job Reply")
+
+        // 11. Stream reply frames
+        assertSameAcrossVariants "stream frames" (fun extra ->
+            let jobs = JobStore<Principal>((fun () -> "unused"), ignore)
+
+            match
+                now (
+                    Server.serveProfiles host jobs profiles clerk {
+                        Method = "POST"
+                        Route = "Inventory/watch"
+                        Headers =
+                            [
+                                "Content-Type", "application/json"
+                                Negotiation.Header, "2"
+                                "Accept", Stream.MediaType
+                            ]
+                            @ extra
+                        Body = Hash.utf8Bytes """{"filter":"All"}"""
+                    }
+                )
+            with
+            | ServerAnswer.Streaming s -> streamBytes s
+            | ServerAnswer.Reply r -> failwith $"expected stream Streaming, got {r.Status}")
+
+        // 12. Watch reply frames
+        assertSameAcrossVariants "watch frames" (fun extra ->
+            let jobs = JobStore<Principal>((fun () -> "job-watch-fixed"), fun work -> work ())
+
+            let _ =
+                now (Server.serveProfiles host jobs profiles clerk (request "Inventory/export" "{}"))
+
+            match
+                now (
+                    Server.serveProfiles host jobs profiles clerk {
+                        Method = "POST"
+                        Route = Job.WatchRoute
+                        Headers = [ "Content-Type", "application/json"; "Accept", Stream.MediaType ] @ extra
+                        Body = Hash.utf8Bytes """{"handle":"job-watch-fixed"}"""
+                    }
+                )
+            with
+            | ServerAnswer.Streaming s -> streamBytes s
+            | ServerAnswer.Reply r -> failwith $"expected watch Streaming, got {r.Status}")
 ]
 
 #if FABLE_COMPILER
@@ -5248,7 +6094,7 @@ let private threadedCases: Case list = [
         let testSync = obj ()
         let faults = ResizeArray<string * Principal * exn>()
 
-        let recordFault m p ex =
+        let recordFault m p _ ex =
             lock testSync (fun () -> faults.Add(m, p, ex))
 
         let faultHost =

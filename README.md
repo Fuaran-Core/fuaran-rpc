@@ -23,6 +23,9 @@ Apache-2.0. See `LICENSE` and `NOTICE`.
   types.
 - `Negotiation`: the `Fuaran-Rpc-Schema` header, what a server answers a version it does not serve, and what a caller
   sends.
+- `Trace`: a total W3C Trace Context `traceparent` version-`00` reader (`Trace.Header`, `Trace.isTraceparent`,
+  `Trace.tryRead`, `Trace.tryFromHeaders`) shared by the server and the client; absent, malformed, or repeated headers
+  read as `None` without throwing.
 - `ContractDocument` and `MethodDescriptor`: a contract document read at run time, with its canonical text, its
   identity and a descriptor per method. A method's `alone` and `author`, which the specification declares and the
   interface-definition language does not yet, are read here; a document whose methods reach a type with no wire form
@@ -137,7 +140,9 @@ not of the form of section 11.4, or repeats an earlier call's key, is refused un
 TypeScript `sendBatch` refuses the same calls. `Client.stream` and `Client.watch` read a stream, or a job's watch,
 through the transport's `StreamBytes`, whose response body is read piece by piece as it arrives, and hand each item
 over as its frame is read; a `StreamStop` abandons the transport's stream, and stopping a watch never cancels its job.
-`Client.startJob` starts a job and answers it with its handle.
+`Client.startJob` starts a job and answers it with its handle. `Client.withTraceparent` attaches a validated W3C Trace
+Context version-`00` `traceparent` header to a `Client` (replacing any existing `traceparent` field
+case-insensitively) and returns `Error` on malformed text without throwing.
 
 **`Fuaran.RPC.Server`** is the server core, with no web framework in it. A table is built from dispatch entries,
 and refuses a method that declares no authority, a method that is not a call and a duplicate route; `Server.serve`
@@ -148,17 +153,20 @@ through `ServerHost`: the largest body it reads (`MaxBodyBytes: BodyLimit`, expl
 `BodyLimit.Bytes n` or `BodyLimit.Unbounded` with no default filling it), the maximum concurrency of contiguous
 read-only calls in a `$batch` request (`BatchConcurrency`, defaulting to `8` in `ServerHost.defaults`; `1` runs every
 batch call strictly serially),
-the admission of each call or job watch (`Admit`, handed `Admission` with `Method` and `Kind`:
+the admission of each call or job watch (`Admit`, handed `Admission` with `Method`, `Kind`:
 `AdmissionKind.Call { Version; Arguments; Key }` for a call, `$batch` member, job start, or stream opening, or
-`AdmissionKind.Watch handle` for a `$watch`; returning `AdmissionResult.Run context`, `AdmissionResult.Refuse error`, or
+`AdmissionKind.Watch handle` for a `$watch`, and `Traceparent: string option` read from the request's `traceparent`
+header — shared by every member of a `$batch`, carried from the opening request to a job or stream, and taken from a
+`$watch`'s own request; returning `AdmissionResult.Run context`, `AdmissionResult.Refuse error`, or
 — for calls only — `AdmissionResult.Replay reply` to answer a `RecordedReply` from the host's record without running the
 method), where the
 authority the method declares, policy, replay records and rate limits are judged, a completion hook (`Complete`,
-defaulting to `ServerHost.noComplete` and set with `ServerHost.withComplete`) handed each admitted call's `CallOutcome`
+defaulting to `ServerHost.noComplete` and set with `ServerHost.withComplete`) handed each admitted call's `Admission`
+and `CallOutcome`
 (`CallOutcome.Replied reply` or `CallOutcome.StreamOpened`, once per call and once per `$batch` member) and awaited
 before the reply leaves, and a fault sink (`OnFault`, defaulting to `ServerHost.noFault` and set with
-`ServerHost.withOnFault`) called once with `(methodName, principal, ex)` whenever any host-supplied function (argument
-decoder, admission, method handler, result encoder, job start or work, stream opening or producer, or completion hook)
+`ServerHost.withOnFault`) called once with `(methodName, principal, traceparent, ex)` whenever any host-supplied function (argument
+decoder, admission, method handler, result encoder, job start or job work, stream opening or producer, or completion hook)
 raises an exception while the request's own `Async.CancellationToken` is not cancelled (exceptions raised by `OnFault`
 itself are contained and never alter the reply):
 
@@ -167,7 +175,7 @@ let table = Server.register (Shop.Contracts.Catalogue.entries implementation) |>
 let host =
     ServerHost.defaults (BodyLimit.Bytes 65536) (fun principal admission -> admit principal admission)
     |> ServerHost.withComplete (fun principal admission outcome -> recordOutcome principal admission outcome)
-    |> ServerHost.withOnFault (fun methodName principal ex -> logError methodName principal ex)
+    |> ServerHost.withOnFault (fun methodName principal traceparent ex -> logError methodName principal traceparent ex)
 let! reply = Server.serve host table principal { Method = "POST"; Route = route; Headers = headers; Body = bytes }
 ```
 

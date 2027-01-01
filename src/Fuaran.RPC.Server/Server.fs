@@ -79,14 +79,17 @@ type AdmissionKind =
     | Watch of handle: string
 
 /// What a host decides a call or watch on at check 8 of section 5.6 (or section 13.5 for a watch): the method
-/// descriptor and whether the request is a call (with its schema version, decoded arguments, and optional idempotency
-/// key) or a watch on a held job's handle.
+/// descriptor, whether the request is a call (with its schema version, decoded arguments, and optional idempotency
+/// key) or a watch on a held job's handle, and the request's W3C `traceparent` when present and well formed.
 type Admission = {
     /// The method called, or the method of the job being watched. Its declaration carries what the host judges: its
     /// authority, effect, destination, what it may record, its audit kind and its rate limit.
     Method: MethodDescriptor
     /// Whether this admission is for a method call or a job watch.
     Kind: AdmissionKind
+    /// The W3C Trace Context `traceparent` carried by the request, when present once and well formed at version `00`;
+    /// `None` when absent, repeated, or malformed.
+    Traceparent: string option
 }
 
 /// A reply a host recorded from an earlier call and can answer at admission in place of running the method
@@ -146,12 +149,12 @@ type ServerHost<'Principal, 'Context> = {
     /// awaited before the reply leaves so a host's record can be durable before any caller sees the answer. If it
     /// raises, the call is answered `Rejected` with category `System` ("the host failed") without the exception's text.
     Complete: 'Principal -> Admission -> CallOutcome -> Async<unit>
-    /// Told once, with the method's name (`<contract>.<method>`), the principal and the exception, whenever a
-    /// host-supplied function (argument decoder, admission, method handler, result encoder, job start or job work,
-    /// stream opening or producer, or completion hook) raises an exception while the request's own
-    /// `Async.CancellationToken` is not cancelled. An exception raised by this sink is contained and never changes
-    /// the reply.
-    OnFault: string -> 'Principal -> exn -> unit
+    /// Told once, with the method's name (`<contract>.<method>`), the principal, the request's `traceparent` (when
+    /// present once and well formed at version `00`) and the exception, whenever a host-supplied function (argument
+    /// decoder, admission, method handler, result encoder, job start or job work, stream opening or producer, or
+    /// completion hook) raises an exception while the request's own `Async.CancellationToken` is not cancelled. An
+    /// exception raised by this sink is contained and never changes the reply.
+    OnFault: string -> 'Principal -> string option -> exn -> unit
 }
 
 /// Defaults and builders for `ServerHost`.
@@ -168,7 +171,7 @@ module ServerHost =
     let noComplete (_: 'Principal) (_: Admission) (_: CallOutcome) : Async<unit> = completedUnit
 
     /// A fault sink that discards reported faults.
-    let noFault (_: string) (_: 'Principal) (_: exn) : unit = ()
+    let noFault (_: string) (_: 'Principal) (_: string option) (_: exn) : unit = ()
 
     /// Build a `ServerHost` with the stated `maxBodyBytes` limit, `BatchConcurrency = DefaultBatchConcurrency` (`8`),
     /// `Complete = noComplete`, `OnFault = noFault`, and the admission given.
@@ -213,7 +216,7 @@ module ServerHost =
 
     /// Set `OnFault` on a `ServerHost`.
     let withOnFault
-        (onFault: string -> 'Principal -> exn -> unit)
+        (onFault: string -> 'Principal -> string option -> exn -> unit)
         (host: ServerHost<'Principal, 'Context>)
         : ServerHost<'Principal, 'Context> =
         { host with OnFault = onFault }
@@ -817,6 +820,10 @@ module Server =
         | [ value ] when Batch.isKey value -> Some value
         | _ -> None
 
+    /// The W3C Trace Context `traceparent` a request carries: its `traceparent` field, when it carries exactly one and
+    /// its value is well formed at version `00`. A repeated or malformed value is read as absent.
+    let statedTraceparent (headers: (string * string) list) : string option = Trace.tryFromHeaders headers
+
     let private systemFallback = CallError.Rejected(Category.System, "")
 
     /// The envelope a server can send for an error: the error itself, or, for one with no canonical text (a message
@@ -941,10 +948,11 @@ module Server =
         (host: ServerHost<'Principal, 'Context>)
         (methodName: string)
         (principal: 'Principal)
+        (traceparent: string option)
         (ex: exn)
         : unit =
         try
-            host.OnFault methodName principal ex
+            host.OnFault methodName principal traceparent ex
         with _ ->
             ()
 
@@ -957,6 +965,7 @@ module Server =
         (host: ServerHost<'Principal, 'Context>)
         (d: MethodDescriptor)
         (principal: 'Principal)
+        (traceparent: string option)
         (read: string -> Result<'Read, CallError>)
         (text: string)
         : Async<Result<'Read, CallError>> =
@@ -975,7 +984,7 @@ module Server =
                     if ct.IsCancellationRequested then
                         return! cancelAsync (toOce ex)
                     else
-                        reportFault host (MethodDescriptor.name d) principal ex
+                        reportFault host (MethodDescriptor.name d) principal traceparent ex
                         return Error decodeFailed
         }
 
@@ -989,6 +998,7 @@ module Server =
         (host: ServerHost<'Principal, 'Context>)
         (d: MethodDescriptor)
         (principal: 'Principal)
+        (traceparent: string option)
         (onFault: 'T)
         (onInternalCancel: 'T)
         (start: unit -> Async<'T>)
@@ -1001,7 +1011,7 @@ module Server =
                     if ct.IsCancellationRequested then
                         ccont (toOce ex)
                     else
-                        reportFault host (MethodDescriptor.name d) principal ex
+                        reportFault host (MethodDescriptor.name d) principal traceparent ex
                         resume onFault
 
                 let handleCancel (oce: OperationCanceledException) =
@@ -1039,10 +1049,18 @@ module Server =
         (principal: 'Principal)
         (admission: Admission)
         : Async<Result<AdmissionResult<'Context>, CallError>> =
-        guardHostAsync ct host d principal (Error hostFailed) (Error CallError.Cancelled) (fun () -> async {
-            let! decided = host.Admit principal admission
-            return Ok decided
-        })
+        guardHostAsync
+            ct
+            host
+            d
+            principal
+            admission.Traceparent
+            (Error hostFailed)
+            (Error CallError.Cancelled)
+            (fun () -> async {
+                let! decided = host.Admit principal admission
+                return Ok decided
+            })
 
     let private guardComplete
         (ct: Threading.CancellationToken)
@@ -1052,10 +1070,18 @@ module Server =
         (admission: Admission)
         (outcome: CallOutcome)
         : Async<Result<unit, CallError>> =
-        guardHostAsync ct host d principal (Error hostFailed) (Error CallError.Cancelled) (fun () -> async {
-            do! host.Complete principal admission outcome
-            return Ok()
-        })
+        guardHostAsync
+            ct
+            host
+            d
+            principal
+            admission.Traceparent
+            (Error hostFailed)
+            (Error CallError.Cancelled)
+            (fun () -> async {
+                do! host.Complete principal admission outcome
+                return Ok()
+            })
 
     /// Check 2 of section 5.6: the request is a `POST`.
     let private posted (request: ServerRequest) : Result<unit, ServerReply> =
@@ -1187,7 +1213,8 @@ module Server =
                             match text with
                             | Error refusal -> return refusedAt refusal, None
                             | Ok text ->
-                                let! readResult = guardDecode ct host d principal entry.Read text
+                                let traceparent = statedTraceparent request.Headers
+                                let! readResult = guardDecode ct host d principal traceparent entry.Read text
 
                                 match readResult with
                                 | Error refused -> return errorReply refused, None
@@ -1200,6 +1227,7 @@ module Server =
                                                 Arguments = call.Arguments
                                                 Key = statedKey request.Headers
                                             }
+                                        Traceparent = traceparent
                                     }
 
                                     let! decidedResult = guardAdmit ct host d principal admission
@@ -1219,6 +1247,7 @@ module Server =
                                                 host
                                                 d
                                                 principal
+                                                traceparent
                                                 (Error hostFailed)
                                                 (Error CallError.Cancelled)
                                                 (fun () -> call.Run context)
@@ -1352,6 +1381,7 @@ module Server =
         (ct: Threading.CancellationToken)
         (host: ServerHost<'Principal, 'Context>)
         (principal: 'Principal)
+        (traceparent: string option)
         (call: BatchCall)
         (entry: DispatchEntry<'Context>)
         : Async<CallReply> =
@@ -1365,7 +1395,14 @@ module Server =
                 | Error unsupported -> return Error unsupported
                 | Ok version ->
                     let! readResult =
-                        guardDecode ct host d principal entry.Read (Canonical.write Rendering.CrossHost call.Arguments)
+                        guardDecode
+                            ct
+                            host
+                            d
+                            principal
+                            traceparent
+                            entry.Read
+                            (Canonical.write Rendering.CrossHost call.Arguments)
 
                     match readResult with
                     | Error refused -> return Error(sendable refused)
@@ -1378,6 +1415,7 @@ module Server =
                                     Arguments = read.Arguments
                                     Key = call.Key
                                 }
+                            Traceparent = traceparent
                         }
 
                         let! decidedResult = guardAdmit ct host d principal admission
@@ -1393,6 +1431,7 @@ module Server =
                                     host
                                     d
                                     principal
+                                    traceparent
                                     (Error hostFailed)
                                     (Error CallError.Cancelled)
                                     (fun () -> read.Run context)
@@ -1622,6 +1661,7 @@ module Server =
                 match bodyText host request |> Result.bind Batch.read with
                 | Error refusal -> return refusedAt refusal
                 | Ok calls ->
+                    let traceparent = statedTraceparent request.Headers
                     let limit = max 1 host.BatchConcurrency
                     let replies = Array.create (List.length calls) (Error CallError.Cancelled)
                     let segments = partitionBatchCalls table calls
@@ -1635,11 +1675,11 @@ module Server =
                             let span =
                                 items
                                 |> Array.map (fun (idx, call, entry) ->
-                                    idx, batchCallEntry ct host principal call entry)
+                                    idx, batchCallEntry ct host principal traceparent call entry)
 
                             do! runReadSpan ct limit replies span
                         | BatchSegment.Barrier(idx, call, Some entry) ->
-                            let! reply = batchCallEntry ct host principal call entry
+                            let! reply = batchCallEntry ct host principal traceparent call entry
                             replies.[idx] <- reply
                         | BatchSegment.Barrier(idx, call, None) ->
                             replies.[idx] <-
@@ -1668,6 +1708,7 @@ module Server =
         (host: ServerHost<'Principal, 'Context>)
         (d: MethodDescriptor)
         (principal: 'Principal)
+        (traceparent: string option)
         (run: (string -> Async<bool>) -> Async<Result<unit, CallError>>)
         : StreamingReply =
         framed (fun send -> async {
@@ -1683,7 +1724,15 @@ module Server =
             }
 
             let! outcome =
-                guardHostAsync ct host d principal (Error hostFailed) (Error CallError.Cancelled) (fun () -> run emit)
+                guardHostAsync
+                    ct
+                    host
+                    d
+                    principal
+                    traceparent
+                    (Error hostFailed)
+                    (Error CallError.Cancelled)
+                    (fun () -> run emit)
 
             let terminal =
                 match outcome with
@@ -1772,6 +1821,7 @@ module Server =
                             let admission: Admission = {
                                 Method = d
                                 Kind = AdmissionKind.Watch handle
+                                Traceparent = statedTraceparent request.Headers
                             }
 
                             let! decidedResult = guardAdmit ct host d principal admission
@@ -1814,7 +1864,8 @@ module Server =
                         match bodyText host request with
                         | Error refusal -> return ServerAnswer.Reply(refusedAt refusal)
                         | Ok text ->
-                            let! readResult = guardDecode ct host d principal entry.Read text
+                            let traceparent = statedTraceparent request.Headers
+                            let! readResult = guardDecode ct host d principal traceparent entry.Read text
 
                             match readResult with
                             | Error refused -> return ServerAnswer.Reply(errorReply refused)
@@ -1827,6 +1878,7 @@ module Server =
                                             Arguments = job.Arguments
                                             Key = statedKey request.Headers
                                         }
+                                    Traceparent = traceparent
                                 }
 
                                 let! decidedResult = guardAdmit ct host d principal admission
@@ -1856,6 +1908,7 @@ module Server =
                                                         host
                                                         d
                                                         principal
+                                                        traceparent
                                                         (Error hostFailed)
                                                         (Error CallError.Cancelled)
                                                         (fun () -> runWork progress)
@@ -1870,7 +1923,7 @@ module Server =
                                                 if ct.IsCancellationRequested then
                                                     return! cancelAsync (toOce ex)
                                                 else
-                                                    reportFault host (MethodDescriptor.name d) principal ex
+                                                    reportFault host (MethodDescriptor.name d) principal traceparent ex
                                                     return CallOutcome.Replied(RecordedReply.Error hostFailed), failed
                                     }
 
@@ -1892,7 +1945,8 @@ module Server =
                         match bodyText host request with
                         | Error refusal -> return ServerAnswer.Reply(refusedAt refusal)
                         | Ok text ->
-                            let! readResult = guardDecode ct host d principal entry.Read text
+                            let traceparent = statedTraceparent request.Headers
+                            let! readResult = guardDecode ct host d principal traceparent entry.Read text
 
                             match readResult with
                             | Error refused -> return ServerAnswer.Reply(errorReply refused)
@@ -1905,6 +1959,7 @@ module Server =
                                             Arguments = stream.Arguments
                                             Key = statedKey request.Headers
                                         }
+                                    Traceparent = traceparent
                                 }
 
                                 let! decidedResult = guardAdmit ct host d principal admission
@@ -1926,12 +1981,12 @@ module Server =
 
                                                 return
                                                     CallOutcome.StreamOpened,
-                                                    ServerAnswer.Streaming(streamOf host d principal run)
+                                                    ServerAnswer.Streaming(streamOf host d principal traceparent run)
                                             with ex ->
                                                 if ct.IsCancellationRequested then
                                                     return! cancelAsync (toOce ex)
                                                 else
-                                                    reportFault host (MethodDescriptor.name d) principal ex
+                                                    reportFault host (MethodDescriptor.name d) principal traceparent ex
 
                                                     return
                                                         CallOutcome.Replied(RecordedReply.Error hostFailed),

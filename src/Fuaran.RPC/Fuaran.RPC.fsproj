@@ -24,6 +24,7 @@
     <Compile Include="Reading.fs" />
     <Compile Include="Envelope.fs" />
     <Compile Include="Negotiation.fs" />
+    <Compile Include="Trace.fs" />
     <Compile Include="ContractDocument.fs" />
     <Compile Include="Cbor.fs" />
     <Compile Include="Documents.fs" />

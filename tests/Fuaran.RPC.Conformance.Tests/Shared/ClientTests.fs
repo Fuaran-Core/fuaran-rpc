@@ -644,4 +644,119 @@ let cases: Case list = [
 
         equal expect "watch abandoned immediately" true abandonedWatch.Value
         equal expect "watch stopped pulling chunks" 2 pulledWatch.Value
+
+    case
+        "Client.withTraceparent attaches a validated traceparent header, replaces an existing one, and refuses invalid text"
+    <| fun expect ->
+        let tp1 = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        let tp2 = "00-11111111111111111111111111111111-2222222222222222-00"
+
+        let script = Scripted [ Reply(200, "7"); Reply(200, "7") ]
+
+        let baseClient = {
+            clientOver script with
+                Headers = [ "Authorization", "Bearer tok" ]
+        }
+
+        // Valid traceparent attaches header while preserving existing headers.
+        let traced =
+            match Client.withTraceparent tp1 baseClient with
+            | Ok c -> c
+            | Error reason -> failwith $"expected Ok, got Error {reason}"
+
+        equal
+            expect
+            "headers keep Authorization and add traceparent"
+            [ "Authorization", "Bearer tok"; Trace.Header, tp1 ]
+            traced.Headers
+
+        // Every request builder carries the traceparent header.
+        let reqSingle = Client.request traced Inventory.Methods.count.Method 2 "{}"
+        equal expect "single request carries traceparent" (Some tp1) (Trace.tryFromHeaders reqSingle.Headers)
+
+        let reqBinary = Client.binaryRequest traced Inventory.Methods.count.Method 2 [||]
+        equal expect "binary request carries traceparent" (Some tp1) (Trace.tryFromHeaders reqBinary.Headers)
+
+        match
+            Client.batchRequest traced [
+                {
+                    Method = "Inventory.count"
+                    Schema = 2
+                    Arguments = JObj []
+                    Key = None
+                }
+            ]
+        with
+        | Ok reqBatch ->
+            equal expect "batch request carries traceparent" (Some tp1) (Trace.tryFromHeaders reqBatch.Headers)
+        | Error reason -> expect $"expected batchRequest Ok, got {reason}" false
+
+        let reqStream =
+            Client.streamRequest traced Inventory.Methods.watch.Method 2 """{"filter":"All"}"""
+
+        equal expect "stream request carries traceparent" (Some tp1) (Trace.tryFromHeaders reqStream.Headers)
+
+        match Client.watchRequest traced "job-1" with
+        | Ok reqWatch ->
+            equal expect "watch request carries traceparent" (Some tp1) (Trace.tryFromHeaders reqWatch.Headers)
+        | Error reason -> expect $"expected watchRequest Ok, got {reason}" false
+
+        // Sending a call puts the exact traceparent header on the wire.
+        equal expect "send with traceparent succeeds" (Ok 7) (now (Client.send traced (Inventory.Calls.count ())))
+
+        match script.Sent with
+        | [ sent ] ->
+            equal
+                expect
+                "sent request has exactly one traceparent header"
+                [ tp1 ]
+                (sent.Headers
+                 |> List.filter (fun (n, _) -> String.Equals(n, Trace.Header, StringComparison.OrdinalIgnoreCase))
+                 |> List.map snd)
+        | other -> expect $"expected 1 sent request, got {other.Length}" false
+
+        // Calling withTraceparent again (even over mixed-case existing header) replaces rather than duplicates.
+        let mixedExisting = {
+            baseClient with
+                Headers = [ "Authorization", "Bearer tok"; "Traceparent", tp1; "X-Other", "1" ]
+        }
+
+        let replaced =
+            match Client.withTraceparent tp2 mixedExisting with
+            | Ok c -> c
+            | Error reason -> failwith $"expected replacement Ok, got Error {reason}"
+
+        equal
+            expect
+            "replaced headers have no duplicate traceparent"
+            [ "Authorization", "Bearer tok"; "X-Other", "1"; Trace.Header, tp2 ]
+            replaced.Headers
+
+        equal expect "send after replace succeeds" (Ok 7) (now (Client.send replaced (Inventory.Calls.count ())))
+
+        match script.Sent with
+        | [ _; sent2 ] ->
+            equal expect "second sent request carries tp2 only" (Some tp2) (Trace.tryFromHeaders sent2.Headers)
+        | other -> expect $"expected 2 sent requests, got {other.Length}" false
+
+        // Every malformed class is refused cleanly with Error without throwing.
+        let invalidValues = [
+            "empty", ""
+            "null", Unchecked.defaultof<string>
+            "short", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0"
+            "long", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-010"
+            "uppercase", "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01"
+            "version ff", "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+            "version 01", "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+            "all-zero trace id", "00-00000000000000000000000000000000-00f067aa0ba902b7-01"
+            "all-zero parent id", "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01"
+            "whitespace padded", " " + tp1
+            "wrong delimiter", "00_4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+            "non-hex", "00-4bf92f3577b34da6g3ce929d0e0e4736-00f067aa0ba902b7-01"
+        ]
+
+        for label, bad in invalidValues do
+            match Client.withTraceparent bad baseClient with
+            | Error msg -> expect $"error message non-empty ({label})" (msg.Length > 0)
+            | Ok _ -> expect $"expected Error for invalid traceparent ({label})" false
 ]

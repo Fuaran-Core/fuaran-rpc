@@ -1601,3 +1601,61 @@ server that starts jobs indefinitely without calling `Forget` stays bounded in m
   only), must not own background threads or unmanaged timers, and deterministic lazy eviction on `Start`, finish,
   `Find`, and `Held` bounds both memory and lookup visibility with zero timer overhead and exact virtual-clock
   testability on .NET and Fable/Node.
+
+## D69 — The server carries a validated W3C traceparent to admission, completion and fault sink, and the client validates it on attachment; D15, D16, D65, D66 and D67 amended (2027-01-01, fuaran-core#987)
+
+**Decided.** A shared total W3C Trace Context `traceparent` reader is added to `Fuaran.RPC` (`src/Fuaran.RPC/Trace.fs`),
+`Fuaran.RPC.Server` threads the request's validated `traceparent` onto `Admission` (and therefore into `ServerHost.Admit`
+and `ServerHost.Complete`) and into `ServerHost.OnFault` across every call profile without changing any wire reply byte,
+and `Fuaran.RPC.Client` adds `Client.withTraceparent`:
+
+1. **One total version-`00` reader in `Fuaran.RPC` (`Trace`).**
+   `Trace` (`src/Fuaran.RPC/Trace.fs`) exports `Trace.Header` (`"traceparent"`), `Trace.Length` (`55`),
+   `Trace.isTraceparent: string -> bool`, `Trace.tryRead: string -> string option`, and
+   `Trace.tryFromHeaders: (string * string) list -> string option`. A value is accepted only when it is exact W3C Trace
+   Context version `00`: fifty-five characters `00-<32 lower-case hex>-<16 lower-case hex>-<2 lower-case hex>` with
+   neither the trace id nor the parent id all zeros. Any other length, surrounding white space, version (`01`, `ff`,
+   etc.), upper-case hex, wrong delimiter, non-hex character, all-zero trace or parent id, null/empty text, or repeated
+   `traceparent` header in a request (matched ASCII case-insensitively) is read as absent (`None`), never throwing on
+   .NET or under Fable.
+
+2. **Server propagation (`Admission.Traceparent`, `ServerHost.OnFault`, `Server.statedTraceparent`, amending D15, D16, D65, D66 and D67).**
+   - `Admission` gains `Traceparent: string option` (breaking on the `0.4.0` draft slot for record-literal builders).
+     Because `ServerHost.Complete` (`'Principal -> Admission -> CallOutcome -> Async<unit>`) already receives
+     `Admission`, completion hooks see `admission.Traceparent` with no signature change.
+   - `ServerHost.OnFault` changes from `string -> 'Principal -> exn -> unit` to
+     `string -> 'Principal -> string option -> exn -> unit` (with `ServerHost.noFault` and `ServerHost.withOnFault`
+     updated to match), so faults that occur before `Admission` is constructed (throwing argument decoders in
+     `guardDecode`) or after admission (background job work and stream producers) carry the originating request's
+     `traceparent` beside the method name and principal.
+   - `Server.statedTraceparent` exposes `Trace.tryFromHeaders` beside `Server.statedVersion` and `Server.statedKey`.
+   - Propagation by call shape: single calls (`Server.serve` and `Server.serveBinary`) carry the request's header; every
+     member of a `$batch` (across concurrent read spans and serial write barriers) shares the batch request's header; a
+     `job` start and its subsequent background work carry the opening request's header; a `stream` opening and its
+     subsequent frame producer carry the opening request's header; and a `$watch` carries its own request's header
+     (never inheriting the job-start request's header).
+   - The server never synthesizes a `traceparent`, never writes it to a reply, and never includes it in a replay key:
+     every reply across JSON, CBOR, `$batch`, `job`, `stream`, and `$watch` is byte-identical whether the header is
+     valid, absent, malformed, or repeated.
+
+3. **Client helper (`Client.withTraceparent`) and its refusal shape.**
+   `Client.withTraceparent (traceparent: string) (client: Client) : Result<Client, string>` validates `traceparent`
+   through `Trace.tryRead`. Any text the reader would not read is refused cleanly with `Error` (never throwing). On
+   `Ok`, it removes any existing `traceparent` field from `client.Headers` (matched ASCII case-insensitively) and
+   appends `(Trace.Header, valid)` so chaining `withTraceparent` replaces the value instead of emitting duplicate
+   headers that a server would read as absent, while preserving all other caller headers.
+
+**Considered.**
+- Synthesizing a fresh `traceparent` in `Fuaran.RPC.Server` when absent: rejected — the server core holds no identifier
+  generator and is pure over its inputs; the host or gateway in front of it owns trace origination.
+- Wrapping fault-sink arguments in a new `HostFault<'Principal>` record instead of extending `ServerHost.OnFault`:
+  rejected — D66 established `OnFault` as a plain curried function parallel to `Admit` and `Complete`, and adding
+  `string option` beside `methodName` and `principal` before `exn` is the smallest consistent change on the open
+  `0.4.0` draft slot.
+- Throwing `ArgumentException` from `Client.withTraceparent` on malformed text: rejected — `Fuaran.RPC.Client` refuses
+  malformed caller inputs as `Result` values (`batchRequest`, `watchRequest`) so every helper remains total on .NET
+  and Fable.
+- Appending `(Trace.Header, valid)` without stripping prior `traceparent` entries: rejected — a second call to
+  `Client.withTraceparent` would emit two `traceparent` fields, which the server reader must discard as absent.
+- Echoing `traceparent` in replies or parsing `tracestate`: out of scope — replies remain byte-identical and
+  `tracestate` is not part of this contract.

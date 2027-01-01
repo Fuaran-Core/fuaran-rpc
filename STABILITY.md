@@ -80,28 +80,43 @@ than the slot already holds advances it.
 ## 0.4.0
 
 Draft (untagged, unreleased), all six packages. Breaking on 0.x: `Fuaran.RPC` adds `Envelope.tryToJson`, the `ReadJob`
-and `JobEntry` binding seam, and bounded linear `Stream` framing (`DefaultMaxFrameBytes`, `feedWithMaxBytes`,
-`readWithMaxBytes`),
-`Fuaran.RPC.Client` adds `Client.MaxFrameBytes`, `Client.withMaxFrameBytes`, and `Client.readStreamWithMaxBytes`,
+and `JobEntry` binding seam, bounded linear `Stream` framing (`DefaultMaxFrameBytes`, `feedWithMaxBytes`,
+`readWithMaxBytes`), and the total W3C Trace Context v00 reader (`Trace`),
+`Fuaran.RPC.Client` adds `Client.MaxFrameBytes`, `Client.withMaxFrameBytes`, `Client.readStreamWithMaxBytes`, and
+`Client.withTraceparent`,
 `Fuaran.RPC.Generator` changes the generated F# server member signature and `<Contract>.jobs` type for methods of shape
 `job`, adds `Refresh` to generated `<Contract>Query` unions and routes it through `Performer.refreshQuery`, and fixes
 large-payload CBOR encoding, canonical float re-encoding, `"__proto__"` record decoding, and empty
 `serves` handling in `Templates/client-runtime.ts`, `Fuaran.RPC.MVU` changes `Performer.Query` / `Performer.query` so
 a query started while an answer is held within its cache lifetime sends no request (adding `Performer.RefreshQuery` and
 `Performer.refreshQuery` for the opt-in), and `Fuaran.RPC.Server` changes `ServerHost.MaxBodyBytes` from `int option` to `BodyLimit` (`Bytes` or `Unbounded`,
-required by `ServerHost.defaults`), splits `Admission` into `Method` plus `Kind` (`AdmissionKind.Call` with
-`CallAdmission`, or `AdmissionKind.Watch`), admits every `$watch` through `ServerHost.Admit` before reading job state,
+required by `ServerHost.defaults`), splits `Admission` into `Method`, `Kind` (`AdmissionKind.Call` with
+`CallAdmission`, or `AdmissionKind.Watch`), and `Traceparent: string option`, admits every `$watch` through `ServerHost.Admit` before reading job state,
 changes `ServerHost.Admit` to return
 `AdmissionResult<'Context>` (`Run`, `Refuse`, or `Replay` of a `RecordedReply`), adds `ServerHost.Complete` (taking
-`CallOutcome`), `ServerHost.noComplete`, and `ServerHost.withComplete`, adds `ServerHost.OnFault` (`ServerHost.noFault`,
-`ServerHost.withOnFault`), guards every host-supplied argument decoder (`Decode(Arguments, InvalidJson)`) and host call,
+`CallOutcome`), `ServerHost.noComplete`, and `ServerHost.withComplete`, adds `ServerHost.OnFault` (`string -> 'Principal -> string option -> exn -> unit`, `ServerHost.noFault`,
+`ServerHost.withOnFault`) and `Server.statedTraceparent`, guards every host-supplied argument decoder (`Decode(Arguments, InvalidJson)`) and host call,
 and stops cancelled calls, batches, and streams as cancelled without invoking `OnFault`, adds
 `ServerHost.BatchConcurrency` (and the `ServerHost` module) to overlap contiguous read-only `$batch` calls across
 `WritesHost` barriers, renders `Server.errorReply` in a single pass, and changes `JobStore.Start`,
 `Server.registerProfiles`, and `RegistrationFault` while making `JobStore` thread-safe, cleaning up disconnected or
 forgotten `$watch` waiters, and bounding finished jobs in `JobStore` by hold duration and maximum count on an injected
-clock (DECISIONS D60, D61, D62, D63, D64, D65, D66, D67, D68). No specification pin or corpus-pinned wire
+clock (DECISIONS D60, D61, D62, D63, D64, D65, D66, D67, D68, D69). No specification pin or corpus-pinned wire
 text moves.
+
+- **`Fuaran.RPC`, `Fuaran.RPC.Server`, and `Fuaran.RPC.Client` — W3C `traceparent` reader, server propagation to `Admission`, `Complete`, and `OnFault`, and `Client.withTraceparent`**
+  (`fuaran-core#987`, DECISIONS D69, amending D15, D16, D65, D66 and D67). Additive in `Fuaran.RPC` (`Trace` module in
+  `src/Fuaran.RPC/Trace.fs`: `Header`, `Length`, `isTraceparent`, `tryRead`, `tryFromHeaders`, total on .NET and
+  Fable) and `Fuaran.RPC.Client` (`Client.withTraceparent: string -> Client -> Result<Client, string>`, validating via
+  `Trace.tryRead` and replacing any existing `traceparent` header case-insensitively). Breaking on 0.x in
+  `Fuaran.RPC.Server`: `Admission` gains `Traceparent: string option` (handed to both `ServerHost.Admit` and
+  `ServerHost.Complete`), `ServerHost.OnFault` changes from `string -> 'Principal -> exn -> unit` to
+  `string -> 'Principal -> string option -> exn -> unit` (with `ServerHost.noFault` and `ServerHost.withOnFault`
+  updated), and `Server.statedTraceparent` is added beside `statedVersion` and `statedKey`. Every single call (JSON and
+  CBOR), `$batch` member (sharing the batch request's header), `job` start and background job work, `stream` opening
+  and frame producer, and `$watch` (carrying its own request's header) passes the validated `traceparent` (or `None`
+  when absent, malformed, or repeated) to admission, completion, and fault reporting without altering a single wire
+  reply byte.
 
 - **`Fuaran.RPC.Server` — bounded finished-job hold duration and count on `JobStore`** (`fuaran-core#966`, DECISIONS
   D68, amending D39 and D60). Additive (source- and binary-compatible with existing 2-argument callers):
@@ -270,11 +285,13 @@ using `Client.create` need no change). On a server, update `ServerHost.MaxBodyBy
 `AdmissionResult.Run context` in place of `Ok context` and `AdmissionResult.Refuse error` in place of `Error error` (or
 `AdmissionResult.Replay reply` to answer a `RecordedReply` without running the method for `AdmissionKind.Call`), match
 `admission.Kind` (`AdmissionKind.Call call` vs `AdmissionKind.Watch handle`) wherever `Version`, `Arguments`, or `Key`
-is read (hosts that inspect only `admission.Method` need no change there), and on any direct `ServerHost`
+is read (hosts that inspect only `admission.Method` need no change there; any test or host constructing an `Admission`
+record literal adds `Traceparent = None` or `Some tp`), and on any direct `ServerHost`
 record literal add `BatchConcurrency = ServerHost.DefaultBatchConcurrency` (`8`, or `1` when read handlers or admission
 must run strictly one at a time within a batch), `Complete = ServerHost.noComplete`, and `OnFault = ServerHost.noFault`
 (or build the host with `ServerHost.defaults maxBodyBytes admit` and attach hooks via `ServerHost.withComplete complete`
-and `ServerHost.withOnFault onFault`). On a server that implements a contract
+and `ServerHost.withOnFault (fun methodName principal traceparent ex -> ...)` — updating any custom `OnFault` handler
+to take `traceparent: string option` before `exn`). On a server that implements a contract
 declaring a `job` method, add the `(float -> unit)` progress reporter parameter to each `job` field of
 `<Contract>.Server<'Context>` (calling it with values in `[0.0, 1.0]` to report progress, or ignoring it with `_`),
 pass `<Contract>.jobs server` as the second argument to
