@@ -4873,7 +4873,7 @@ let private sharedCases: Case list = [
             String.replicate 200 "a"
             "\u0000\u0001\u001f\u007f"
             "{\"traceparent\":\"00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\"}"
-            "\ud800-not-a-traceparent"
+            string (char 0xD800) + "-not-a-traceparent"
             "00-😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀-00f067aa0ba902b7-01"
             String.replicate 55 "0"
             String.replicate 55 "-"
