@@ -1189,3 +1189,45 @@ plan's declared `Outputs` on `SettledPlan.Output`. On `StateWitness.Undo`, `Pure
 `Fuaran.Program.Server` is .NET-only without `fable/` sources, `ProgramExecutor` runs the prefix-only compensation
 journal directly over `Fuaran.Program.Bounded`, invoking compensating RPC calls in strict reverse completion order over
 the committed `WritesHost` prefix whenever a later step faults.
+
+## D60 — A job's work receives a store-built progress reporter through `JobEntry`, and `JobStore` is synchronised across threads; D35 and D39 amended (2027-01-01, fuaran-core#818)
+
+**Decided.** `JobStore.Start` now takes `work: (float -> unit) -> Async<Result<string option, CallError>>` and hands
+each job's work a progress reporter `(float -> unit)` bound to that job's `HeldJob` alone. Calling the reporter while
+the job is running with a float in `[0.0, 1.0]` advances its progress; out-of-range values and calls before the job is
+running or after it has ended or been forgotten are ignored. `JobStore.Progress` and `JobStore.Complete` remain for a
+host whose work runs out of process and reports back by handle.
+
+**Considered: passing the minted handle string to the work.** Passing the bare handle would still leave the work unable
+to report without also holding a reference to `JobStore<'Principal>`, coupling a contract's implementation to
+`'Principal` and `Fuaran.RPC.Server` and giving one job's work the means to report progress on, complete, or forget
+another job. A closure `(float -> unit)` built by the store for that one job gives the work what it needs to report its
+own progress and nothing that reaches any other job, matching the `('Result -> Async<bool>)` emitter a stream's
+implementation receives.
+
+**`JobEntry` in `Fuaran.RPC`, generated `Server<'Context>`, and `Server.registerProfiles` (amending D35 and D39).**
+Because generated `Contract.fs` compiles against `Fuaran.RPC` alone without referencing `Fuaran.RPC.Server`,
+`Fuaran.RPC` (`Profiles.fs`) gains `ReadJob<'Context>`, `JobEntry<'Context>`, and `JobEntry.ofBinding` beside
+`ReadStream<'Context>`, `StreamEntry<'Context>`, and `StreamEntry.ofBinding`. In `Contract.fs`, a method of shape `job`
+now has the slot `'Context -> 'Arguments -> (float -> unit) -> Async<Result<'Result, CallError>>` on
+`<Contract>.Server<'Context>`, and `<Contract>.jobs` builds a `JobEntry<'Context> list` through `JobEntry.ofBinding`.
+In `Fuaran.RPC.Server`, `Server.registerProfiles` takes `(entries: DispatchEntry<'Context> list) (jobs: JobEntry<'Context> list) (streams: StreamEntry<'Context> list)`,
+`Server.tryJob` looks up a registered job route, and `RegistrationFault` gains `NotAJob`. Because `ServerTable`'s
+dispatch map now holds `call` methods alone, `Server.serve`, `Server.serveBinary`, and batch execution need no
+per-request shape guard on `tryEntry`.
+
+**Thread safety, waiter cancellation cleanup, `Forget` wakeup, and outside-lock resume.** `JobStore` guards its handle
+dictionary with an internal lock (`Operators.lock`, which compiles to `Monitor` on .NET and to a zero-cost direct call
+under single-threaded Fable): `mint` and handle insertion, lookup, and removal run under the store's lock, while
+`schedule` and every call into a `HeldJob` run after the store's lock is released, so the two locks never nest. Each
+`HeldJob` guards its state, a monotonic state version counter, its forgotten flag, and its parked waiters under its own
+lock. Every non-terminal state change increments the version, snapshots and clears the waiter list under the lock, and
+invokes the woken `resume` continuations strictly outside the lock so watcher continuations and re-entrant `JobStore`
+calls from any thread cannot deadlock. `HeldJob.After` reads the active workflow's `Async.CancellationToken`, registers
+a cancellation callback that removes the waiter from the parked list under the lock and invokes the cancellation
+continuation outside the lock, and disposes the `CancellationTokenRegistration` on wakeup (including when a state move
+races between waiter insertion and registration attachment), so a disconnected `$watch` client pins nothing while a job
+stays parked. `JobStore.Forget` removes the handle under the store's lock and marks the `HeldJob` forgotten, draining
+and waking any active waiters outside the lock; when a watched non-terminal job is forgotten with no newer state,
+`$watch` ends with an `error` frame (`CallError.Rejected(Category.NotFound, "no job is held under this handle")`,
+specification sections 13.5 and 13.6) rather than hanging.

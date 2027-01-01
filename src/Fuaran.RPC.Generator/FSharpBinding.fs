@@ -417,10 +417,11 @@ module internal FSharpBinding =
                 @ binary
                 @ [
                     "    /// What a host implements to serve the contract: one function per method, given the host's context and"
-                    "    /// the arguments. A call or a job answers its result, or the one error it ends in: `CallError.Declined`"
-                    "    /// for an error of the method's own, `CallError.Rejected` for one a category names. A stream hands each"
-                    "    /// result to the function it is given, which answers `false` once the caller has gone, and answers the"
-                    "    /// outcome the stream ends in."
+                    "    /// the arguments. A call answers its result, or the one error it ends in: `CallError.Declined` for an"
+                    "    /// error of the method's own, `CallError.Rejected` for one a category names. A job is also handed a"
+                    "    /// function that reports its progress from 0 to 1, and answers its result or that one error. A stream"
+                    "    /// hands each result to the function it is given, which answers `false` once the caller has gone, and"
+                    "    /// answers the outcome the stream ends in."
                     "    type Server<'Context> = {"
                 ]
                 @ [
@@ -431,7 +432,10 @@ module internal FSharpBinding =
                         match m.Descriptor.Method.Shape with
                         | MethodShape.Stream ->
                             $"        {id}: 'Context -> {arguments} -> ({result} -> Async<bool>) -> Async<Result<unit, CallError>>"
-                        | _ -> $"        {id}: 'Context -> {arguments} -> Async<Result<{result}, CallError>>"
+                        | MethodShape.Job ->
+                            $"        {id}: 'Context -> {arguments} -> (float -> unit) -> Async<Result<{result}, CallError>>"
+                        | MethodShape.Call ->
+                            $"        {id}: 'Context -> {arguments} -> Async<Result<{result}, CallError>>"
                 ]
                 @ [ "    }"; "" ]
                 @ listed
@@ -446,12 +450,12 @@ module internal FSharpBinding =
                 @ listed
                     false
                     [
-                        "    /// The work of each method of shape `job`, as dispatch entries a server runs under its job store:"
-                        "    /// `Server.registerProfiles (entries server @ jobs server) (streams server)`."
+                        "    /// The server's job entries: one per method of shape `job`, in the order of the method ids, for"
+                        "    /// `Server.registerProfiles (entries server) (jobs server) (streams server)`."
                     ]
                     "jobs"
-                    "DispatchEntry"
-                    "DispatchEntry.ofBinding"
+                    "JobEntry"
+                    "JobEntry.ofBinding"
                     jobs
                 @ listed
                     false

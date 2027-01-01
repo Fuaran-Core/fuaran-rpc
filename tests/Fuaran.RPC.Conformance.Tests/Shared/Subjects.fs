@@ -647,8 +647,8 @@ let profileServer (document: ContractDocument) : ProfileSubject =
     let jobsOf (mint: unit -> string) =
         JobStore<unit>(mint, (fun start -> start ()))
 
-    let tableOf (entries: DispatchEntry<unit> list) (streams: StreamEntry<unit> list) =
-        match Server.registerProfiles entries streams with
+    let tableOf (entries: DispatchEntry<unit> list) (jobs: JobEntry<unit> list) (streams: StreamEntry<unit> list) =
+        match Server.registerProfiles entries jobs streams with
         | Ok table -> table
         | Error faults -> failwith (sprintf "the methods do not register: %A" faults)
 
@@ -656,8 +656,7 @@ let profileServer (document: ContractDocument) : ProfileSubject =
         tableOf
             (ContractDocument.methods document
              |> List.filter (fun d -> d.Method.Shape = MethodShape.Call)
-             |> List.map (fun d -> entryOf d (fun _ -> async { return Error CallError.Cancelled })))
-            []
+             |> List.map (fun d -> entryOf d (fun _ -> async { return Error CallError.Cancelled }))) [] []
 
     let unaryOf (answer: ServerAnswer) : ServerReply =
         match answer with
@@ -742,8 +741,7 @@ let profileServer (document: ContractDocument) : ProfileSubject =
                                              Arguments = []
                                              Run = fun () -> async { return answers.Dequeue() }
                                          }
-                             }))
-                            []
+                             })) [] []
 
                     let body =
                         Canonical.write
@@ -814,7 +812,7 @@ let profileServer (document: ContractDocument) : ProfileSubject =
                             Server.serveProfiles
                                 admitAll
                                 (jobsOf (fun () -> "unused"))
-                                (tableOf [] [ entry ])
+                                (tableOf [] [] [ entry ])
                                 ()
                                 (post
                                     (MethodDescriptor.route d)
@@ -856,12 +854,17 @@ let profileServer (document: ContractDocument) : ProfileSubject =
                         // The work runs elsewhere and reports its end to the store, as a host's queue does.
                         let work = Async.FromContinuations(fun (_, _, _) -> ())
 
-                        let entry: DispatchEntry<unit> = {
+                        let entry: JobEntry<unit> = {
                             Method = d
-                            Read = fun _ -> Ok { Arguments = []; Run = fun () -> work }
+                            Read =
+                                fun _ ->
+                                    Ok {
+                                        Arguments = []
+                                        Run = fun () _ -> work
+                                    }
                         }
 
-                        let table = tableOf [ entry ] []
+                        let table = tableOf [] [ entry ] []
                         let version = Negotiation.first d.Method.Serves |> Option.defaultValue 1 |> string
 
                         let started =
@@ -962,14 +965,14 @@ let profileServer (document: ContractDocument) : ProfileSubject =
                     let jobs = jobsOf (fun () -> defaultArg named "unheld")
 
                     let table =
-                        tableOf [
+                        tableOf [] [
                             {
                                 Method = d
                                 Read =
                                     fun _ ->
                                         Ok {
                                             Arguments = []
-                                            Run = fun () -> async { return Ok(Some "\"\"") }
+                                            Run = fun () _ -> async { return Ok(Some "\"\"") }
                                         }
                             }
                         ] []

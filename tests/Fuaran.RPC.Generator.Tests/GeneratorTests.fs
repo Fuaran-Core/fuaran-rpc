@@ -400,8 +400,13 @@ let cases: Case list = [
             (typescript.Contains "export const InventoryJobs = {")
 
         expect
+            "the job's server slot hands it a progress reporter"
+            (fsharp.Contains "        export: 'Context -> unit -> (float -> unit) -> Async<Result<byte[], CallError>>")
+
+        expect
             "the job's entry"
-            (fsharp.Contains "    let jobs (server: Server<'Context>) : DispatchEntry<'Context> list = [")
+            (fsharp.Contains "    let jobs (server: Server<'Context>) : JobEntry<'Context> list = ["
+             && fsharp.Contains "        JobEntry.ofBinding Methods.export server.export")
 
         expect "the stream's entry" (fsharp.Contains "        StreamEntry.ofBinding Methods.watch server.watch")
 

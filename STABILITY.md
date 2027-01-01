@@ -10,8 +10,10 @@ The public surface of `Fuaran.RPC` is every public type and module of the packag
 `Category`, `CallError` (the type and the module), `Envelope`, `Negotiation`, `Author`, `DocumentFault`,
 `ContractDocument` (the type and the module), `MethodDescriptor` (the type and the module), `Arguments`, `Request`,
 `Reply`, and the binding seam: `ResultBinding`, `MethodBinding`, `Call`, `ReadCall`, `DispatchEntry` and
-`MethodRegistration` (each the type and the module); and, for the binary profile, `CborItem`, `Cbor`, `Utf8`, `Encoding` (the type and the module) and
-`BinaryCodec` (the type and the module).
+`MethodRegistration` (each the type and the module); for the binary profile, `CborItem`, `Cbor`, `Utf8`, `Encoding`
+(the type and the module) and `BinaryCodec` (the type and the module); and, for the further profiles, `BatchCall`,
+`CallReply`, `Batch`, `Frame`, `FrameReader`, `Stream`, `JobState`, `Job`, `ReadStream`, `StreamEntry` (the type and the
+module), `ReadJob` and `JobEntry` (the type and the module).
 
 The public surface of `Fuaran.RPC.Generator` is what a build depends on: the command line of `fuaran-rpc`, its exit
 codes, the names of the refusals, the names of the files it writes, and every name in those files that code written
@@ -21,8 +23,9 @@ takes a new version of the tool.
 
 The public surface of `Fuaran.RPC.Client` is the records `Client` and `BatchItem`, the type `StreamStop` and the module
 `Client`. The public surface of `Fuaran.RPC.Server` is the records
-`ServerRequest`, `ServerReply`, `BinaryServerReply`, `Admission` and `ServerHost`, the union `RegistrationFault`, the
-type `ServerTable` (whose representation is private), and the module `Server`. What either
+`ServerRequest`, `ServerReply`, `BinaryServerReply`, `Admission`, `ServerHost` and `StreamingReply`, the unions
+`RegistrationFault` and `ServerAnswer`, the types `ServerTable` (whose representation is private) and `JobStore`, and
+the module `Server`. What either
 sends or answers on the wire is surface too, under the rule for readers and writers below.
 
 The public surface of `Fuaran.RPC.MVU` is the type `Session` (whose representation is private) and the modules
@@ -42,20 +45,23 @@ the type `PlanStore` (whose representation is internal) and the abbreviation `Rp
 surface too: stored policy documents and signed approval grants bind to them.
 
 - **A new case of a closed union** (`CallError`, `RefusalReason`, `DecodeSubject`, `Category`, `Author`,
-  `DocumentFault`, `ResultBinding`, `CborItem`, `Encoding`, `RegistrationFault`, `PerformerReport`, `AnswerTrust`,
+  `DocumentFault`, `ResultBinding`, `CborItem`, `Encoding`, `Frame`, `JobState`, `RegistrationFault`, `ServerAnswer`,
+  `PerformerReport`, `AnswerTrust`,
   `CompensationValue`, `ValueExpr`, `PlanStep`, `PlanAction`, `ProjectionFault`, `PlanValidationFault`,
   `PlanUndoPosture`, `PlanGateVerdict`, `PlanRefusal`, `StepFailure`, `PlanOutcome`) breaks every exhaustive match over
   it, and **a new field of a record** (`ContractDocument`, `MethodDescriptor`, `MethodBinding`, `Call`, `ReadCall`,
-  `DispatchEntry`, `MethodRegistration`, `BinaryCodec`, `Client`, `BatchItem`,
-  `ServerRequest`, `ServerReply`, `BinaryServerReply`, `Admission`, `ServerHost`, `BatchElement`, `BatchSender`,
-  `PerformerOptions`, `CompensationSpec`, `MethodAnnotation`, `ProjectionConfig`, `RpcInvocation`, `RpcPlan`,
-  `MethodEntry`, `RpcEffect`, `RpcOp`, `PlanNode`, `ContractVocabulary`, `PlanFootprint`, `PlanBudget`,
+  `DispatchEntry`, `MethodRegistration`, `BinaryCodec`, `BatchCall`, `Job`, `ReadStream`, `StreamEntry`, `ReadJob`,
+  `JobEntry`, `Client`, `BatchItem`,
+  `ServerRequest`, `ServerReply`, `BinaryServerReply`, `Admission`, `ServerHost`, `StreamingReply`, `BatchElement`,
+  `BatchSender`, `PerformerOptions`, `CompensationSpec`, `MethodAnnotation`, `ProjectionConfig`, `RpcInvocation`,
+  `RpcPlan`, `MethodEntry`, `RpcEffect`, `RpcOp`, `PlanNode`, `ContractVocabulary`, `PlanFootprint`, `PlanBudget`,
   `GrantVerifierContext`, `PlanExecutionContext`, `CompensationReceipt`, `SettledPlan`, `FaultedPlan`) breaks every
   construction of it. Both are breaking, though both are additions, and move the minor version while this repository
   is on 0.x. A new field of a seam record also breaks every file an earlier generator wrote, so it is taken together
   with the generator that writes it.
-- **A generated name that is renamed or removed, a refusal that is renamed, or an exit code that changes meaning** is
-  breaking for the generator. A new file, a new member beside the existing ones, or a new refusal is additive.
+- **A generated name that is renamed or removed, a generated member whose signature changes, a refusal that is renamed,
+  or an exit code that changes meaning** is breaking for the generator. A new file, a new member beside the existing
+  ones, or a new refusal is additive.
 - **A change to what a reader accepts or refuses, or to the text a writer writes,** changes the wire: breaking, and
   recorded in `DECISIONS.md` beside the specification version it follows. For the server core that includes the
   order of its checks and the status it answers each with; for the client, when it sends a call again.
@@ -70,9 +76,32 @@ than the slot already holds advances it.
 
 ## 0.4.0
 
-Draft (untagged, unreleased). Opens the 0.4.0 draft slot for all six packages; no existing public name and no
-corpus-pinned wire code or path moves in the corrections below (patch-class fixes carried in the draft slot).
+Draft (untagged, unreleased), all six packages. Breaking on 0.x: `Fuaran.RPC` adds the `ReadJob` and `JobEntry` binding
+seam, `Fuaran.RPC.Generator` changes the generated F# server member signature and `<Contract>.jobs` type for methods of
+shape `job`, and `Fuaran.RPC.Server` changes `JobStore.Start`, `Server.registerProfiles`, and `RegistrationFault` while
+making `JobStore` thread-safe and cleaning up disconnected or forgotten `$watch` waiters (DECISIONS D60). No
+specification pin or corpus-pinned wire text moves.
 
+- **`Fuaran.RPC` — `ReadJob`, `JobEntry`, and `JobEntry.ofBinding`** (`fuaran-core#818`, DECISIONS D60). Additive in
+  `Fuaran.RPC` (`Profiles.fs`): the binding seam for a method of shape `job`, handing the host's implementation a
+  progress reporter `(float -> unit)` beside `ReadStream` and `StreamEntry`.
+- **`Fuaran.RPC.Generator` — generated `job` server member signature and `<Contract>.jobs`** (`fuaran-core#818`,
+  DECISIONS D60). Breaking: in `Contract.fs`, each method of shape `job` on `<Contract>.Server<'Context>` changes from
+  `'Context -> 'Arguments -> Async<Result<'Result, CallError>>` to
+  `'Context -> 'Arguments -> (float -> unit) -> Async<Result<'Result, CallError>>`, and `<Contract>.jobs` changes from
+  `DispatchEntry<'Context> list` to `JobEntry<'Context> list` (built with `JobEntry.ofBinding`); the committed golden
+  `tests/goldens/inventory/Contract.fs` is regenerated. Generated client proxies (`Calls`), `Effects.fs`, and
+  TypeScript outputs are unchanged.
+- **`Fuaran.RPC.Server` — per-job progress reporter, `Server.registerProfiles`, and multi-threaded `JobStore` safety**
+  (`fuaran-core#818`, DECISIONS D60). Breaking: `JobStore.Start` now takes
+  `work: (float -> unit) -> Async<Result<string option, CallError>>` and hands each job's work a store-built reporter
+  bound to that job alone; `Server.registerProfiles` now takes
+  `(entries: DispatchEntry<'Context> list) (jobs: JobEntry<'Context> list) (streams: StreamEntry<'Context> list)`;
+  `RegistrationFault` gains `NotAJob of methodName: string`; and `Server.tryJob` is added beside `tryEntry` and
+  `tryStream`. `JobStore` and `HeldJob` are now synchronised for concurrent threads (`Operators.lock`, zero cost under
+  Fable), `HeldJob.After` removes cancelled `$watch` waiters via `Async.CancellationToken` and disposes its
+  registration on wakeup, `JobStore.Forget` wakes active watches cleanly (ending non-terminal watched jobs with a
+  `notFound` `error` frame), and watcher continuations resume strictly outside locks.
 - **`Fuaran.RPC` — `Cbor.write` returns a `Uint8Array` under Fable** (`fuaran-core#817`). `Cbor.write` now allocates
   its returned `byte[]` via `Array.init` rather than `ResizeArray<byte>.ToArray()`, so under Fable every binary
   request body (`Client.sendBinary`), binary reply body (`Server.serveBinary`), and `BinaryCodec` output is a
@@ -85,6 +114,14 @@ corpus-pinned wire code or path moves in the corrections below (patch-class fixe
   writes `entries` through the same `listed` helper as `jobs` and `streams`, emitting `let entries (_: Server<'Context>) : DispatchEntry<'Context> list = []`
   when a contract has no method of shape `call` instead of a multi-line `[` / `]` that fails with `FS0058`. Contracts
   that declare at least one `call` method are unchanged byte for byte.
+
+**Migration.** Regenerate committed generated files with `fuaran-rpc generate`. On a server that implements a contract
+declaring a `job` method, add the `(float -> unit)` progress reporter parameter to each `job` field of
+`<Contract>.Server<'Context>` (calling it with values in `[0.0, 1.0]` to report progress, or ignoring it with `_`),
+pass `<Contract>.jobs server` as the second argument to
+`Server.registerProfiles (entries server) (jobs server) (streams server)` instead of concatenating it onto `entries`,
+update any direct `JobStore.Start` caller to take `(float -> unit)`, and add `RegistrationFault.NotAJob` to exhaustive
+matches over `RegistrationFault`.
 
 ## 0.3.0
 

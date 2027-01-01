@@ -349,6 +349,45 @@ let contractCases (document: ContractDocument) : Case list =
             match Reply.read put "null" with
             | Ok v -> expect $"read {v}" false
             | Error _ -> ()
+
+        case "JobEntry.ofBinding passes the progress reporter, decodes arguments and refuses an unwritable result"
+        <| fun expect ->
+            let export = methodOf "Catalogue" "export"
+
+            let binding: MethodBinding<unit, string> = {
+                Method = export
+                EncodeArguments = fun () -> JObj []
+                DecodeArguments = fun _ -> Ok()
+                Result =
+                    ResultBinding.Value(
+                        JStr,
+                        function
+                        | JStr s -> Ok s
+                        | other -> Error(DecodeError.make DecodeCode.WrongKind "a string" (sprintf "%A" other))
+                    )
+            }
+
+            let entry =
+                JobEntry.ofBinding binding (fun (replyText: string) () report -> async {
+                    report 0.3
+                    report 0.8
+                    return Ok replyText
+                })
+
+            match entry.Read "not json" with
+            | Error(CallError.Decode(DecodeSubject.Arguments, _)) -> ()
+            | other -> expect (sprintf "expected Decode Arguments, got %A" other) false
+
+            match entry.Read "{}" with
+            | Error e -> expect (sprintf "valid arguments refused: %A" e) false
+            | Ok job ->
+                let progress = ResizeArray<float>()
+                equal expect "canonical result" (Ok(Some "\"done\"")) (now (job.Run "done" progress.Add))
+                equal expect "reported progress" [ 0.3; 0.8 ] (List.ofSeq progress)
+
+                match now (job.Run (string (char 0xD800)) ignore) with
+                | Error(CallError.Rejected(Category.System, _)) -> ()
+                | other -> expect (sprintf "expected System rejection on unwritable result, got %A" other) false
     ]
 
 /// The contract cases over the corpus's fixture contract; without the corpus, one case that fails and says why.

@@ -43,7 +43,7 @@ Apache-2.0. See `LICENSE` and `NOTICE`.
   replies, and answers each call's outcome; `Stream` writes and reads the frames of an `application/json-seq` body
   (`Frame`: an item, `end`, or `error`), a piece at a time as it arrives; `Job` reads and writes the job document
   (`Job`, `JobState`: queued, running with its progress, succeeded with its result, or failed) and the handle a watch
-  names. `StreamEntry` is what a server's table holds for a method of shape `stream`.
+  names. `StreamEntry` and `JobEntry` are what a server's table holds for methods of shape `stream` and `job`.
 
 ```fsharp
 open Fuaran.RPC
@@ -162,12 +162,22 @@ ran, answered in one. Every failure is the error envelope in JSON. `Server.serve
 answers such a request with status 415 before it runs anything, as it did before the profile existed.
 
 `Server.serveProfiles` answers the three further profiles beside the core one, from a table that
-`Server.registerProfiles` builds from call and job entries and stream entries: a batch is answered call by call, in
-order, as `Server.serve` answers each; a stream's frames are written as the host's function hands its results over;
-a job is started under a `JobStore` the host supplies with a source of handles and a scheduler, and answered 202 with
-its handle, and `$watch` streams its state. The store keeps a job's owner, and a watch by another principal is
-answered `rejected`, category `notFound`, as one of a handle the store does not hold. The host's admission is handed each call's idempotency key; whether to keep keys is
-the host's to decide. `Server.serve` and `Server.register` are unchanged.
+`Server.registerProfiles` builds from call entries, job entries and stream entries: a batch is answered call by call,
+in order, as `Server.serve` answers each; a stream's frames are written as the host's function hands its results over;
+a job is started under a `JobStore` the host supplies with a source of handles and a scheduler, handed a progress
+reporter `(float -> unit)` built for that job alone (with `JobStore.Progress` and `JobStore.Complete` for work that runs
+out of process), and answered 202 with its handle, and `$watch` streams its state. Cancelling a watch's workflow
+removes its waiter at once while the job runs on, and `JobStore.Forget` drops the handle and wakes any active watch
+(ending a watched non-terminal job with an `error` frame, `notFound`). The store keeps a job's owner, and a watch by
+another principal is answered `rejected`, category `notFound`, as one of a handle the store does not hold. The host's
+admission is handed each call's idempotency key; whether to keep keys is the host's to decide. `Server.serve` and
+`Server.register` are unchanged.
+
+`ServerTable`, `Server.serve`, `Server.serveBinary`, `Server.serveProfiles` and `JobStore` are safe to call from any
+number of threads (and pay no lock cost under single-threaded Fable): `JobStore` runs `mint` under its lock, and runs
+`schedule`, the job's work and woken watch continuations outside every lock. A host's `mint` must therefore not block
+waiting on another thread to enter the store, and `ServerHost.Admit` and the methods' handlers must synchronise any
+shared host state of their own.
 
 Both packages run on .NET and under Fable.
 
@@ -232,8 +242,11 @@ let interpreter: Interpreter<Msg, Effect, Resource> = {
   (`<Contract>Watch`) is a resource keyed by it. Stopping a watch never cancels the job, and a session restored from
   the model watches the job again by its handle. Both read through the transport of the client the performer is built
   with.
-- **Threads.** The performer is not synchronised. A host with one thread, such as a browser, needs nothing; a host
-  with several sets `Enter` so that a sender's answer runs under the lock that guards its runtime.
+- **Threads.** The performer is not synchronised: a host with one thread, such as a browser, needs nothing, and a host
+  with several sets `Enter` so that a sender's answer runs under the lock that guards its runtime. On the server,
+  `ServerTable` and `JobStore` synchronise their own state across threads (`mint` runs under `JobStore`'s lock;
+  `schedule`, the work and woken watches run outside it), while shared host state reached from `Admit` or a method's
+  handler stays the host's to guard.
 
 It runs on .NET and under Fable.
 

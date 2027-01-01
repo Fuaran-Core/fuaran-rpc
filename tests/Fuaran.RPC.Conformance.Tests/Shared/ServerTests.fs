@@ -52,7 +52,70 @@ let private noAuthority (d: MethodDescriptor) : MethodDescriptor = {
         Method = { d.Method with Authority = [] }
 }
 
-let cases: Case list = [
+#if FABLE_COMPILER
+let private awaitSettled (read: unit -> 'T option) : 'T =
+    match read () with
+    | Some value -> value
+    | None -> failwith "continuation did not settle under Fable"
+
+let private assertCancelledWatchReclaimed
+    (_expect: string -> bool -> unit)
+    (_jobs: JobStore<Principal>)
+    (_profiles: ServerTable<string>)
+    (_watchReq: ServerRequest)
+    : unit =
+    ()
+#else
+let private awaitSettled (read: unit -> 'T option) : 'T =
+    let sw = System.Diagnostics.Stopwatch.StartNew()
+    let mutable found = read ()
+
+    while found.IsNone && sw.ElapsedMilliseconds < 2000L do
+        System.Threading.Thread.Sleep 1
+        found <- read ()
+
+    match found with
+    | Some value -> value
+    | None -> failwith "continuation did not settle within 2s"
+
+[<System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)>]
+let private startAndCancelWatch (reply: StreamingReply) : System.WeakReference =
+    let sentinel = obj ()
+    use cts = new System.Threading.CancellationTokenSource()
+    let cancelled = ref false
+
+    Async.StartWithContinuations(
+        reply.Body(fun _ -> async {
+            System.GC.KeepAlive sentinel
+            return true
+        }),
+        (fun () -> System.GC.KeepAlive sentinel),
+        (fun _ -> System.GC.KeepAlive sentinel),
+        (fun _ -> cancelled.Value <- true),
+        cts.Token
+    )
+
+    cts.Cancel()
+    awaitSettled (fun () -> if cancelled.Value then Some() else None)
+    System.WeakReference sentinel
+
+let private assertCancelledWatchReclaimed
+    (expect: string -> bool -> unit)
+    (jobs: JobStore<Principal>)
+    (profiles: ServerTable<string>)
+    (watchReq: ServerRequest)
+    : unit =
+    match now (Server.serveProfiles host jobs profiles clerk watchReq) with
+    | ServerAnswer.Streaming secondReply ->
+        let weakRef = startAndCancelWatch secondReply
+        System.GC.Collect()
+        System.GC.WaitForPendingFinalizers()
+        System.GC.Collect()
+        equal expect "cancelled watch continuation is reclaimed while job stays parked" false weakRef.IsAlive
+    | ServerAnswer.Reply r -> expect $"expected second streaming watch, got {r.Status}" false
+#endif
+
+let private sharedCases: Case list = [
     case "registration refuses a method that declares no authority, and registers nothing"
     <| fun expect ->
         let entries =
@@ -291,6 +354,7 @@ let cases: Case list = [
             seen.Value
 
         equal expect "the status" 403 reply.Status
+
         equal expect "the envelope" (Ok(CallError.Rejected(Category.Auth, "reader lacks stock.write"))) (envelope reply)
 
     case "a call that ran is answered as section 5.4 says, and an error as section 6.8 says"
@@ -362,4 +426,553 @@ let cases: Case list = [
             "an envelope with no canonical text"
             (Ok(CallError.Rejected(Category.System, "")))
             (envelope unwritable)
+
+    case "registerProfiles checks call, job and stream shapes, authorities and duplicates across all three"
+    <| fun expect ->
+        let badCall: DispatchEntry<string> = {
+            Method = Inventory.Methods.export.Method
+            Read = fun _ -> Error CallError.Cancelled
+        }
+
+        let badJob: JobEntry<string> = {
+            Method = Inventory.Methods.get.Method
+            Read = fun _ -> Error CallError.Cancelled
+        }
+
+        let badStream: StreamEntry<string> = {
+            Method = Inventory.Methods.get.Method
+            Read = fun _ -> Error CallError.Cancelled
+        }
+
+        let unauthJob: JobEntry<string> = {
+            Method = noAuthority Inventory.Methods.export.Method
+            Read = fun _ -> Error CallError.Cancelled
+        }
+
+        let exportJob = Inventory.jobs implementation |> List.exactlyOne
+        let watchStream = Inventory.streams implementation |> List.exactlyOne
+
+        match
+            Server.registerProfiles [ badCall ] [ badJob; unauthJob; exportJob; exportJob ] [
+                badStream
+                watchStream
+                watchStream
+            ]
+        with
+        | Error faults ->
+            equal
+                expect
+                "registerProfiles faults in order"
+                [
+                    RegistrationFault.NotACall "Inventory.export"
+                    RegistrationFault.NotAJob "Inventory.get"
+                    RegistrationFault.NoAuthority "Inventory.export"
+                    RegistrationFault.Duplicate "Inventory.export"
+                    RegistrationFault.NotAStream "Inventory.get"
+                    RegistrationFault.Duplicate "Inventory.watch"
+                ]
+                faults
+        | Ok _ -> expect "registerProfiles admitted invalid entries" false
+
+        match
+            Server.registerProfiles
+                (Inventory.entries implementation)
+                (Inventory.jobs implementation)
+                (Inventory.streams implementation)
+        with
+        | Error faults -> expect (sprintf "valid entries failed: %A" faults) false
+        | Ok profiles ->
+            expect "tryJob resolves registered job" (Option.isSome (Server.tryJob profiles "Inventory/export"))
+            expect "tryEntry does not hold a job" (Option.isNone (Server.tryEntry profiles "Inventory/export"))
+
+            expect "tryStream resolves registered stream" (Option.isSome (Server.tryStream profiles "Inventory/watch"))
+
+    case "two overlapping jobs report their own progress with no handle remembered outside"
+    <| fun expect ->
+        let d = Inventory.Methods.export.Method
+        let next = ref 0
+        let scheduled = ResizeArray<unit -> unit>()
+
+        let jobs =
+            JobStore<Principal>(
+                (fun () ->
+                    next.Value <- next.Value + 1
+                    $"job-{next.Value}"),
+                scheduled.Add
+            )
+
+        let control1 = ref ((ignore: float -> unit), (ignore: unit -> unit))
+        let control2 = ref ((ignore: float -> unit), (ignore: unit -> unit))
+
+        let work (slot: ((float -> unit) * (unit -> unit)) ref) (report: float -> unit) =
+            Async.FromContinuations(fun (resume, _, _) ->
+                slot.Value <- (report, fun () -> resume (Ok(Some "\"AQID\""))))
+
+        match jobs.Start(clerk, d, work control1), jobs.Start(clerk, d, work control2) with
+        | Ok j1, Ok j2 ->
+            scheduled.[0] ()
+            scheduled.[1] ()
+
+            let report1, finish1 = control1.Value
+            let report2, finish2 = control2.Value
+
+            // Out-of-range progress values are ignored.
+            report1 -0.1
+            report1 1.1
+            report1 System.Double.NaN
+
+            equal
+                expect
+                "out-of-range progress ignored"
+                (Some(JobState.Running None))
+                (jobs.Find(clerk, j1.Handle) |> Option.map _.State)
+
+            report1 0.25
+            report2 0.75
+
+            equal
+                expect
+                "first job keeps its own progress"
+                (Some(JobState.Running(Some 0.25)))
+                (jobs.Find(clerk, j1.Handle) |> Option.map _.State)
+
+            equal
+                expect
+                "second job keeps its own progress"
+                (Some(JobState.Running(Some 0.75)))
+                (jobs.Find(clerk, j2.Handle) |> Option.map _.State)
+
+            report1 0.5
+            finish1 ()
+
+            let settledFirst =
+                awaitSettled (fun () ->
+                    match jobs.Find(clerk, j1.Handle) with
+                    | Some({ State = JobState.Succeeded _ } as j) -> Some j.State
+                    | _ -> None)
+
+            // Reporting progress after completion leaves terminal state untouched.
+            report1 0.9
+
+            equal
+                expect
+                "completed job ignores late progress"
+                (Some(JobState.Succeeded(Some "\"AQID\"")))
+                (Some settledFirst)
+
+            equal
+                expect
+                "completed job still holds terminal state after late progress"
+                (Some(JobState.Succeeded(Some "\"AQID\"")))
+                (jobs.Find(clerk, j1.Handle) |> Option.map _.State)
+
+            equal
+                expect
+                "second job unaffected by first completing"
+                (Some(JobState.Running(Some 0.75)))
+                (jobs.Find(clerk, j2.Handle) |> Option.map _.State)
+
+            finish2 ()
+        | other -> expect (sprintf "jobs did not start: %A" other) false
+
+    case "cancelling an in-flight watch removes its waiter while the job remains parked"
+    <| fun expect ->
+        let d = Inventory.Methods.export.Method
+        let jobs = JobStore<Principal>((fun () -> "job-cancel-1"), ignore)
+
+        let entry: JobEntry<string> = {
+            Method = d
+            Read =
+                fun _ ->
+                    Ok {
+                        Arguments = []
+                        Run = fun _ _ -> Async.FromContinuations(fun _ -> ())
+                    }
+        }
+
+        let profiles =
+            match Server.registerProfiles [] [ entry ] [] with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let _ =
+            now (Server.serveProfiles host jobs profiles clerk (request "Inventory/export" "{}"))
+
+        let watchReq: ServerRequest = {
+            Method = "POST"
+            Route = Job.WatchRoute
+            Headers = [ "Content-Type", "application/json"; "Accept", Stream.MediaType ]
+            Body = Hash.utf8Bytes """{"handle":"job-cancel-1"}"""
+        }
+
+        match now (Server.serveProfiles host jobs profiles clerk watchReq) with
+        | ServerAnswer.Streaming reply ->
+            use cts = new System.Threading.CancellationTokenSource()
+            let cancelled = ref false
+            let framesWritten = ref 0
+
+            Async.StartWithContinuations(
+                reply.Body(fun _ -> async {
+                    framesWritten.Value <- framesWritten.Value + 1
+                    return true
+                }),
+                ignore,
+                ignore,
+                (fun _ -> cancelled.Value <- true),
+                cts.Token
+            )
+
+            equal expect "initial queued frame written" 1 framesWritten.Value
+            cts.Cancel()
+            awaitSettled (fun () -> if cancelled.Value then Some() else None)
+            equal expect "watch cancelled promptly while job remains parked" true cancelled.Value
+
+            equal
+                expect
+                "job remains parked in queued"
+                (Some JobState.Queued)
+                (jobs.Find(clerk, "job-cancel-1") |> Option.map _.State)
+
+            assertCancelledWatchReclaimed expect jobs profiles watchReq
+
+            jobs.Complete("job-cancel-1", Ok(Some "\"AQID\""))
+            equal expect "cancelled watch receives no further frame when job completes" 1 framesWritten.Value
+        | ServerAnswer.Reply r -> expect $"expected streaming watch, got {r.Status}" false
+
+    case "forgetting a job wakes an active watch cleanly instead of hanging it"
+    <| fun expect ->
+        let d = Inventory.Methods.export.Method
+        let jobs = JobStore<Principal>((fun () -> "job-forget-1"), ignore)
+
+        let entry: JobEntry<string> = {
+            Method = d
+            Read =
+                fun _ ->
+                    Ok {
+                        Arguments = []
+                        Run = fun _ _ -> Async.FromContinuations(fun _ -> ())
+                    }
+        }
+
+        let profiles =
+            match Server.registerProfiles [] [ entry ] [] with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let _ =
+            now (Server.serveProfiles host jobs profiles clerk (request "Inventory/export" "{}"))
+
+        let watchReq: ServerRequest = {
+            Method = "POST"
+            Route = Job.WatchRoute
+            Headers = [ "Content-Type", "application/json"; "Accept", Stream.MediaType ]
+            Body = Hash.utf8Bytes """{"handle":"job-forget-1"}"""
+        }
+
+        match now (Server.serveProfiles host jobs profiles clerk watchReq) with
+        | ServerAnswer.Streaming reply ->
+            let finished = ref false
+            let chunks = ResizeArray<byte[]>()
+
+            Async.StartWithContinuations(
+                reply.Body(fun bytes -> async {
+                    chunks.Add bytes
+                    return true
+                }),
+                (fun () -> finished.Value <- true),
+                ignore,
+                ignore
+            )
+
+            equal expect "watch is parked waiting after first state" false finished.Value
+            jobs.Forget "job-forget-1"
+            awaitSettled (fun () -> if finished.Value then Some() else None)
+            equal expect "watch woke and ended when job was forgotten" true finished.Value
+            equal expect "forgotten handle is no longer found" None (jobs.Find(clerk, "job-forget-1"))
+
+            let frames = Stream.read (Job.ofJson d) (Array.concat chunks)
+
+            equal
+                expect
+                "watch frames end with a NotFound error frame"
+                (Ok [
+                    Frame.Item {
+                        Handle = "job-forget-1"
+                        State = JobState.Queued
+                    }
+                    Frame.Failed(CallError.Rejected(Category.NotFound, "no job is held under this handle"))
+                ])
+                frames
+        | ServerAnswer.Reply r -> expect $"expected streaming watch, got {r.Status}" false
 ]
+
+#if FABLE_COMPILER
+let private threadedCases: Case list = []
+#else
+let private threadedCases: Case list = [
+    case "woken watch continuations run outside JobStore and HeldJob locks"
+    <| fun expect ->
+        let d = Inventory.Methods.export.Method
+        let beginWork = ref ignore
+
+        let jobs =
+            JobStore<Principal>((fun () -> "job-lockfree-1"), (fun s -> beginWork.Value <- s))
+
+        let entry: JobEntry<string> = {
+            Method = d
+            Read =
+                fun _ ->
+                    Ok {
+                        Arguments = []
+                        Run = fun _ _ -> Async.FromContinuations(fun _ -> ())
+                    }
+        }
+
+        let profiles =
+            match Server.registerProfiles [] [ entry ] [] with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let _ =
+            now (Server.serveProfiles host jobs profiles clerk (request "Inventory/export" "{}"))
+
+        let watchReq: ServerRequest = {
+            Method = "POST"
+            Route = Job.WatchRoute
+            Headers = [ "Content-Type", "application/json"; "Accept", Stream.MediaType ]
+            Body = Hash.utf8Bytes """{"handle":"job-lockfree-1"}"""
+        }
+
+        match now (Server.serveProfiles host jobs profiles clerk watchReq) with
+        | ServerAnswer.Streaming reply ->
+            let reenteredFromOtherThread = ref 0
+            let finished = ref false
+
+            Async.StartWithContinuations(
+                reply.Body(fun _ -> async {
+                    // When woken by Move, Progress or Forget, block on a second thread calling back into JobStore: any
+                    // lock still held during resume would deadlock here.
+                    let probe =
+                        System.Threading.Tasks.Task.Run(fun () ->
+                            let _ = jobs.Find(clerk, "job-lockfree-1")
+                            System.Threading.Interlocked.Increment reenteredFromOtherThread |> ignore)
+
+                    let ok = probe.Wait(System.TimeSpan.FromSeconds 2.0)
+                    expect "second thread entered JobStore while watcher continuation ran" ok
+                    return true
+                }),
+                (fun () -> finished.Value <- true),
+                ignore,
+                ignore
+            )
+
+            awaitSettled (fun () -> if reenteredFromOtherThread.Value >= 1 then Some() else None)
+            beginWork.Value()
+            awaitSettled (fun () -> if reenteredFromOtherThread.Value >= 2 then Some() else None)
+            jobs.Progress("job-lockfree-1", 0.5)
+            awaitSettled (fun () -> if reenteredFromOtherThread.Value >= 3 then Some() else None)
+            jobs.Forget "job-lockfree-1"
+            awaitSettled (fun () -> if finished.Value then Some() else None)
+
+            expect "callback ran on initial, running, progress and forget frames" (reenteredFromOtherThread.Value >= 4)
+        | ServerAnswer.Reply r -> expect $"expected streaming watch, got {r.Status}" false
+
+    case "watch and work on two threads lose no terminal state and keep states in order"
+    <| fun expect ->
+        let d = Inventory.Methods.export.Method
+        let mutable lostOrHung = 0
+
+        let rankOf (s: JobState<string option>) : int =
+            match s with
+            | JobState.Queued -> 0
+            | JobState.Running None -> 1
+            | JobState.Running(Some p) when p < 0.5 -> 2
+            | JobState.Running(Some _) -> 3
+            | JobState.Succeeded _ -> 4
+            | JobState.Failed _ -> 4
+
+        for i in 1..500 do
+            if lostOrHung = 0 then
+                let handle = $"job-race-{i}"
+                let beginWork = ref ignore
+                let jobs = JobStore<Principal>((fun () -> handle), (fun s -> beginWork.Value <- s))
+
+                let entry: JobEntry<string> = {
+                    Method = d
+                    Read =
+                        fun _ ->
+                            Ok {
+                                Arguments = []
+                                Run =
+                                    fun _ report -> async {
+                                        System.Threading.Thread.SpinWait 100
+                                        report 0.25
+                                        System.Threading.Thread.SpinWait 100
+                                        report 0.75
+                                        System.Threading.Thread.SpinWait 100
+                                        return Ok(Some "\"AQID\"")
+                                    }
+                            }
+                }
+
+                let profiles =
+                    match Server.registerProfiles [] [ entry ] [] with
+                    | Ok t -> t
+                    | Error e -> failwithf "%A" e
+
+                let _ =
+                    now (Server.serveProfiles host jobs profiles clerk (request "Inventory/export" "{}"))
+
+                let watchReq: ServerRequest = {
+                    Method = "POST"
+                    Route = Job.WatchRoute
+                    Headers = [ "Content-Type", "application/json"; "Accept", Stream.MediaType ]
+                    Body = Hash.utf8Bytes $"""{{"handle":"{handle}"}}"""
+                }
+
+                match now (Server.serveProfiles host jobs profiles clerk watchReq) with
+                | ServerAnswer.Streaming reply ->
+                    use gate = new System.Threading.ManualResetEventSlim(false)
+                    let chunks = ResizeArray<byte[]>()
+
+                    let watcher =
+                        System.Threading.Tasks.Task.Run(fun () ->
+                            gate.Wait()
+
+                            Async.RunSynchronously(
+                                reply.Body(fun bytes -> async {
+                                    chunks.Add bytes
+                                    System.Threading.Thread.SpinWait 150
+                                    return true
+                                })
+                            ))
+
+                    let worker =
+                        System.Threading.Tasks.Task.Run(fun () ->
+                            gate.Wait()
+                            beginWork.Value())
+
+                    gate.Set()
+
+                    let completed =
+                        System.Threading.Tasks.Task.WaitAll([| watcher; worker |], System.TimeSpan.FromSeconds 3.0)
+
+                    if not completed then
+                        lostOrHung <- i
+                    else
+                        match Stream.read (Job.ofJson d) (Array.concat chunks) with
+                        | Error e ->
+                            expect $"run {i}: invalid watch stream: {e}" false
+                            lostOrHung <- i
+                        | Ok frames ->
+                            let states =
+                                frames
+                                |> List.choose (fun f ->
+                                    match f with
+                                    | Frame.Item j -> Some j.State
+                                    | _ -> None)
+
+                            let ranks = states |> List.map rankOf
+                            let monotonic = (ranks, List.sort ranks) ||> (=)
+                            let uniqueRanks = (ranks |> List.distinct |> List.length) = ranks.Length
+                            let endsSucceeded = List.tryLast states = Some(JobState.Succeeded(Some "\"AQID\""))
+                            let endsFrame = List.tryLast frames = Some Frame.End
+
+                            if not (monotonic && uniqueRanks && endsSucceeded && endsFrame) then
+                                expect (sprintf "run %d: unexpected watch frames %A" i frames) false
+
+                                lostOrHung <- i
+                | ServerAnswer.Reply r -> failwithf "unexpected reply %d" r.Status
+
+        equal expect "every two-thread watch saw ordered states and ended at the terminal frame" 0 lostOrHung
+
+    case "concurrent Start, Forget and Held across threads are safe"
+    <| fun expect ->
+        let d = Inventory.Methods.export.Method
+        let next = ref 0
+
+        let jobs =
+            JobStore<Principal>(
+                (fun () ->
+                    next.Value <- next.Value + 1
+                    $"job-mt-{next.Value}"),
+                ignore
+            )
+
+        let entry: JobEntry<string> = {
+            Method = d
+            Read =
+                fun _ ->
+                    Ok {
+                        Arguments = []
+                        Run = fun _ _ -> Async.FromContinuations(fun _ -> ())
+                    }
+        }
+
+        let profiles =
+            match Server.registerProfiles [] [ entry ] [] with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let kept = System.Collections.Concurrent.ConcurrentBag<string>()
+        let forgotten = System.Collections.Concurrent.ConcurrentBag<string>()
+        use gate = new System.Threading.ManualResetEventSlim(false)
+
+        let writer =
+            System.Threading.Tasks.Task.Run(fun () ->
+                gate.Wait()
+
+                for i in 1..2000 do
+                    match jobs.Start(clerk, d, fun _ -> async { return Ok(Some "\"AQID\"") }) with
+                    | Ok job ->
+                        if i % 2 = 0 then
+                            jobs.Forget job.Handle
+                            forgotten.Add job.Handle
+                        else
+                            kept.Add job.Handle
+                    | Error e -> failwith e)
+
+        let watcherAndWriter =
+            System.Threading.Tasks.Task.Run(fun () ->
+                gate.Wait()
+
+                for i in 1..2000 do
+                    let probeHandle = $"job-mt-{i}"
+                    let _ = jobs.Find(clerk, probeHandle)
+
+                    let watchReq: ServerRequest = {
+                        Method = "POST"
+                        Route = Job.WatchRoute
+                        Headers = [ "Content-Type", "application/json"; "Accept", Stream.MediaType ]
+                        Body = Hash.utf8Bytes $"""{{"handle":"{probeHandle}"}}"""
+                    }
+
+                    let _ = now (Server.serveProfiles host jobs profiles clerk watchReq)
+
+                    match jobs.Start(clerk, d, fun _ -> async { return Ok(Some "\"AQID\"") }) with
+                    | Ok job ->
+                        if i % 3 = 0 then
+                            jobs.Forget job.Handle
+                            forgotten.Add job.Handle
+                        else
+                            kept.Add job.Handle
+                    | Error e -> failwith e)
+
+        gate.Set()
+
+        let done' =
+            System.Threading.Tasks.Task.WaitAll([| writer; watcherAndWriter |], System.TimeSpan.FromSeconds 15.0)
+
+        equal expect "concurrent Start, Forget and Held finished in time" true done'
+        writer.GetAwaiter().GetResult()
+        watcherAndWriter.GetAwaiter().GetResult()
+
+        for h in kept do
+            expect $"retained handle {h} is present" (Option.isSome (jobs.Find(clerk, h)))
+
+        for h in forgotten do
+            expect $"forgotten handle {h} is absent" (Option.isNone (jobs.Find(clerk, h)))
+]
+#endif
+
+let cases: Case list = sharedCases @ threadedCases

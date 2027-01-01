@@ -40,7 +40,11 @@ let private server: Inventory.Server<string> = {
                     Error(CallError.Rejected(Category.NotFound, "no such stock line"))
         }
     put = fun _ _ -> async { return Ok() }
-    export = fun _ () -> async { return Ok [| 1uy; 2uy; 3uy |] }
+    export =
+        fun _ () report -> async {
+            report 0.5
+            return Ok [| 1uy; 2uy; 3uy |]
+        }
     watch =
         fun _ _ deliver -> async {
             let! _ = deliver line
@@ -478,6 +482,23 @@ let cases: Case list = [
 
             equal expect "the outcome" (Ok()) outcome
             equal expect "what was handed over" [ lineText ] (List.ofSeq handed)
+
+    case "a generated job entry hands the host's function its progress reporter and writes its result in canonical text"
+    <| fun expect ->
+        let entry =
+            match Inventory.jobs server with
+            | [ one ] -> one
+            | all -> failwithf "%d job entries" all.Length
+
+        let call = Inventory.Calls.export ()
+
+        match call.Body |> Result.bind entry.Read with
+        | Error e -> expect $"the call was refused: {e}" false
+        | Ok read ->
+            let reported = ResizeArray<float>()
+            let outcome = now (read.Run "clerk" reported.Add)
+            equal expect "progress reported by the job's work" [ 0.5 ] (List.ofSeq reported)
+            equal expect "the result, read back by the call" (Ok [| 1uy; 2uy; 3uy |]) (outcome |> Result.bind call.Read)
 
     case "every registration carries the declared result, effect class and authority, and registers"
     <| fun expect ->

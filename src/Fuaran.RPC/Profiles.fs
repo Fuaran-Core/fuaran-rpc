@@ -827,3 +827,64 @@ module StreamEntry =
                                 }
                         }
         }
+
+/// A job a server has read and not yet started: what stands between check 7 and check 8 of section 5.6 for a method
+/// of shape `job` (section 13.1).
+type ReadJob<'Context> = {
+    /// The arguments, by name, at their declared types: what a host's gate judges the call on.
+    Arguments: Arguments
+    /// Run the job's work under the host's context, given a reporter of its progress from 0 to 1. `Ok(Some body)` is
+    /// the canonical text of the result; `Ok None` is the answer of a method that answers nothing; `Error` is the
+    /// envelope the job fails with.
+    Run: 'Context -> (float -> unit) -> Async<Result<string option, CallError>>
+}
+
+/// What a server's table holds for one method of shape `job`: its descriptor, and how a request's body becomes a job
+/// to start.
+type JobEntry<'Context> = {
+    /// The method served.
+    Method: MethodDescriptor
+    /// Read a request's body as the method's arguments document (section 5.6, check 7). A body that does not read is
+    /// `Decode` with subject `Arguments`.
+    Read: string -> Result<ReadJob<'Context>, CallError>
+}
+
+/// Building a server's job entry from a bound method.
+[<RequireQualifiedAccess>]
+module JobEntry =
+
+    /// The entry that serves a bound method of shape `job` with `handler`, the host's implementation. The handler
+    /// reports how much of the work is done, from 0 to 1, through the function it is handed, and answers the result,
+    /// or the one error the job ends in: `Declined` for an error of its own, `Rejected` for one a category names. A
+    /// result the declared type does not admit is the server's fault, and fails the job `Rejected` with category
+    /// `System`.
+    let ofBinding
+        (b: MethodBinding<'Arguments, 'Result>)
+        (handler: 'Context -> 'Arguments -> (float -> unit) -> Async<Result<'Result, CallError>>)
+        : JobEntry<'Context> =
+        {
+            Method = b.Method
+            Read =
+                fun text ->
+                    match MethodBinding.readArguments b text with
+                    | Error refusal -> Error(CallError.Decode(DecodeSubject.Arguments, [ refusal ]))
+                    | Ok(admitted, typed) ->
+                        Ok {
+                            Arguments = admitted
+                            Run =
+                                fun context report -> async {
+                                    let! answer = handler context typed report
+
+                                    return
+                                        match answer with
+                                        | Error e -> Error e
+                                        | Ok result ->
+                                            MethodBinding.writeResult b result
+                                            |> Result.mapError (fun reason ->
+                                                CallError.Rejected(
+                                                    Category.System,
+                                                    $"the result of {MethodDescriptor.name b.Method} could not be written: {reason}"
+                                                ))
+                                }
+                        }
+        }

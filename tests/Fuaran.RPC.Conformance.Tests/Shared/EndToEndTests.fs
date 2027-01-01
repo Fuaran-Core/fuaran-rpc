@@ -57,8 +57,25 @@ let private call (principal: Principal) (c: Call<'R>) : Result<'R, CallError> =
 #if FABLE_COMPILER
 [<Emit("$0 instanceof Uint8Array")>]
 let private isUint8Array (_bytes: byte[]) : bool = jsNative
+
+let private awaitSettled (read: unit -> 'T option) : 'T =
+    match read () with
+    | Some value -> value
+    | None -> failwith "continuation did not settle under Fable"
 #else
 let private isUint8Array (_bytes: byte[]) : bool = true
+
+let private awaitSettled (read: unit -> 'T option) : 'T =
+    let sw = System.Diagnostics.Stopwatch.StartNew()
+    let mutable found = read ()
+
+    while found.IsNone && sw.ElapsedMilliseconds < 2000L do
+        System.Threading.Thread.Sleep 1
+        found <- read ()
+
+    match found with
+    | Some value -> value
+    | None -> failwith "continuation did not settle within 2s"
 #endif
 
 /// What crossed in one exchange of the binary profile: the request's `Content-Type`, and the reply's status and
@@ -456,7 +473,8 @@ let cases (host: Host) : Case list = [
         let profiles =
             match
                 Server.registerProfiles
-                    (Inventory.entries implementation @ Inventory.jobs implementation)
+                    (Inventory.entries implementation)
+                    (Inventory.jobs implementation)
                     (Inventory.streams implementation)
             with
             | Ok table -> table
@@ -757,4 +775,298 @@ let cases (host: Host) : Case list = [
             expect $"wrong media type message names CBOR: {err.Message}" (err.Message.Contains "CBOR")
             expect $"wrong media type message does not claim JSON: {err.Message}" (not (err.Message.Contains "JSON"))
         | other -> expect $"expected Decode(Reply, [err]), got {other}" false
+
+    case "overlapping generated jobs report their own progress, and forgetting a watched job ends Client.watch cleanly"
+    <| fun expect ->
+        let controls =
+            System.Collections.Generic.Queue<(float -> unit) * (Result<byte[], CallError> -> unit)>()
+
+        let controlled: Inventory.Server<string> = {
+            implementation with
+                export =
+                    fun _ () report -> Async.FromContinuations(fun (resume, _, _) -> controls.Enqueue(report, resume))
+        }
+
+        let profiles =
+            match
+                Server.registerProfiles
+                    (Inventory.entries controlled)
+                    (Inventory.jobs controlled)
+                    (Inventory.streams controlled)
+            with
+            | Ok t -> t
+            | Error faults -> failwith (sprintf "the generated entries do not register: %A" faults)
+
+        let minted = ref 0
+
+        let jobs =
+            JobStore<Principal>(
+                (fun () ->
+                    minted.Value <- minted.Value + 1
+                    $"job-e2e-{minted.Value}"),
+                (fun start -> start ())
+            )
+
+        let answer (request: ServerRequest) =
+            Server.serveProfiles Stock.host jobs profiles clerk request
+
+        let liveStream (reply: StreamingReply) : HttpByteStream =
+            let pipeLock = obj ()
+            let queue = System.Collections.Generic.Queue<byte[] option>()
+            let waiting = ref (None: (byte[] option -> unit) option)
+            let cts = new System.Threading.CancellationTokenSource()
+            let closed = ref false
+
+            let push (item: byte[] option) =
+                let reader =
+                    lock pipeLock (fun () ->
+                        match waiting.Value with
+                        | Some resume ->
+                            waiting.Value <- None
+                            Some resume
+                        | None ->
+                            queue.Enqueue item
+                            None)
+
+                match reader with
+                | Some resume -> resume item
+                | None -> ()
+
+            let close () =
+                let shouldPush =
+                    lock pipeLock (fun () ->
+                        if closed.Value then
+                            false
+                        else
+                            closed.Value <- true
+                            true)
+
+                if shouldPush then
+                    push None
+
+            Async.StartWithContinuations(
+                reply.Body(fun bytes -> async {
+                    if cts.IsCancellationRequested then
+                        return false
+                    else
+                        push (Some bytes)
+                        return true
+                }),
+                close,
+                (fun _ -> close ()),
+                (fun _ -> close ()),
+                cts.Token
+            )
+
+            {
+                HttpByteStream.StatusCode = reply.Status
+                Headers = reply.Headers
+                Next =
+                    fun () ->
+                        Async.FromContinuations(fun (resume, _, _) ->
+                            let immediate =
+                                lock pipeLock (fun () ->
+                                    if queue.Count > 0 then
+                                        ValueSome(queue.Dequeue())
+                                    else
+                                        waiting.Value <- Some resume
+                                        ValueNone)
+
+                            match immediate with
+                            | ValueSome item -> resume item
+                            | ValueNone -> ())
+                Abandon =
+                    fun () ->
+                        cts.Cancel()
+                        close ()
+            }
+
+        let transport =
+            { new IHttpTransport with
+                member _.Send request = async {
+                    let! answered =
+                        answer {
+                            Method = request.Method
+                            Route = request.Url.Substring(Base.Length + 1)
+                            Headers = request.Headers
+                            Body = Hash.utf8Bytes (defaultArg request.Body "")
+                        }
+
+                    return
+                        match answered with
+                        | ServerAnswer.Reply reply -> {
+                            StatusCode = reply.Status
+                            Headers = reply.Headers
+                            Body = defaultArg reply.Body ""
+                          }
+                        | ServerAnswer.Streaming _ -> failwith "a request sent whole was answered as a stream"
+                }
+
+                member _.Stream(_, _) = async { return failwith "a reply was read as text chunks" }
+
+                member _.SendBytes _ = async { return failwith "a request was sent with a byte body" }
+
+                member _.StreamBytes request = async {
+                    let! answered =
+                        answer {
+                            Method = request.Method
+                            Route = request.Url.Substring(Base.Length + 1)
+                            Headers = request.Headers
+                            Body = defaultArg request.Body [||]
+                        }
+
+                    return
+                        match answered with
+                        | ServerAnswer.Streaming reply -> liveStream reply
+                        | ServerAnswer.Reply reply ->
+                            let abandoned = ref false
+
+                            Subjects.streamResponse
+                                reply.Status
+                                (reply.Headers |> Headers.tryFind "Content-Type" |> Option.defaultValue "")
+                                64
+                                (reply.Body |> Option.map Hash.utf8Bytes |> Option.defaultValue [||])
+                                abandoned
+                }
+            }
+
+        let client = Client.create Base transport
+        let exportCall = Inventory.Calls.export ()
+
+        // Start two overlapping jobs; neither handle is stored anywhere in the server implementation.
+        let j1 =
+            match now (Client.startJob client None exportCall) with
+            | Ok j -> j
+            | Error e -> failwithf "job 1 did not start: %A" e
+
+        let j2 =
+            match now (Client.startJob client None exportCall) with
+            | Ok j -> j
+            | Error e -> failwithf "job 2 did not start: %A" e
+
+        let report1, finish1 = controls.Dequeue()
+        let report2, finish2 = controls.Dequeue()
+
+        let states1 = ResizeArray<JobState<byte[]>>()
+        let states2 = ResizeArray<JobState<byte[]>>()
+        let outcome1 = ref None
+        let outcome2 = ref None
+
+        Async.StartImmediate(
+            async {
+                let! r =
+                    Client.watch client exportCall.Method exportCall.Read j1.Handle (StreamStop()) (fun j ->
+                        states1.Add j.State)
+
+                outcome1.Value <- Some r
+            }
+        )
+
+        Async.StartImmediate(
+            async {
+                let! r =
+                    Client.watch client exportCall.Method exportCall.Read j2.Handle (StreamStop()) (fun j ->
+                        states2.Add j.State)
+
+                outcome2.Value <- Some r
+            }
+        )
+
+        awaitSettled (fun () ->
+            if states1.Count >= 1 && states2.Count >= 1 then
+                Some()
+            else
+                None)
+
+        // Interleave progress across the two overlapping jobs.
+        report2 0.1
+        awaitSettled (fun () -> if states2.Count >= 2 then Some() else None)
+        report1 0.25
+        awaitSettled (fun () -> if states1.Count >= 2 then Some() else None)
+        report2 0.9
+        awaitSettled (fun () -> if states2.Count >= 3 then Some() else None)
+        report1 0.75
+        awaitSettled (fun () -> if states1.Count >= 3 then Some() else None)
+        finish1 (Ok [| 10uy |])
+        finish2 (Ok [| 20uy |])
+
+        equal expect "watch 1 outcome" (Ok()) (awaitSettled (fun () -> outcome1.Value))
+        equal expect "watch 2 outcome" (Ok()) (awaitSettled (fun () -> outcome2.Value))
+
+        equal
+            expect
+            "watch 1 saw only job 1's states in order"
+            [
+                JobState.Running None
+                JobState.Running(Some 0.25)
+                JobState.Running(Some 0.75)
+                JobState.Succeeded [| 10uy |]
+            ]
+            (List.ofSeq states1)
+
+        equal
+            expect
+            "watch 2 saw only job 2's states in order"
+            [
+                JobState.Running None
+                JobState.Running(Some 0.1)
+                JobState.Running(Some 0.9)
+                JobState.Succeeded [| 20uy |]
+            ]
+            (List.ofSeq states2)
+
+        // Start a third job, watch it live, stop the first watch (verifying the job runs on), then watch again and
+        // forget the job while watched: Client.watch ends cleanly with Rejected NotFound.
+        let j3 =
+            match now (Client.startJob client None exportCall) with
+            | Ok j -> j
+            | Error e -> failwithf "job 3 did not start: %A" e
+
+        let report3, _ = controls.Dequeue()
+        let stopFirst = StreamStop()
+        let stoppedOutcome = ref None
+        let firstSaw = ref 0
+
+        Async.StartImmediate(
+            async {
+                let! r =
+                    Client.watch client exportCall.Method exportCall.Read j3.Handle stopFirst (fun _ ->
+                        firstSaw.Value <- firstSaw.Value + 1)
+
+                stoppedOutcome.Value <- Some r
+            }
+        )
+
+        awaitSettled (fun () -> if firstSaw.Value >= 1 then Some() else None)
+        stopFirst.Stop()
+
+        equal
+            expect
+            "stopped watch ends as Cancelled"
+            (Error CallError.Cancelled)
+            (awaitSettled (fun () -> stoppedOutcome.Value))
+
+        report3 0.4
+        let states3 = ResizeArray<JobState<byte[]>>()
+        let forgottenOutcome = ref None
+
+        Async.StartImmediate(
+            async {
+                let! r =
+                    Client.watch client exportCall.Method exportCall.Read j3.Handle (StreamStop()) (fun j ->
+                        states3.Add j.State)
+
+                forgottenOutcome.Value <- Some r
+            }
+        )
+
+        awaitSettled (fun () -> if states3.Count >= 1 then Some() else None)
+        equal expect "rewatch sees job 3 still running at 0.4" [ JobState.Running(Some 0.4) ] (List.ofSeq states3)
+        jobs.Forget j3.Handle
+
+        equal
+            expect
+            "forgetting the job wakes Client.watch with NotFound"
+            (Error(CallError.Rejected(Category.NotFound, "no job is held under this handle")))
+            (awaitSettled (fun () -> forgottenOutcome.Value))
 ]

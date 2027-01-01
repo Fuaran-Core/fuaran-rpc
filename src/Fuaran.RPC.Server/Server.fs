@@ -73,14 +73,15 @@ type ServerHost<'Principal, 'Context> = {
     Admit: 'Principal -> Admission -> Async<Result<'Context, CallError>>
 }
 
-/// Why a table does not register a dispatch entry (section 5.6, check 1, and section 8.2).
+/// Why a table does not register an entry (section 5.6, check 1, and section 8.2).
 [<RequireQualifiedAccess>]
 type RegistrationFault =
     /// The method declares no authority, so no host could say who may call it (section 3.6).
     | NoAuthority of methodName: string
-    /// The method's shape is not one the table serves through a dispatch entry: `call` for the core profile, and
-    /// `call` or `job` for a table of the further profiles (section 8.2).
+    /// A dispatch entry whose method's shape is not `call`.
     | NotACall of methodName: string
+    /// A job entry whose method's shape is not `job`.
+    | NotAJob of methodName: string
     /// A stream entry whose method's shape is not `stream`.
     | NotAStream of methodName: string
     /// A second entry for a route the table already holds.
@@ -90,6 +91,7 @@ type RegistrationFault =
 /// they may not hold.
 type ServerTable<'Context> = private {
     Entries: Map<string, DispatchEntry<'Context>>
+    Jobs: Map<string, JobEntry<'Context>>
     Streams: Map<string, StreamEntry<'Context>>
 }
 
@@ -113,61 +115,215 @@ type ServerAnswer =
     | Reply of reply: ServerReply
     | Streaming of reply: StreamingReply
 
+[<RequireQualifiedAccess>]
+type private WaitStep =
+    | Immediate of (int * JobState<string option>) option
+    | Parked of id: int
+
 /// One job a store holds: its owner, its method and its state, and who waits for the state to change.
 [<Sealed>]
 type internal HeldJob<'Principal>(owner: 'Principal, d: MethodDescriptor, handle: string) =
-    let waiting = ResizeArray<unit -> unit>()
+    let sync = obj ()
+    let waiting = ResizeArray<int * (unit -> unit)>()
+    let mutable nextWaiter = 0
+    let mutable version = 0
     let mutable state: JobState<string option> = JobState.Queued
+    let mutable forgotten = false
+
+    let removeWaiter (id: int) : unit =
+        let mutable i = 0
+
+        while i < waiting.Count do
+            if fst waiting.[i] = id then
+                waiting.RemoveAt i
+            else
+                i <- i + 1
+
+    let drainWaiters () : (unit -> unit)[] =
+        let woken = Array.init waiting.Count (fun i -> snd waiting.[i])
+        waiting.Clear()
+        woken
 
     member _.Owner = owner
     member _.Method = d
     member _.Handle = handle
-    member _.State = state
 
-    member _.Job: Job<string option> = { Handle = handle; State = state }
+    member _.Current() : int * JobState<string option> = lock sync (fun () -> version, state)
 
-    /// Move the job to a new state, unless it has reached a terminal one, and wake whoever waits.
+    member _.Job: Job<string option> =
+        let current = lock sync (fun () -> state)
+        { Handle = handle; State = current }
+
+    /// Move the job to a new state, unless it has reached a terminal one, and wake whoever waits outside the lock.
     member _.Move(next: JobState<string option>) : unit =
-        if not (Job.isTerminal state) then
-            state <- next
-            let woken = List.ofSeq waiting
-            waiting.Clear()
+        let woken =
+            lock sync (fun () ->
+                if Job.isTerminal state || next = state then
+                    [||]
+                else
+                    version <- version + 1
+                    state <- next
+                    drainWaiters ())
+
+        for wake in woken do
+            wake ()
+
+    /// Report how much of a running job is done, from 0 to 1, and wake whoever waits outside the lock.
+    member _.Progress(progress: float) : unit =
+        if progress >= 0.0 && progress <= 1.0 then
+            let p = if progress = 0.0 then 0.0 else progress
+            let next = JobState.Running(Some p)
+
+            let woken =
+                lock sync (fun () ->
+                    match state with
+                    | JobState.Running _ when not forgotten && next <> state ->
+                        version <- version + 1
+                        state <- next
+                        drainWaiters ()
+                    | _ -> [||])
 
             for wake in woken do
                 wake ()
 
-    /// The job's state once it is other than `seen`: at once when it already is.
-    member _.After(seen: JobState<string option>) : Async<JobState<string option>> =
-        if state <> seen then
-            async.Return state
-        else
-            Async.FromContinuations(fun (resume, _, _) -> waiting.Add(fun () -> resume state))
+    /// Mark the job forgotten and wake whoever waits outside the lock.
+    member _.Forget() : unit =
+        let woken =
+            lock sync (fun () ->
+                if forgotten then
+                    [||]
+                else
+                    forgotten <- true
+                    drainWaiters ())
+
+        for wake in woken do
+            wake ()
+
+    /// The job's state once its version is past `seenVersion`, or `None` once the store has forgotten the job with no
+    /// newer state; at once when either already holds.
+    member _.After(seenVersion: int) : Async<(int * JobState<string option>) option> = async {
+        let! ct = Async.CancellationToken
+
+        return!
+            Async.FromContinuations(fun (resume, _, ccont) ->
+                if ct.IsCancellationRequested then
+                    ccont (OperationCanceledException())
+                else
+                    let mutable settled = false
+                    let mutable registration: IDisposable option = None
+
+                    let step =
+                        lock sync (fun () ->
+                            if version > seenVersion then
+                                settled <- true
+                                WaitStep.Immediate(Some(version, state))
+                            elif forgotten then
+                                settled <- true
+                                WaitStep.Immediate None
+                            else
+                                nextWaiter <- nextWaiter + 1
+                                let id = nextWaiter
+
+                                let wake () =
+                                    let outcome =
+                                        lock sync (fun () ->
+                                            if settled then
+                                                None
+                                            else
+                                                settled <- true
+                                                let reg = registration
+                                                registration <- None
+
+                                                let next =
+                                                    if version > seenVersion then Some(version, state) else None
+
+                                                Some(next, reg))
+
+                                    match outcome with
+                                    | None -> ()
+                                    | Some(next, reg) ->
+                                        match reg with
+                                        | Some r -> r.Dispose()
+                                        | None -> ()
+
+                                        resume next
+
+                                waiting.Add(id, wake)
+                                WaitStep.Parked id)
+
+                    match step with
+                    | WaitStep.Immediate answer -> resume answer
+                    | WaitStep.Parked id ->
+                        let onCancel () =
+                            let cancelled =
+                                lock sync (fun () ->
+                                    if settled then
+                                        None
+                                    else
+                                        settled <- true
+                                        removeWaiter id
+                                        let reg = registration
+                                        registration <- None
+                                        Some reg)
+
+                            match cancelled with
+                            | None -> ()
+                            | Some reg ->
+                                match reg with
+                                | Some r -> r.Dispose()
+                                | None -> ()
+
+                                ccont (OperationCanceledException())
+
+                        let reg = ct.Register(Action onCancel) :> IDisposable
+
+                        let disposeNow =
+                            lock sync (fun () ->
+                                if settled then
+                                    true
+                                else
+                                    registration <- Some reg
+                                    false)
+
+                        if disposeNow then
+                            reg.Dispose()
+                        elif ct.IsCancellationRequested then
+                            onCancel ())
+    }
 
 /// The jobs a server holds (specification section 13), by handle, each for the caller that started it. `mint` is the
 /// host's source of handles: each must be a handle (section 13.2) that cannot be guessed from the others, which one
 /// holding 128 bits drawn at random meets. `schedule` is handed a queued job's beginning and calls it when the host
 /// lets the job begin: `fun begin -> begin ()` begins each job at once. How long a job is held after it ends is the
-/// host's: `Forget` lets one go.
+/// host's: `Forget` lets one go. Safe to call from any number of threads: `mint` runs under the store's lock, and
+/// `schedule`, the job's work and woken watch continuations run outside it.
 [<Sealed>]
 type JobStore<'Principal when 'Principal: equality>(mint: unit -> string, schedule: (unit -> unit) -> unit) =
+    let sync = obj ()
     let jobs = Dictionary<string, HeldJob<'Principal>>()
 
     /// Start a job for `owner`: hold it under a new handle, queued; when `schedule` begins it, move it to `running`
-    /// and run `work`, then move it to its end. Answers the job as it stands once it has been scheduled, or why it
-    /// could not be started.
+    /// and run `work` with a reporter of that job's progress from 0 to 1, then move it to its end. Answers the job as
+    /// it stands once it has been scheduled, or why it could not be started.
     member _.Start
-        (owner: 'Principal, d: MethodDescriptor, work: Async<Result<string option, CallError>>)
+        (owner: 'Principal, d: MethodDescriptor, work: (float -> unit) -> Async<Result<string option, CallError>>)
         : Result<Job<string option>, string> =
-        let handle = mint ()
+        let created =
+            lock sync (fun () ->
+                let handle = mint ()
 
-        if not (Job.isHandle handle) then
-            Error $"the host minted '{handle}', which is not a handle"
-        elif jobs.ContainsKey handle then
-            Error "the host minted a handle it already holds"
-        else
-            let held = HeldJob<'Principal>(owner, d, handle)
-            jobs.[handle] <- held
+                if not (Job.isHandle handle) then
+                    Error $"the host minted '{handle}', which is not a handle"
+                elif jobs.ContainsKey handle then
+                    Error "the host minted a handle it already holds"
+                else
+                    let held = HeldJob<'Principal>(owner, d, handle)
+                    jobs.[handle] <- held
+                    Ok held)
 
+        match created with
+        | Error reason -> Error reason
+        | Ok held ->
             schedule (fun () ->
                 Async.StartImmediate(
                     async {
@@ -175,7 +331,7 @@ type JobStore<'Principal when 'Principal: equality>(mint: unit -> string, schedu
 
                         let! outcome = async {
                             try
-                                return! work
+                                return! work held.Progress
                             with _ ->
                                 return Error(CallError.Rejected(Category.System, "the host failed"))
                         }
@@ -192,39 +348,64 @@ type JobStore<'Principal when 'Principal: equality>(mint: unit -> string, schedu
 
     /// Say how much of a running job is done, from 0 to 1. A job that is not running is left as it is.
     member _.Progress(handle: string, progress: float) : unit =
-        match jobs.TryGetValue handle with
-        | true, held when progress >= 0.0 && progress <= 1.0 ->
-            match held.State with
-            | JobState.Running _ -> held.Move(JobState.Running(Some progress))
-            | _ -> ()
-        | _ -> ()
+        let found =
+            lock sync (fun () ->
+                match jobs.TryGetValue handle with
+                | true, held -> Some held
+                | _ -> None)
+
+        match found with
+        | Some held -> held.Progress progress
+        | None -> ()
 
     /// End a job that has not ended, with the outcome its work reached: for a host whose work runs elsewhere and
     /// reports here. A job that has ended keeps its end, and the outcome its own work answers later is ignored.
     member _.Complete(handle: string, outcome: Result<string option, CallError>) : unit =
-        match jobs.TryGetValue handle with
-        | true, held ->
+        let found =
+            lock sync (fun () ->
+                match jobs.TryGetValue handle with
+                | true, held -> Some held
+                | _ -> None)
+
+        match found with
+        | Some held ->
             held.Move(
                 match outcome with
                 | Ok result -> JobState.Succeeded result
                 | Error e -> JobState.Failed e
             )
-        | _ -> ()
+        | None -> ()
 
     /// The job held under a handle, for its owner; `None` for a handle the store does not hold and for another
     /// caller's, which are not told apart (section 13.2).
     member _.Find(owner: 'Principal, handle: string) : Job<string option> option =
-        match jobs.TryGetValue handle with
-        | true, held when held.Owner = owner -> Some held.Job
-        | _ -> None
+        let found =
+            lock sync (fun () ->
+                match jobs.TryGetValue handle with
+                | true, held when held.Owner = owner -> Some held
+                | _ -> None)
 
-    /// Let a job go: its handle is then answered `notFound`.
-    member _.Forget(handle: string) : unit = jobs.Remove handle |> ignore
+        found |> Option.map _.Job
+
+    /// Let a job go: its handle is then answered `notFound`, and any active watch waiting on it wakes and ends.
+    member _.Forget(handle: string) : unit =
+        let removed =
+            lock sync (fun () ->
+                match jobs.TryGetValue handle with
+                | true, held ->
+                    jobs.Remove handle |> ignore
+                    Some held
+                | _ -> None)
+
+        match removed with
+        | Some held -> held.Forget()
+        | None -> ()
 
     member internal _.Held(owner: 'Principal, handle: string) : HeldJob<'Principal> option =
-        match jobs.TryGetValue handle with
-        | true, held when held.Owner = owner -> Some held
-        | _ -> None
+        lock sync (fun () ->
+            match jobs.TryGetValue handle with
+            | true, held when held.Owner = owner -> Some held
+            | _ -> None)
 
 /// The server core.
 [<RequireQualifiedAccess>]
@@ -241,8 +422,8 @@ module Server =
         headers |> List.filter (fun (n, _) -> sameName n name) |> List.map snd
 
     let private tabled
-        (admitsShape: Fuaran.Core.Idl.MethodShape -> bool)
         (entries: DispatchEntry<'Context> list)
+        (jobs: JobEntry<'Context> list)
         (streams: StreamEntry<'Context> list)
         : Result<ServerTable<'Context>, RegistrationFault list> =
         let authority (d: MethodDescriptor) =
@@ -259,10 +440,24 @@ module Server =
 
                 match authority entry.Method with
                 | Some fault -> fault :: faults, table
-                | None when not (admitsShape entry.Method.Method.Shape) ->
+                | None when entry.Method.Method.Shape <> Fuaran.Core.Idl.MethodShape.Call ->
                     RegistrationFault.NotACall name :: faults, table
                 | None when Map.containsKey route table -> RegistrationFault.Duplicate name :: faults, table
                 | None -> faults, Map.add route entry table)
+
+        let faults, jobTable =
+            ((faults, Map.empty), jobs)
+            ||> List.fold (fun (faults, jobTable) entry ->
+                let name = MethodDescriptor.name entry.Method
+                let route = MethodDescriptor.route entry.Method
+
+                match authority entry.Method with
+                | Some fault -> fault :: faults, jobTable
+                | None when entry.Method.Method.Shape <> Fuaran.Core.Idl.MethodShape.Job ->
+                    RegistrationFault.NotAJob name :: faults, jobTable
+                | None when Map.containsKey route table || Map.containsKey route jobTable ->
+                    RegistrationFault.Duplicate name :: faults, jobTable
+                | None -> faults, Map.add route entry jobTable)
 
         let faults, streamTable =
             ((faults, Map.empty), streams)
@@ -274,13 +469,18 @@ module Server =
                 | Some fault -> fault :: faults, streamTable
                 | None when entry.Method.Method.Shape <> Fuaran.Core.Idl.MethodShape.Stream ->
                     RegistrationFault.NotAStream name :: faults, streamTable
-                | None when Map.containsKey route table || Map.containsKey route streamTable ->
+                | None when
+                    Map.containsKey route table
+                    || Map.containsKey route jobTable
+                    || Map.containsKey route streamTable
+                    ->
                     RegistrationFault.Duplicate name :: faults, streamTable
                 | None -> faults, Map.add route entry streamTable)
 
         if List.isEmpty faults then
             Ok {
                 Entries = table
+                Jobs = jobTable
                 Streams = streamTable
             }
         else
@@ -290,24 +490,24 @@ module Server =
     /// shape is not `call`, or whose route the table already holds is refused by name; nothing is registered unless
     /// everything is.
     let register (entries: DispatchEntry<'Context> list) : Result<ServerTable<'Context>, RegistrationFault list> =
-        tabled (fun shape -> shape = Fuaran.Core.Idl.MethodShape.Call) entries []
+        tabled entries [] []
 
-    /// A table of the further profiles (sections 11 to 13): dispatch entries of methods of shape `call` or `job`,
-    /// and stream entries of methods of shape `stream`. Every entry, or every fault, as `register` says.
+    /// A table of the further profiles (sections 11 to 13): dispatch entries of methods of shape `call`, job entries
+    /// of methods of shape `job`, and stream entries of methods of shape `stream`. Every entry, or every fault, as
+    /// `register` says.
     let registerProfiles
         (entries: DispatchEntry<'Context> list)
+        (jobs: JobEntry<'Context> list)
         (streams: StreamEntry<'Context> list)
         : Result<ServerTable<'Context>, RegistrationFault list> =
-        tabled
-            (fun shape ->
-                shape = Fuaran.Core.Idl.MethodShape.Call
-                || shape = Fuaran.Core.Idl.MethodShape.Job)
-            entries
-            streams
+        tabled entries jobs streams
 
     /// The entry a table holds at a route, compared exactly and case-sensitively (section 5.1), or `None`.
     let tryEntry (table: ServerTable<'Context>) (route: string) : DispatchEntry<'Context> option =
         Map.tryFind route table.Entries
+
+    /// The job entry a table holds at a route, or `None`.
+    let tryJob (table: ServerTable<'Context>) (route: string) : JobEntry<'Context> option = Map.tryFind route table.Jobs
 
     /// The stream entry a table holds at a route, or `None`.
     let tryStream (table: ServerTable<'Context>) (route: string) : StreamEntry<'Context> option =
@@ -482,7 +682,7 @@ module Server =
         : Async<ServerReply * MethodDescriptor option> =
         async {
             match tryEntry table request.Route with
-            | Some entry when entry.Method.Method.Shape = Fuaran.Core.Idl.MethodShape.Call ->
+            | Some entry ->
                 let d = entry.Method
 
                 match posted request with
@@ -684,7 +884,7 @@ module Server =
         : Async<CallReply> =
         async {
             match tryEntry table (call.Method.Replace('.', '/')) with
-            | Some entry when entry.Method.Method.Shape = Fuaran.Core.Idl.MethodShape.Call ->
+            | Some entry ->
                 let d = entry.Method
 
                 match Negotiation.serve d.Method.Serves (Some call.Schema) with
@@ -774,19 +974,18 @@ module Server =
             return ()
         })
 
-    /// The frames of a watch (section 13.5): the job as it stands, each change, the terminal state, then `end`.
+    /// The frames of a watch (section 13.5): the job as it stands, each change, the terminal state, then `end`; or an
+    /// `error` frame (`notFound`) if the store forgets a non-terminal job while it is watched.
     let private watchOf (held: HeldJob<'Principal>) : StreamingReply =
         framed (fun send ->
-            let rec follow (seen: JobState<string option> option) = async {
-                let state = held.State
-
+            let rec follow (seenVersion: int) (state: JobState<string option>) = async {
                 let item =
                     match Job.toJson held.Method { Handle = held.Handle; State = state } with
                     | Ok value -> Frame.Item value
                     | Error _ ->
                         Frame.Failed(CallError.Rejected(Category.System, "the job's state could not be written"))
 
-                let! open' = if seen = Some state then async.Return true else send item
+                let! open' = send item
 
                 match item with
                 | Frame.Failed _ -> return ()
@@ -795,11 +994,21 @@ module Server =
                     let! _ = send Frame.End
                     return ()
                 | _ ->
-                    let! _ = held.After state
-                    return! follow (Some state)
+                    match! held.After seenVersion with
+                    | Some(nextVersion, nextState) -> return! follow nextVersion nextState
+                    | None ->
+                        let! _ =
+                            send (
+                                Frame.Failed(CallError.Rejected(Category.NotFound, "no job is held under this handle"))
+                            )
+
+                        return ()
             }
 
-            follow None)
+            async {
+                let version, state = held.Current()
+                return! follow version state
+            })
 
     /// Serve one request as a server of the further profiles (sections 11 to 13), each JSON only: every call
     /// `serve` serves, with the same answer, and as well a batch at `$batch`, a method of shape `stream`, a method of
@@ -815,7 +1024,7 @@ module Server =
         (request: ServerRequest)
         : Async<ServerAnswer> =
         async {
-            match request.Route, tryEntry table request.Route, tryStream table request.Route with
+            match request.Route, tryJob table request.Route, tryStream table request.Route with
             | Batch.Route, _, _ ->
                 let! reply = batch host table principal request
                 return ServerAnswer.Reply reply
@@ -835,7 +1044,7 @@ module Server =
                                     )
                                 )
                         | Some held -> return ServerAnswer.Streaming(watchOf held)
-            | _, Some entry, _ when entry.Method.Method.Shape = Fuaran.Core.Idl.MethodShape.Job ->
+            | _, Some entry, _ ->
                 let d = entry.Method
 
                 match framedFor MediaType request with
@@ -849,7 +1058,7 @@ module Server =
                         | Ok text ->
                             match entry.Read text with
                             | Error refused -> return ServerAnswer.Reply(errorReply refused)
-                            | Ok call ->
+                            | Ok job ->
                                 return!
                                     admitted
                                         host
@@ -857,12 +1066,12 @@ module Server =
                                         {
                                             Method = d
                                             Version = version
-                                            Arguments = call.Arguments
+                                            Arguments = job.Arguments
                                             Key = statedKey request.Headers
                                         }
                                         (fun context -> async {
-                                            match jobs.Start(principal, d, call.Run context) with
-                                            | Ok job -> return ServerAnswer.Reply(jobReply d job)
+                                            match jobs.Start(principal, d, job.Run context) with
+                                            | Ok started -> return ServerAnswer.Reply(jobReply d started)
                                             | Error _ -> return ServerAnswer.Reply failed
                                         })
             | _, _, Some entry ->

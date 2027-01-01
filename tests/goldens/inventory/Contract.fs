@@ -201,17 +201,18 @@ module Inventory =
         let reserve: BinaryCodec<Types.InventoryReserveArguments, Types.Reservation> = BinaryCodec.ofBinding Methods.reserve
 
     /// What a host implements to serve the contract: one function per method, given the host's context and
-    /// the arguments. A call or a job answers its result, or the one error it ends in: `CallError.Declined`
-    /// for an error of the method's own, `CallError.Rejected` for one a category names. A stream hands each
-    /// result to the function it is given, which answers `false` once the caller has gone, and answers the
-    /// outcome the stream ends in.
+    /// the arguments. A call answers its result, or the one error it ends in: `CallError.Declined` for an
+    /// error of the method's own, `CallError.Rejected` for one a category names. A job is also handed a
+    /// function that reports its progress from 0 to 1, and answers its result or that one error. A stream
+    /// hands each result to the function it is given, which answers `false` once the caller has gone, and
+    /// answers the outcome the stream ends in.
     type Server<'Context> = {
         /// `Inventory.count`, a call: How many stock lines the warehouse holds.
         /// Authority: stock.read. Serves schema versions: 1, 2.
         count: 'Context -> unit -> Async<Result<int, CallError>>
         /// `Inventory.export`, a job: Every stock line as one file.
         /// Authority: stock.export. Serves schema versions: 2.
-        export: 'Context -> unit -> Async<Result<byte[], CallError>>
+        export: 'Context -> unit -> (float -> unit) -> Async<Result<byte[], CallError>>
         /// `Inventory.find`, a call: The stock lines a filter admits, a page at a time.
         /// Authority: stock.read. Serves schema versions: 1, 2.
         find: 'Context -> Types.InventoryFindArguments -> Async<Result<Types.StockLine list, CallError>>
@@ -238,10 +239,10 @@ module Inventory =
         DispatchEntry.ofBinding Methods.reserve server.reserve
     ]
 
-    /// The work of each method of shape `job`, as dispatch entries a server runs under its job store:
-    /// `Server.registerProfiles (entries server @ jobs server) (streams server)`.
-    let jobs (server: Server<'Context>) : DispatchEntry<'Context> list = [
-        DispatchEntry.ofBinding Methods.export server.export
+    /// The server's job entries: one per method of shape `job`, in the order of the method ids, for
+    /// `Server.registerProfiles (entries server) (jobs server) (streams server)`.
+    let jobs (server: Server<'Context>) : JobEntry<'Context> list = [
+        JobEntry.ofBinding Methods.export server.export
     ]
 
     /// The server's stream entries: one per method of shape `stream`, in the order of the method ids.
