@@ -260,9 +260,12 @@ module Client =
             | Ok text -> call.Read(Some text)
             | Error refusal -> refused refusal
         | 200, Some _ ->
-            refused (
-                DecodeError.make DecodeCode.InvalidJson "a reply in the binary encoding" "a reply of another media type"
-            )
+            refused {
+                Code = DecodeCode.InvalidJson
+                Path = []
+                Expected = "a reply in the binary encoding"
+                Message = "not valid CBOR: a reply of another media type"
+            }
         | _ -> read call.Read (asText response)
 
     /// Send a call in the binary encoding and answer its outcome (section 10.5). The arguments document the call

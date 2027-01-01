@@ -384,9 +384,13 @@ module internal FSharpBinding =
                         ""
                 ]
 
-        let listed (doc: string list) (name: string) (entry: string) (constructor: string) members =
+        let listed (emitEmpty: bool) (doc: string list) (name: string) (entry: string) (constructor: string) members =
             if List.isEmpty members then
-                []
+                if emitEmpty then
+                    doc
+                    @ [ $"    let {name} (_: Server<'Context>) : {entry}<'Context> list = []"; "" ]
+                else
+                    []
             else
                 doc
                 @ [ $"    let {name} (server: Server<'Context>) : {entry}<'Context> list = [" ]
@@ -429,19 +433,18 @@ module internal FSharpBinding =
                             $"        {id}: 'Context -> {arguments} -> ({result} -> Async<bool>) -> Async<Result<unit, CallError>>"
                         | _ -> $"        {id}: 'Context -> {arguments} -> Async<Result<{result}, CallError>>"
                 ]
-                @ [
-                    "    }"
-                    ""
-                    "    /// The server's dispatch entries: one per method of shape `call`, in the order of the method ids."
-                    "    let entries (server: Server<'Context>) : DispatchEntry<'Context> list = ["
-                ]
-                @ [
-                    for m, _, _ in calls do
-                        let id = ident m.Descriptor.Method.Id
-                        $"        DispatchEntry.ofBinding Methods.{id} server.{id}"
-                ]
-                @ [ "    ]"; "" ]
+                @ [ "    }"; "" ]
                 @ listed
+                    true
+                    [
+                        "    /// The server's dispatch entries: one per method of shape `call`, in the order of the method ids."
+                    ]
+                    "entries"
+                    "DispatchEntry"
+                    "DispatchEntry.ofBinding"
+                    calls
+                @ listed
+                    false
                     [
                         "    /// The work of each method of shape `job`, as dispatch entries a server runs under its job store:"
                         "    /// `Server.registerProfiles (entries server @ jobs server) (streams server)`."
@@ -451,6 +454,7 @@ module internal FSharpBinding =
                     "DispatchEntry.ofBinding"
                     jobs
                 @ listed
+                    false
                     [
                         "    /// The server's stream entries: one per method of shape `stream`, in the order of the method ids."
                     ]

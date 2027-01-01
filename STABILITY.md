@@ -68,6 +68,24 @@ surface too: stored policy documents and signed approval grants bind to them.
 A draft slot (untagged, unpublished) carries an additive change without moving its number; a change of a higher class
 than the slot already holds advances it.
 
+## 0.4.0
+
+Draft (untagged, unreleased). Opens the 0.4.0 draft slot for all six packages; no existing public name and no
+corpus-pinned wire code or path moves in the corrections below (patch-class fixes carried in the draft slot).
+
+- **`Fuaran.RPC` — `Cbor.write` returns a `Uint8Array` under Fable** (`fuaran-core#817`). `Cbor.write` now allocates
+  its returned `byte[]` via `Array.init` rather than `ResizeArray<byte>.ToArray()`, so under Fable every binary
+  request body (`Client.sendBinary`), binary reply body (`Server.serveBinary`), and `BinaryCodec` output is a
+  `Uint8Array` rather than a plain JavaScript `Array`. .NET is unchanged.
+- **`Fuaran.RPC` and `Fuaran.RPC.Client` — binary decode refusals name CBOR** (`fuaran-core#817`). Unreadable binary
+  bodies in `Cbor.read` and non-binary 200 replies in `Client.readBinary` keep the specification-pinned
+  `DecodeCode.InvalidJson` at the empty path while wording `Expected` and `Message` in CBOR terms (`not valid CBOR: …`)
+  instead of inheriting `not valid JSON: …`.
+- **`Fuaran.RPC.Generator` — contracts with no `call` method generate valid F#** (`fuaran-core#817`). `FSharpBinding`
+  writes `entries` through the same `listed` helper as `jobs` and `streams`, emitting `let entries (_: Server<'Context>) : DispatchEntry<'Context> list = []`
+  when a contract has no method of shape `call` instead of a multi-line `[` / `]` that fails with `FS0058`. Contracts
+  that declare at least one `call` method are unchanged byte for byte.
+
 ## 0.3.0
 
 Released: tagged `v0.3.0` and published to nuget.org on 2026-12-20, all six packages. Breaking on 0.x, for a change of

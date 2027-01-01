@@ -10,6 +10,11 @@
 /// runner compiles it too.
 module Fuaran.RPC.Conformance.Tests.EndToEndTests
 
+#if FABLE_COMPILER
+open Fable.Core
+open Fable.Core.JsInterop
+#endif
+
 open Fuaran.Core
 open Fuaran.RPC
 open Fuaran.RPC.Tests.Check
@@ -48,6 +53,13 @@ let private inProcess (principal: Principal) : IHttpTransport =
 
 let private call (principal: Principal) (c: Call<'R>) : Result<'R, CallError> =
     now (Client.send (Client.create Base (inProcess principal)) c)
+
+#if FABLE_COMPILER
+[<Emit("$0 instanceof Uint8Array")>]
+let private isUint8Array (_bytes: byte[]) : bool = jsNative
+#else
+let private isUint8Array (_bytes: byte[]) : bool = true
+#endif
 
 /// What crossed in one exchange of the binary profile: the request's `Content-Type`, and the reply's status and
 /// `Content-Type`.
@@ -639,4 +651,110 @@ let cases (host: Host) : Case list = [
 
             for c in none do
                 expect $"{role}: the absent corpus passed" (not (c.Run()).IsEmpty)
+
+    case "binary request, binary reply, and stream chunk bodies are Uint8Array under Fable"
+    <| fun expect ->
+        let mutable sawRequest = false
+        let mutable sawReply = false
+
+        let checkingTransport =
+            HttpTransport.ofSendBytes (fun request -> async {
+                match request.Body with
+                | Some body ->
+                    sawRequest <- true
+                    expect "Client.sendBinary hands SendBytes a Uint8Array" (isUint8Array body)
+                | None -> expect "Client.sendBinary sent a body" false
+
+                let! reply =
+                    Server.serveBinary Stock.host table clerk {
+                        Method = request.Method
+                        Route = request.Url.Substring(Base.Length + 1)
+                        Headers = request.Headers
+                        Body = defaultArg request.Body [||]
+                    }
+
+                match reply.Body with
+                | Some body ->
+                    sawReply <- true
+                    expect "Server.serveBinary answers a binary reply as Uint8Array" (isUint8Array body)
+                | None -> expect "Server.serveBinary answered a body" false
+
+                return {
+                    HttpByteResponse.StatusCode = reply.Status
+                    Headers = reply.Headers
+                    Body = defaultArg reply.Body [||]
+                }
+            })
+
+        let outcome =
+            now (Client.sendBinary (Client.create Base checkingTransport) (Inventory.Calls.count ()))
+
+        expect "the binary call succeeded" (Result.isOk outcome)
+        expect "SendBytes saw the request body" sawRequest
+        expect "Server.serveBinary produced a reply body" sawReply
+
+        let errorReply =
+            now (
+                Server.serveBinary Stock.host table clerk {
+                    Method = "POST"
+                    Route = "Inventory/count"
+                    Headers = [
+                        "Content-Type", Encoding.mediaType Encoding.Binary
+                        "Accept", Encoding.mediaType Encoding.Binary
+                        Negotiation.Header, "2"
+                    ]
+                    Body = [| 0x01uy; 0x02uy |]
+                }
+            )
+
+        equal expect "unreadable binary body status" 400 errorReply.Status
+
+        match errorReply.Body with
+        | Some body -> expect "Server.serveBinary error reply body is Uint8Array" (isUint8Array body)
+        | None -> expect "Server.serveBinary error reply has a body" false
+
+        match Stream.writeFrame 0 Frame.End with
+        | Ok frameBytes -> expect "Stream.writeFrame produces a Uint8Array" (isUint8Array frameBytes)
+        | Error why -> expect $"Stream.writeFrame failed: {why}" false
+
+    case "an unreadable binary body is refused in terms of CBOR, not JSON"
+    <| fun expect ->
+        let reply =
+            now (
+                Server.serveBinary Stock.host table clerk {
+                    Method = "POST"
+                    Route = "Inventory/count"
+                    Headers = [
+                        "Content-Type", Encoding.mediaType Encoding.Binary
+                        "Accept", Encoding.mediaType Encoding.Binary
+                        Negotiation.Header, "2"
+                    ]
+                    Body = [| 0x01uy; 0x02uy |]
+                }
+            )
+
+        equal expect "status is 400" 400 reply.Status
+
+        match reply.Body |> Option.bind Utf8.decode |> Option.map Envelope.read with
+        | Some(Ok(CallError.Decode(DecodeSubject.Arguments, [ err ]))) ->
+            equal expect "code stays InvalidJson per corpus" DecodeCode.InvalidJson err.Code
+            equal expect "path is empty" [] err.Path
+            expect $"message names CBOR: {err.Message}" (err.Message.Contains "CBOR")
+            expect $"message does not claim JSON: {err.Message}" (not (err.Message.Contains "JSON"))
+        | other -> expect $"expected Decode(Arguments, [err]), got {other}" false
+
+        let wrongMedia =
+            Client.readBinary (Inventory.Calls.count ()) {
+                HttpByteResponse.StatusCode = 200
+                Headers = [ "Content-Type", "text/plain" ]
+                Body = System.Text.Encoding.UTF8.GetBytes "plain"
+            }
+
+        match wrongMedia with
+        | Error(CallError.Decode(DecodeSubject.Reply, [ err ])) ->
+            equal expect "wrong media type code stays InvalidJson" DecodeCode.InvalidJson err.Code
+            equal expect "wrong media type path is empty" [] err.Path
+            expect $"wrong media type message names CBOR: {err.Message}" (err.Message.Contains "CBOR")
+            expect $"wrong media type message does not claim JSON: {err.Message}" (not (err.Message.Contains "JSON"))
+        | other -> expect $"expected Decode(Reply, [err]), got {other}" false
 ]

@@ -185,7 +185,7 @@ module Cbor =
     let write (value: CborItem) : byte[] =
         let out = ResizeArray<byte>()
         writeItem out value
-        out.ToArray()
+        Array.init out.Count (fun i -> out.[i])
 
     exception private Refusal of DecodeError
 
@@ -201,9 +201,12 @@ module Cbor =
 
         let invalid (what: string) : 'a =
             raise (
-                Refusal(
-                    DecodeError.make DecodeCode.InvalidJson "one item in its one spelling" $"{what} at byte {at.Value}"
-                )
+                Refusal {
+                    Code = DecodeCode.InvalidJson
+                    Path = []
+                    Expected = "one CBOR item in its one spelling"
+                    Message = $"not valid CBOR: {what} at byte {at.Value}"
+                }
             )
 
         let need (n: int) =

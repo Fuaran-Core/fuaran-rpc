@@ -648,4 +648,120 @@ let cases: Case list = [
         finally
             if Directory.Exists directory then
                 Directory.Delete(directory, true)
+
+    case "a contract with one stream, one job and no call generates F# that compiles"
+    <| fun expect ->
+        let contractText =
+            """{
+  "version": 1,
+  "contracts": [
+    {
+      "name": "Workers",
+      "doc": "A contract with one stream, one job, and no call.",
+      "methods": [
+        {
+          "id": "events",
+          "doc": "A stream of events.",
+          "shape": "stream",
+          "arguments": [],
+          "result": { "$type": "str" },
+          "effect": { "determinism": "clock", "host": "readsHost" },
+          "authority": ["workers.read"],
+          "serves": [1]
+        },
+        {
+          "id": "export",
+          "doc": "A background export job.",
+          "shape": "job",
+          "arguments": [],
+          "result": { "$type": "str" },
+          "effect": { "determinism": "clock", "host": "writesHost" },
+          "authority": ["workers.write"],
+          "serves": [1]
+        }
+      ]
+    }
+  ],
+  "enums": [],
+  "records": [],
+  "unions": [],
+  "kinds": [],
+  "nodeFields": [],
+  "defaults": [],
+  "harden": {
+    "gatedKind": "",
+    "placeholderField": "",
+    "placeholderKind": "",
+    "textLiteralCase": "",
+    "textLiteralField": "",
+    "transparentUnions": [],
+    "valueLiteralCase": "",
+    "valueLiteralField": ""
+  }
+}"""
+
+        match Generate.run "Probe.Workers" contractText with
+        | Error refusal -> expect $"refused: {Refusal.describe refusal}" false
+        | Ok written ->
+            let contractFs = (written |> List.find (fun f -> f.Name = "Contract.fs")).Text
+
+            expect
+                "entries is emitted as an empty list"
+                (contractFs.Contains "let entries (_: Server<'Context>) : DispatchEntry<'Context> list = []")
+
+            let directory = scratch ()
+
+            try
+                Directory.CreateDirectory directory |> ignore
+
+                for file in written do
+                    File.WriteAllText(Path.Combine(directory, file.Name), file.Text, utf8)
+
+                let rpcProject = Path.Combine(root.Value, "src", "Fuaran.RPC", "Fuaran.RPC.fsproj")
+
+                let fsproj =
+                    $"""<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Types.fs" />
+    <Compile Include="Codec.fs" />
+    <Compile Include="Contract.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="{rpcProject}" />
+  </ItemGroup>
+</Project>
+"""
+
+                let projectPath = Path.Combine(directory, "Probe.fsproj")
+                File.WriteAllText(projectPath, fsproj, utf8)
+
+                let psi =
+                    Diagnostics.ProcessStartInfo(
+                        "dotnet",
+                        $"build \"{projectPath}\" --nologo",
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        UseShellExecute = false,
+                        WorkingDirectory = directory
+                    )
+
+                match Diagnostics.Process.Start psi with
+                | null -> expect "could not start dotnet build" false
+                | proc ->
+                    use proc = proc
+                    let stdout = proc.StandardOutput.ReadToEnd()
+                    let stderr = proc.StandardError.ReadToEnd()
+                    proc.WaitForExit()
+
+                    expect
+                        $"generated F# did not compile (exit {proc.ExitCode}):\n{stdout}\n{stderr}"
+                        (proc.ExitCode = 0)
+            finally
+                if Directory.Exists directory then
+                    Directory.Delete(directory, true)
 ]
