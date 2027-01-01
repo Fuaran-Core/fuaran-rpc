@@ -3,7 +3,7 @@
 .SYNOPSIS
     Check the Fuaran.RPC repository: tools, the publication boundary, the specification's corpus, formatting, build,
     the package and its suite on .NET, the suite under Fable, the contract generator, the client and the server
-    core, and the effects for Fuaran.MVU.
+    core, the effects for Fuaran.MVU, and the ASP.NET Core adapter.
 
 .DESCRIPTION
     Drop into this directory and run one command: `pwsh ./run.ps1`. Needs PowerShell 7, git, the .NET SDK that
@@ -64,6 +64,13 @@
                    as one batch request, a stream and a job's watch as resources, and the package cases, which read the nupkg just packed. Then the same shared cases transpiled by Fable,
                    with the package compiled from its sources and Fuaran.MVU from the sources its package ships, and
                    run under Node.
+     11. aspnetcore the ASP.NET Core adapter (src/Fuaran.RPC.AspNetCore), packed to artifacts/pack/; then
+                   tests/Fuaran.RPC.AspNetCore.Tests, which compiles the golden F# into itself and runs the generated
+                   client over the HttpClient an in-memory ASP.NET Core TestServer gives (JSON and binary CBOR calls,
+                   batches, refusals with status and envelope, streams flushed frame by frame with buffering disabled,
+                   streams whose reader disconnects so server work stops, jobs started and watched to completion, two
+                   concurrent jobs, and the package cases, which read the nupkg just packed and hold Fuaran.RPC.Server
+                   free of any web framework).
 
     Every stage seeds $global:LASTEXITCODE before it runs, so a stage that is skipped, or that runs no native command,
     cannot inherit another stage's verdict. A skipped stage reports SKIPPED, never PASS.
@@ -88,6 +95,9 @@
 
 .PARAMETER SkipMvu
     Skip stage 10.
+
+.PARAMETER SkipAspNetCore
+    Skip stage 11.
 #>
 [CmdletBinding()]
 param(
@@ -97,7 +107,8 @@ param(
     [switch] $SkipFable,
     [switch] $SkipGenerator,
     [switch] $SkipConformance,
-    [switch] $SkipMvu
+    [switch] $SkipMvu,
+    [switch] $SkipAspNetCore
 )
 
 $ErrorActionPreference = "Stop"
@@ -538,6 +549,36 @@ else {
         & $node.Source (Join-Path $nodeOut "Main.js")
     }
     Stop-OnFailure "mvu (the shared cases under Node)"
+}
+
+# 11. aspnetcore
+if ($SkipAspNetCore) {
+    Write-Skip "aspnetcore" "-SkipAspNetCore"
+}
+else {
+    Write-Stage "aspnetcore"
+    $packOut = Join-Path "artifacts" "pack"
+    $id = "Fuaran.RPC.AspNetCore"
+    Get-ChildItem -LiteralPath $packOut -Filter "$id.*.nupkg" -ErrorAction SilentlyContinue | Remove-Item -Force
+    $global:LASTEXITCODE = 0
+    $project = Join-Path "src" $id "$id.fsproj"
+    if ($SkipBuild) {
+        dotnet pack $project -c Debug -o $packOut --nologo
+    }
+    else {
+        dotnet pack $project -c Debug -o $packOut --nologo --no-build
+    }
+    Stop-OnFailure "aspnetcore (pack src/$id)"
+
+    $suite = Join-Path "tests" "Fuaran.RPC.AspNetCore.Tests"
+    $global:LASTEXITCODE = 0
+    if ($SkipBuild) {
+        dotnet run --project $suite -c Debug -- --summary
+    }
+    else {
+        dotnet run --project $suite -c Debug --no-build -- --summary
+    }
+    Stop-OnFailure "aspnetcore (Fuaran.RPC.AspNetCore.Tests)"
 }
 
 Write-Host "`nEvery stage that ran passed." -ForegroundColor Green
