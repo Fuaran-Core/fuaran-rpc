@@ -464,19 +464,19 @@ type Performer(options: PerformerOptions) =
                     let watch = Watch(call.Method, call.Body, read)
                     watches.Add watch
 
-                    let hit =
+                    let cached =
                         match call.Body with
-                        | Ok body ->
-                            match options.Cache.Find(options.Principal(), call.Method, body, options.Clock()) with
-                            | Some kept ->
-                                let hand, _ = read (Ok kept)
-                                hand ()
-                                true
-                            | None -> false
-                        | Error _ -> false
+                        | Ok body -> options.Cache.Find(options.Principal(), call.Method, body, options.Clock())
+                        | Error _ -> None
 
-                    if refresh || not hit then
-                        pending.Add(watch.Refresh())
+                    match cached with
+                    | Some kept ->
+                        let hand, _ = read (Ok kept)
+                        hand ()
+
+                        if refresh then
+                            pending.Add(watch.Refresh())
+                    | None -> pending.Add(watch.Refresh())
 
                     { new IDisposable with
                         member _.Dispose() =
