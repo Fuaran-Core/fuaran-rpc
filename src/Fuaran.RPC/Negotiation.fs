@@ -139,9 +139,9 @@ module Negotiation =
             None
 
     /// Whether `Accept` fields admit a media type (check 4 of section 5.6, RFC 9110 section 12.5.1): no field admits
-    /// every type; otherwise the most specific matching media range (`type/subtype` > `type/*` > `*/*`) decides,
-    /// admitting the type when its weight is greater than zero. Several fields are read as one list, as HTTP joins
-    /// them.
+    /// every type; otherwise the most specific matching media range (exact media type, then type wildcard, then
+    /// catch-all wildcard) decides, admitting the type when its weight is greater than zero. Several fields are read
+    /// as one list, as HTTP joins them.
     let admits (media: string) (accept: string list) : bool =
         if List.isEmpty accept then
             true
