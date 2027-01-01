@@ -4370,7 +4370,7 @@ let private sharedCases: Case list = [
         Async.StartWithContinuations(
             Server.serveProfiles watchHost jobs profiles clerk (watchReq "job-admit-1"),
             (fun _ -> cancelOutcome.Value <- Some "ok"),
-            (fun ex -> cancelOutcome.Value <- Some $"ex:{ex.GetType().Name}"),
+            (fun ex -> cancelOutcome.Value <- Some $"ex:{ex.Message}"),
             (fun _ -> cancelOutcome.Value <- Some "cancelled"),
             watchCts.Token
         )
