@@ -27,6 +27,9 @@ type Client = {
     Policy: RetryPolicy
     /// Each attempt sequence's overall budget, from its start.
     Deadline: TimeSpan
+    /// The maximum number of buffered bytes admitted in one stream or watch frame between `1E` and `0A` before the
+    /// stream is abandoned with `LimitExceeded` (`Stream.DefaultMaxFrameBytes` = 4 MB by default).
+    MaxFrameBytes: int
 }
 
 /// One call to send in a batch (specification section 11): the method, its arguments document in canonical text, and
@@ -70,7 +73,8 @@ type StreamStop() =
 module Client =
 
     /// A client over a transport, for methods mounted at `baseUrl`: no header fields of the caller's, the system's
-    /// clock, timer and random source with no cancellation, the transport's default retry policy and no deadline.
+    /// clock, timer and random source with no cancellation, the transport's default retry policy, no deadline and
+    /// `Stream.DefaultMaxFrameBytes` (4 MB) per stream frame.
     let create (baseUrl: string) (transport: IHttpTransport) : Client = {
         Base = baseUrl
         Transport = transport
@@ -78,6 +82,13 @@ module Client =
         Retry = RetryHost.system CancellationToken.None
         Policy = RetryPolicy.defaults
         Deadline = RetryDecision.longest
+        MaxFrameBytes = Stream.DefaultMaxFrameBytes
+    }
+
+    /// A copy of `client` whose per-frame byte ceiling on streams and watches is `maxFrameBytes`.
+    let withMaxFrameBytes (maxFrameBytes: int) (client: Client) : Client = {
+        client with
+            MaxFrameBytes = maxFrameBytes
     }
 
     /// The request of one call (section 5.2): `POST` to the method's route, `Content-Type: application/json`, the
@@ -630,13 +641,15 @@ module Client =
         | CallError.Decode(_, refusal :: _) -> refusal
         | other -> DecodeError.make DecodeCode.SchemaFault "an item the caller's code reads" (sprintf "%A" other)
 
-    /// The outcome of a reply read as a stream (section 12.5), its items handed to `deliver` as each frame is read.
-    /// Status `200` with `Content-Type: application/json-seq` is read frame by frame to the end of the body: the
-    /// outcome is success at `end` and the envelope at `error`, the server having ended the body there; a refusal of section 12.4 abandons the response and is `decode`, subject
-    /// `reply`, but a body that ended with no terminal frame is `transport` with no status. `200` of another media
-    /// type is `decode`, subject `reply`, `InvalidJson` at the empty path; any other status is read as `read` reads
-    /// it. A stream stopped by the caller is `cancelled`.
-    let readStream
+    /// The outcome of a reply read as a stream (section 12.5) under `maxFrameBytes` per frame, its items handed to
+    /// `deliver` as each frame is read. Status `200` with `Content-Type: application/json-seq` is read frame by frame
+    /// to the end of the body: the outcome is success at `end` and the envelope at `error`, the server having ended
+    /// the body there; a refusal of section 12.4 or a frame exceeding `maxFrameBytes` abandons the response and is
+    /// `decode`, subject `reply`, without reading further chunks, while a body that ended with no terminal frame is
+    /// `transport` with no status. `200` of another media type is `decode`, subject `reply`, `InvalidJson` at the
+    /// empty path; any other status is read as `read` reads it. A stream stopped by the caller is `cancelled`.
+    let readStreamWithMaxBytes
+        (maxFrameBytes: int)
         (itemOf: JVal -> Result<'Item, DecodeError>)
         (stop: StreamStop)
         (deliver: 'Item -> unit)
@@ -680,7 +693,7 @@ module Client =
                             | Error refusal ->
                                 outcome <- Some(Error(CallError.Decode(DecodeSubject.Reply, [ refusal ])))
                         | Ok(Some bytes) ->
-                            match Stream.feed itemOf bytes reader with
+                            match Stream.feedWithMaxBytes maxFrameBytes itemOf bytes reader with
                             | Error refusal ->
                                 response.Abandon()
                                 outcome <- Some(Error(CallError.Decode(DecodeSubject.Reply, [ refusal ])))
@@ -721,6 +734,15 @@ module Client =
                     }
         }
 
+    /// The outcome of a reply read as a stream (section 12.5) under `Stream.DefaultMaxFrameBytes` (4 MB) per frame.
+    let readStream
+        (itemOf: JVal -> Result<'Item, DecodeError>)
+        (stop: StreamStop)
+        (deliver: 'Item -> unit)
+        (response: HttpByteStream)
+        : Async<Result<unit, CallError>> =
+        readStreamWithMaxBytes Stream.DefaultMaxFrameBytes itemOf stop deliver response
+
     /// Send a call of a method of shape `stream` through the client's transport and hand each result to `deliver` as
     /// its frame arrives (section 12): `call.Read` reads one result. The outcome is success at the stream's `end`, the envelope
     /// at an `error` frame, and `cancelled` once `stop` has stopped it, which abandons the request. A request
@@ -746,7 +768,7 @@ module Client =
                     else
                         try
                             let! response = opened client (streamRequest client call.Method version body)
-                            return! readStream itemOf stop deliver response
+                            return! readStreamWithMaxBytes client.MaxFrameBytes itemOf stop deliver response
                         with ex ->
                             return Error(CallError.Transport(ex.Message, None))
                 }
@@ -812,7 +834,7 @@ module Client =
 
                 try
                     let! response = opened client request
-                    return! readStream itemOf stop deliver response
+                    return! readStreamWithMaxBytes client.MaxFrameBytes itemOf stop deliver response
                 with ex ->
                     return Error(CallError.Transport(ex.Message, None))
         }

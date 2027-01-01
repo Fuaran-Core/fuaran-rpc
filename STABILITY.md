@@ -77,10 +77,34 @@ than the slot already holds advances it.
 ## 0.4.0
 
 Draft (untagged, unreleased), all six packages. Breaking on 0.x: `Fuaran.RPC` adds the `ReadJob` and `JobEntry` binding
-seam, `Fuaran.RPC.Generator` changes the generated F# server member signature and `<Contract>.jobs` type for methods of
-shape `job`, and `Fuaran.RPC.Server` changes `JobStore.Start`, `Server.registerProfiles`, and `RegistrationFault` while
-making `JobStore` thread-safe and cleaning up disconnected or forgotten `$watch` waiters (DECISIONS D60). No
-specification pin or corpus-pinned wire text moves.
+seam and bounded linear `Stream` framing (`DefaultMaxFrameBytes`, `feedWithMaxBytes`, `readWithMaxBytes`),
+`Fuaran.RPC.Client` adds `Client.MaxFrameBytes`, `Client.withMaxFrameBytes`, and `Client.readStreamWithMaxBytes`,
+`Fuaran.RPC.Generator` changes the generated F# server member signature and `<Contract>.jobs` type for methods of shape
+`job` and fixes large-payload CBOR encoding, canonical float re-encoding, `"__proto__"` record decoding, and empty
+`serves` handling in `Templates/client-runtime.ts`, and `Fuaran.RPC.Server` changes `JobStore.Start`,
+`Server.registerProfiles`, and `RegistrationFault` while making `JobStore` thread-safe and cleaning up disconnected or
+forgotten `$watch` waiters (DECISIONS D60, D61). No specification pin or corpus-pinned wire text moves.
+
+- **`Fuaran.RPC` — linear bounded `Stream.feed`, `Stream.DefaultMaxFrameBytes`, `Stream.feedWithMaxBytes`, and `Stream.readWithMaxBytes`**
+  (`fuaran-core#860`, DECISIONS D61). Additive in `Fuaran.RPC` (`Profiles.fs`): `FrameReader` accumulates open RFC 7464
+  frames in linear time over persistent byte slices with incremental JSON lexical depth tracking rather than per-byte
+  `Array.append`, and enforces a 4 MB (`4_194_304` bytes) default per-frame byte ceiling (`Stream.DefaultMaxFrameBytes`)
+  with immediate `DecodeCode.LimitExceeded` refusal at `[PathSegment.Index position]` when exceeded.
+  `Stream.feedWithMaxBytes` and `Stream.readWithMaxBytes` expose an explicit per-frame byte ceiling beside `Stream.feed`
+  and `Stream.read`.
+- **`Fuaran.RPC.Client` — `Client.MaxFrameBytes`, `Client.withMaxFrameBytes`, and `Client.readStreamWithMaxBytes`**
+  (`fuaran-core#860`, DECISIONS D61). Breaking for direct `Client` record literals (source-compatible for callers using
+  `Client.create`): `Client` gains `MaxFrameBytes: int` (defaulting to `Stream.DefaultMaxFrameBytes` in `Client.create`),
+  `Client.withMaxFrameBytes` sets it, and `Client.stream` and `Client.watch` read through `Client.readStreamWithMaxBytes`
+  so an oversized frame abandons the response stream immediately without draining further chunks.
+- **`Fuaran.RPC.Generator` — TypeScript client runtime fixes (`Templates/client-runtime.ts`)** (`fuaran-core#860`,
+  DECISIONS D61). CBOR encoding and non-200 stream error draining use a resizable `Uint8Array` `ByteWriter` instead of
+  array-spread `push(...bytes)` (eliminating `RangeError` past 65 KB); `binaryResult`, `readBatchReply`, `itemReader`,
+  and `jobAt` re-encode decoded values through canonical `encJson` instead of `JSON.stringify` so whole floats in
+  `[10^17, 10^21)` round-trip through `codec.js`; `fieldsOf` defines properties via `Object.defineProperty` so a record
+  field named `"__proto__"` does not trigger `Object.prototype.__proto__`; and `negotiated` and `sendBatchOf` guard
+  empty `serves` lists unsent as `versionUnsupported` rather than sending `-Infinity`. No exported TypeScript name or
+  signature moves; `tests/goldens/inventory/client.ts` is regenerated.
 
 - **`Fuaran.RPC` — `ReadJob`, `JobEntry`, and `JobEntry.ofBinding`** (`fuaran-core#818`, DECISIONS D60). Additive in
   `Fuaran.RPC` (`Profiles.fs`): the binding seam for a method of shape `job`, handing the host's implementation a
@@ -115,7 +139,9 @@ specification pin or corpus-pinned wire text moves.
   when a contract has no method of shape `call` instead of a multi-line `[` / `]` that fails with `FS0058`. Contracts
   that declare at least one `call` method are unchanged byte for byte.
 
-**Migration.** Regenerate committed generated files with `fuaran-rpc generate`. On a server that implements a contract
+**Migration.** Regenerate committed generated files with `fuaran-rpc generate`. On a caller that constructs a `Client`
+record literal directly rather than through `Client.create`, add `MaxFrameBytes = Stream.DefaultMaxFrameBytes` (callers
+using `Client.create` need no change). On a server that implements a contract
 declaring a `job` method, add the `(float -> unit)` progress reporter parameter to each `job` field of
 `<Contract>.Server<'Context>` (calling it with values in `[0.0, 1.0]` to report progress, or ignoring it with `_`),
 pass `<Contract>.jobs server` as the second argument to

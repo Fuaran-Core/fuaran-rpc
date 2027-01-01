@@ -426,11 +426,24 @@ module Batch =
                     Error(CallError.Decode(DecodeSubject.Reply, [ { refusal with Path = inner } ])))
         )
 
+/// The bytes accumulated inside an open stream frame since its `1E` record separator, together with its JSON
+/// container/string depth so embedded `0A` white space inside an incomplete container or string never forces a
+/// linear re-parse of the prefix.
+type internal PendingFrame = {
+    SegmentsRev: byte[] list
+    TotalBytes: int
+    InString: bool
+    Escaped: bool
+    Depth: int
+    SawToken: bool
+    Dead: bool
+}
+
 /// The frames of a stream as they arrive (section 12.4): the text of the frame being read, the position of the
 /// next frame, and whether a terminal frame has been read.
 type FrameReader = private {
     /// The bytes after the record separator of the frame being read, or `None` between frames.
-    Pending: byte[] option
+    Pending: PendingFrame option
     Position: int
     Ended: bool
 }
@@ -443,8 +456,28 @@ module Stream =
     [<Literal>]
     let MediaType = "application/json-seq"
 
+    /// The default ceiling on the bytes of one frame's JSON text between `1E` and `0A`: 4 MB (`4_194_304` bytes).
+    [<Literal>]
+    let DefaultMaxFrameBytes = 4_194_304
+
     let private separator = 0x1Euy
     let private lineFeed = 0x0Auy
+
+    let private emptyPending: PendingFrame = {
+        SegmentsRev = []
+        TotalBytes = 0
+        InString = false
+        Escaped = false
+        Depth = 0
+        SawToken = false
+        Dead = false
+    }
+
+    let private materialize (frame: PendingFrame) : byte[] =
+        match frame.SegmentsRev with
+        | [] -> [||]
+        | [ single ] -> single
+        | segmentsRev -> Array.concat (List.rev segmentsRev)
 
     /// A frame at a position as its wire value.
     let frameValue (position: int) (frame: Frame<JVal>) : JVal =
@@ -520,11 +553,18 @@ module Stream =
     let private invalid (k: int) (detail: string) : DecodeError =
         Strictly.refuse DecodeCode.InvalidJson [ PathSegment.Index k ] "a frame: 1E, a JSON text, 0A" detail
 
-    /// Read the next bytes of a stream: the frames they complete, in order, and the reader after them; or the first
-    /// refusal of section 12.4, at a path whose first step is the frame's position. `itemOf` reads an item's
-    /// value, at paths from the value. A frame is complete at the line feed that ends a text the reader of section 2.6
-    /// reads, so an item is handed over as soon as its frame has arrived.
-    let feed
+    let private limitExceeded (k: int) (maxFrameBytes: int) : DecodeError =
+        Strictly.refuse
+            DecodeCode.LimitExceeded
+            [ PathSegment.Index k ]
+            $"a frame of at most {maxFrameBytes} bytes"
+            $"a frame exceeding {maxFrameBytes} bytes"
+
+    /// Read the next bytes of a stream with an explicit per-frame byte ceiling `maxFrameBytes`: the frames they
+    /// complete, in order, and the reader after them; or `LimitExceeded` at the frame's position as soon as a
+    /// frame's buffered bytes exceed `maxFrameBytes` without buffering more; or the first refusal of section 12.4.
+    let feedWithMaxBytes
+        (maxFrameBytes: int)
         (itemOf: JVal -> Result<'Item, DecodeError>)
         (chunk: byte[])
         (r: FrameReader)
@@ -535,10 +575,10 @@ module Stream =
         let mutable i = 0
 
         while fault.IsNone && i < chunk.Length do
-            let b = chunk.[i]
-
             match state.Pending with
             | None ->
+                let b = chunk.[i]
+
                 if b = separator then
                     if state.Ended then
                         fault <-
@@ -549,52 +589,149 @@ module Stream =
                                     "nothing after a terminal frame"
                                     "a frame after the stream ended"
                             )
+                    elif maxFrameBytes < 0 then
+                        fault <- Some(limitExceeded state.Position maxFrameBytes)
                     else
-                        state <- { state with Pending = Some [||] }
-                else
-                    fault <- Some(invalid (max 0 (state.Position - 1)) "bytes outside a frame")
-            | Some text ->
-                if b = separator then
-                    fault <- Some(invalid state.Position "a frame that is not a JSON text ending 0A")
-                elif b = lineFeed then
-                    let parsed =
-                        Utf8.decode text
-                        |> Option.bind (fun t ->
-                            match Reading.parse t with
-                            | Ok j -> Some j
-                            | Error _ -> None)
-
-                    match parsed with
-                    | Some j ->
-                        match judge itemOf state.Position j with
-                        | Error e -> fault <- Some e
-                        | Ok frame ->
-                            frames.Add frame
-
-                            state <- {
-                                Pending = None
-                                Position = state.Position + 1
-                                Ended =
-                                    (match frame with
-                                     | Frame.Item _ -> false
-                                     | _ -> true)
-                            }
-                    | None ->
                         state <- {
                             state with
-                                Pending = Some(Array.append text [| b |])
+                                Pending = Some emptyPending
                         }
                 else
-                    state <- {
-                        state with
-                            Pending = Some(Array.append text [| b |])
-                    }
+                    fault <- Some(invalid (max 0 (state.Position - 1)) "bytes outside a frame")
 
-            i <- i + 1
+                i <- i + 1
+            | Some frame ->
+                let maxAllowed = maxFrameBytes - frame.TotalBytes
+
+                if maxAllowed < 0 then
+                    fault <- Some(limitExceeded state.Position maxFrameBytes)
+                else
+                    let mutable j = i
+                    let mutable inString = frame.InString
+                    let mutable escaped = frame.Escaped
+                    let mutable depth = frame.Depth
+                    let mutable sawToken = frame.SawToken
+
+                    while j < chunk.Length
+                          && chunk.[j] <> separator
+                          && chunk.[j] <> lineFeed
+                          && (j - i) < maxAllowed do
+                        let c = chunk.[j]
+
+                        if inString then
+                            if escaped then
+                                escaped <- false
+                            elif c = 0x5Cuy then
+                                escaped <- true
+                            elif c = 0x22uy then
+                                inString <- false
+                        else
+                            if not (c = 0x20uy || c = 0x09uy || c = 0x0Duy) then
+                                sawToken <- true
+
+                            if c = 0x22uy then
+                                inString <- true
+                            elif c = 0x7Buy || c = 0x5Buy then
+                                depth <- depth + 1
+                            elif c = 0x7Duy || c = 0x5Duy then
+                                depth <- depth - 1
+
+                        j <- j + 1
+
+                    let runLen = j - i
+
+                    let advanced =
+                        if runLen = 0 then
+                            frame
+                        else
+                            let slice = Array.sub chunk i runLen
+
+                            {
+                                frame with
+                                    SegmentsRev = slice :: frame.SegmentsRev
+                                    TotalBytes = frame.TotalBytes + runLen
+                                    InString = inString
+                                    Escaped = escaped
+                                    Depth = depth
+                                    SawToken = sawToken
+                            }
+
+                    i <- j
+
+                    if i >= chunk.Length then
+                        state <- { state with Pending = Some advanced }
+                    else
+                        let b = chunk.[i]
+
+                        if b = separator then
+                            fault <- Some(invalid state.Position "a frame that is not a JSON text ending 0A")
+                            i <- i + 1
+                        elif b = lineFeed then
+                            let canComplete =
+                                not advanced.Dead
+                                && advanced.SawToken
+                                && not advanced.InString
+                                && advanced.Depth = 0
+
+                            let parsed =
+                                if not canComplete then
+                                    None
+                                else
+                                    Utf8.decode (materialize advanced)
+                                    |> Option.bind (fun t ->
+                                        match Reading.parse t with
+                                        | Ok j -> Some j
+                                        | Error _ -> None)
+
+                            match parsed with
+                            | Some jval ->
+                                match judge itemOf state.Position jval with
+                                | Error e -> fault <- Some e
+                                | Ok completed ->
+                                    frames.Add completed
+
+                                    state <- {
+                                        Pending = None
+                                        Position = state.Position + 1
+                                        Ended =
+                                            (match completed with
+                                             | Frame.Item _ -> false
+                                             | _ -> true)
+                                    }
+                            | None ->
+                                if advanced.TotalBytes + 1 > maxFrameBytes then
+                                    fault <- Some(limitExceeded state.Position maxFrameBytes)
+                                else
+                                    state <- {
+                                        state with
+                                            Pending =
+                                                Some {
+                                                    advanced with
+                                                        SegmentsRev = [| lineFeed |] :: advanced.SegmentsRev
+                                                        TotalBytes = advanced.TotalBytes + 1
+                                                        Escaped = false
+                                                        Dead = advanced.Dead || canComplete || advanced.InString
+                                                }
+                                    }
+
+                            i <- i + 1
+                        else
+                            fault <- Some(limitExceeded state.Position maxFrameBytes)
 
         match fault with
         | Some e -> Error e
         | None -> Ok(state, List.ofSeq frames)
+
+    /// Read the next bytes of a stream under `DefaultMaxFrameBytes` (4 MB): the frames they complete, in order, and
+    /// the reader after them; or the first refusal of section 12.4, at a path whose first step is the frame's
+    /// position. `itemOf` reads an item's value, at paths from the value. A frame is complete at the line feed that
+    /// ends a text the reader of section 2.6 reads, so an item is handed over as soon as its frame has arrived.
+    let feed
+        (itemOf: JVal -> Result<'Item, DecodeError>)
+        (chunk: byte[])
+        (r: FrameReader)
+        : Result<FrameReader * Frame<'Item> list, DecodeError> =
+        feedWithMaxBytes DefaultMaxFrameBytes itemOf chunk r
 
     /// The end of a stream's body: `Ok` after a terminal frame; a frame left unfinished is `InvalidJson` at its
     /// position; a body that ended with no terminal frame is `MissingField` at the position the terminal frame would
@@ -612,10 +749,19 @@ module Stream =
             )
         | None -> Ok()
 
-    /// Read a whole stream's body: every frame, or the first refusal of section 12.4.
-    let read (itemOf: JVal -> Result<'Item, DecodeError>) (body: byte[]) : Result<Frame<'Item> list, DecodeError> =
-        feed itemOf body reader
+    /// Read a whole stream's body with an explicit per-frame byte ceiling `maxFrameBytes`: every frame, or
+    /// `LimitExceeded` when a frame exceeds `maxFrameBytes`, or the first refusal of section 12.4.
+    let readWithMaxBytes
+        (maxFrameBytes: int)
+        (itemOf: JVal -> Result<'Item, DecodeError>)
+        (body: byte[])
+        : Result<Frame<'Item> list, DecodeError> =
+        feedWithMaxBytes maxFrameBytes itemOf body reader
         |> Result.bind (fun (r, frames) -> finish r |> Result.map (fun () -> frames))
+
+    /// Read a whole stream's body under `DefaultMaxFrameBytes` (4 MB): every frame, or the first refusal of section 12.4.
+    let read (itemOf: JVal -> Result<'Item, DecodeError>) (body: byte[]) : Result<Frame<'Item> list, DecodeError> =
+        readWithMaxBytes DefaultMaxFrameBytes itemOf body
 
     /// The items of a stream of a method of shape `stream`: each value read at the method's result type, as its
     /// canonical text.

@@ -10,8 +10,8 @@
 
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { encodeNode } from "../../../artifacts/catalogue/codec.js";
-import type { NodeKind } from "../../../artifacts/catalogue/codec.js";
+import { decodeNode, encodeNode } from "../../../artifacts/catalogue/codec.js";
+import type { DecodeRefusal, NodeKind } from "../../../artifacts/catalogue/codec.js";
 import {
   CatalogueCalls,
   CatalogueJobs,
@@ -29,7 +29,7 @@ import {
   stream,
   watch,
 } from "../../../artifacts/catalogue/client.js";
-import type { BatchItem, BinaryHttp, BinaryHttpRequest, Call, Http, JobReader, Read, Reply, StreamHttp } from "../../../artifacts/catalogue/client.js";
+import type { BatchItem, BinaryHttp, BinaryHttpRequest, Call, Http, JobCall, JobReader, Read, Reply, StreamCall, StreamHttp } from "../../../artifacts/catalogue/client.js";
 
 declare const console: { log(...values: unknown[]): void };
 declare const process: { env: Record<string, string | undefined>; exitCode: number | undefined };
@@ -534,6 +534,256 @@ const run = async (v: Vector): Promise<Ran> => {
   }
 };
 
+// ---- regressions beyond the corpus vectors: large binary payloads, large whole floats and __proto__ fields ----
+
+const cborFloat = (n: number): Uint8Array => {
+  if (Math.fround(n) === n) {
+    const out = new Uint8Array(5);
+    out[0] = 0xfa;
+    new DataView(out.buffer).setFloat32(1, n);
+    return out;
+  }
+  const out = new Uint8Array(9);
+  out[0] = 0xfb;
+  new DataView(out.buffer).setFloat64(1, n);
+  return out;
+};
+
+const cborBytesHead = (major: number, length: number): Uint8Array => {
+  const out = new Uint8Array(5);
+  out[0] = (major << 5) | 26;
+  new DataView(out.buffer).setUint32(1, length);
+  return out;
+};
+
+const concatBytes = (parts: readonly Uint8Array[]): Uint8Array => {
+  const total = parts.reduce((acc, p) => acc + p.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const p of parts) {
+    out.set(p, offset);
+    offset += p.length;
+  }
+  return out;
+};
+
+/** Read a float reply through the generated codec's strict JSON reader (`CatalogueProbeArguments.ratio`). */
+const readFloatReply = (body: string | null): Reply<number> => {
+  const invalid: DecodeRefusal = { code: "InvalidJson", path: [], expected: "one JSON value", message: "the reply's body is not one JSON value" };
+  if (body === null) return { ok: false, error: { $type: "decode", subject: "reply", errors: [invalid] } };
+  const probeDoc =
+    '{"id":"","kind":{"$type":"CatalogueProbeArguments","amount":"0","at":"00:00:00","big":"0","blob":"","byDay":[],"count":0,"flag":false,"names":{},"pair":["",0],"ratio":' +
+    body +
+    ',"status":"Open","tags":[],"wait":"0s"}}';
+  const read = decodeNode(probeDoc);
+  if (read.ok) return { ok: true, value: (read.value.kind as unknown as { ratio: number }).ratio };
+  return { ok: false, error: { $type: "decode", subject: "reply", errors: [read.error] } };
+};
+
+type CustomRuntime = {
+  readonly binaryResult: typeof binaryResult;
+  readonly sendBinary: typeof sendBinary;
+};
+
+const loadCustomRuntime = (customIdl: Idl): CustomRuntime => {
+  const source = utf8.decode(readFileSync("tests/Fuaran.RPC.Generator.Tests/ts/output/artifacts/catalogue/client.js"));
+  const body =
+    source
+      .replace(/^import\s+.*from\s+"\.\/codec\.js";\r?$/gm, "")
+      .replace(/^const contractDocument = .*;\r?$/m, "const contractDocument = customContractDocument;")
+      .replace(/^export const (\w+)\s*=/gm, "const $1 =") + "\nreturn { binaryResult, sendBinary };";
+  const factory = new Function("decodeNode", "encodeNode", "customContractDocument", body) as (
+    dec: typeof decodeNode,
+    enc: typeof encodeNode,
+    doc: string,
+  ) => CustomRuntime;
+  return factory(decodeNode, encodeNode, JSON.stringify(customIdl));
+};
+
+const regressions = async (fail: (what: string) => void): Promise<void> => {
+  const check = (what: string, holds: boolean): void => {
+    if (!holds) fail("regression: " + what);
+  };
+
+  // (d) 200 KB CBOR bytes/text call and reply without call-stack overflow.
+  const size = 200_000;
+  const largeBlob = new Uint8Array(size);
+  for (let i = 0; i < size; i++) largeBlob[i] = (i * 31) & 255;
+  const largeKey = "k".repeat(size);
+  const largeText = "a".repeat(size);
+  const cborLargeText = concatBytes([cborBytesHead(3, size), new Uint8Array(size).fill(0x61)]);
+  const cborLargeBytes = concatBytes([cborBytesHead(2, size), largeBlob]);
+
+  try {
+    const probeCall = CatalogueCalls.probe({
+      count: 1,
+      ratio: 1.5,
+      flag: true,
+      status: "Open",
+      big: 0n,
+      amount: "1",
+      blob: largeBlob,
+      at: "00:00:00",
+      wait: "0s",
+      pair: ["p", 1],
+      byDay: [],
+      names: { [largeKey]: "v" },
+      tags: [],
+    });
+    let sentLength = 0;
+    const probeOutcome = await sendBinary(
+      async (req) => {
+        sentLength = req.body.length;
+        return { status: 200, headers: { "Content-Type": "application/cbor" }, body: cborLargeText };
+      },
+      "",
+      probeCall,
+    );
+    check("200 KB CBOR bytes+map-key request and 200 KB CBOR text reply round-trip", probeOutcome.ok && probeOutcome.value === largeText && sentLength > size * 2);
+  } catch (e) {
+    fail("regression: 200 KB CBOR probe call raised " + (e instanceof Error ? e.message : String(e)));
+  }
+
+  try {
+    const decodedBytes = binaryResult({ contract: "Catalogue", method: "export" }, cborLargeBytes);
+    check("200 KB CBOR bytes reply decodes to canonical base64 JSON text", decodedBytes.ok && decodedBytes.value === JSON.stringify(base64(largeBlob)));
+  } catch (e) {
+    fail("regression: 200 KB CBOR bytes reply raised " + (e instanceof Error ? e.message : String(e)));
+  }
+
+  // (e) float64 >= 2^53 (2^53 = 9007199254740992.0 and 2^57 = 144115188075855872.0) across CBOR, $batch, stream and job.
+  const augmentedIdl: Idl = {
+    ...idl,
+    contracts: [
+      {
+        ...contract,
+        methods: [
+          ...contract.methods,
+          { id: "measure", arguments: [], result: { $type: "float" }, serves: [1] },
+          { id: "protoRequired", arguments: [], result: { $type: "record", name: "ProtoRequired" }, serves: [1] },
+          { id: "protoOptional", arguments: [], result: { $type: "record", name: "ProtoOptional" }, serves: [1] },
+        ],
+      },
+    ],
+    records: [
+      ...idl.records,
+      { name: "ProtoInner", fields: [{ name: "x", type: { $type: "str" }, optionality: { $type: "required" } }] },
+      {
+        name: "ProtoRequired",
+        fields: [
+          { name: "__proto__", type: { $type: "record", name: "ProtoInner" }, optionality: { $type: "required" } },
+          { name: "ok", type: { $type: "int" }, optionality: { $type: "required" } },
+        ],
+      },
+      {
+        name: "ProtoOptional",
+        fields: [
+          { name: "__proto__", type: { $type: "str" }, optionality: { $type: "optional" } },
+          { name: "ok", type: { $type: "int" }, optionality: { $type: "required" } },
+        ],
+      },
+    ],
+  };
+  const custom = loadCustomRuntime(augmentedIdl);
+
+  for (const [label, target, wireText] of [
+    ["2^53", 9007199254740992.0, "9007199254740992"],
+    ["2^53+2", 9007199254740994.0, "9007199254740994"],
+    ["2^57+32", 144115188075855904.0, "1.441151880758559E+17"],
+  ] as const) {
+    const floatCall: Call<number> = {
+      contract: "Catalogue",
+      method: "measure",
+      route: "Catalogue/measure",
+      serves: [1],
+      idempotent: true,
+      body: "{}",
+      read: readFloatReply,
+    };
+
+    const binOutcome = await custom.sendBinary(
+      async () => ({ status: 200, headers: { "Content-Type": "application/cbor" }, body: cborFloat(target) }),
+      "",
+      floatCall,
+    );
+    check("CBOR float64 result " + label + " round-trips", binOutcome.ok && binOutcome.value === target);
+
+    const batchBody = '{"replies":[{"$type":"result","value":' + wireText + '},{"$type":"result","value":' + wireText + "}]}";
+    const batchOutcome = await sendBatch(async () => ({ status: 200, body: batchBody }), "", [{ call: floatCall }, { call: floatCall }]);
+    check(
+      "$batch float64 result " + label + " round-trips",
+      batchOutcome[0].ok && batchOutcome[0].value === target && batchOutcome[1].ok && batchOutcome[1].value === target,
+    );
+
+    const floatStreamCall: StreamCall<number> = {
+      contract: "Catalogue",
+      method: "measure",
+      route: "Catalogue/measure",
+      serves: [1],
+      idempotent: true,
+      body: "{}",
+      readItem: (t) => readFloatReply(t),
+    };
+    const streamed: number[] = [];
+    const streamBytes = ascii('\u001e{"$type":"item","id":0,"value":' + wireText + '}\n\u001e{"$type":"end","id":1}\n');
+    const streamOutcome = await stream(
+      async () => ({
+        status: 200,
+        headers: { "Content-Type": "application/json-seq" },
+        body: (async function* () {
+          yield streamBytes;
+        })(),
+      }),
+      "",
+      floatStreamCall,
+      (v) => streamed.push(v),
+    ).outcome;
+    check("stream float64 item " + label + " round-trips", streamOutcome.ok && streamed.length === 1 && streamed[0] === target);
+
+    const floatJobCall: JobCall<number> = {
+      contract: "Catalogue",
+      method: "measure",
+      route: "Catalogue/measure",
+      serves: [1],
+      idempotent: false,
+      body: "{}",
+      readResult: readFloatReply,
+    };
+    const jobText = '{"$type":"succeeded","handle":"job-1","result":' + wireText + "}";
+    const jobOutcome = await startJob(async () => ({ status: 202, body: jobText }), "", floatJobCall);
+    check(
+      "job float64 result " + label + " round-trips",
+      jobOutcome.ok && jobOutcome.value.state.$type === "succeeded" && jobOutcome.value.state.result === target,
+    );
+  }
+
+  // (f) record field named "__proto__" in fieldsOf: CBOR map {"ok": 1, "__proto__": {"x": "safe"}}
+  // (keys ordered by encoded CBOR bytes: 0x62 "ok" before 0x69 "__proto__").
+  const cborProtoRequired = Uint8Array.from([
+    0xa2,
+    0x62, 0x6f, 0x6b, 0x01,
+    0x69, 0x5f, 0x5f, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x5f, 0x5f,
+    0xa1, 0x61, 0x78, 0x64, 0x73, 0x61, 0x66, 0x65,
+  ]);
+  const protoReqRead = custom.binaryResult({ contract: "Catalogue", method: "protoRequired" }, cborProtoRequired);
+  check(
+    'fieldsOf defines a required "__proto__" record field as an own property without prototype mutation',
+    protoReqRead.ok && protoReqRead.value === '{"__proto__":{"x":"safe"},"ok":1}' && ({} as Record<string, unknown>)["x"] === undefined,
+  );
+
+  const cborProtoOptional = Uint8Array.from([
+    0xa2,
+    0x62, 0x6f, 0x6b, 0x01,
+    0x69, 0x5f, 0x5f, 0x70, 0x72, 0x6f, 0x74, 0x6f, 0x5f, 0x5f,
+    0x64, 0x73, 0x61, 0x66, 0x65,
+  ]);
+  const protoOptRead = custom.binaryResult({ contract: "Catalogue", method: "protoOptional" }, cborProtoOptional);
+  check(
+    'fieldsOf defines an optional "__proto__" record field as an own property',
+    protoOptRead.ok && protoOptRead.value === '{"__proto__":"safe","ok":1}',
+  );
+};
+
 // ---- every caller vector of the four profiles, counted against the manifest ----
 
 const main = async (): Promise<number> => {
@@ -556,6 +806,7 @@ const main = async (): Promise<number> => {
     if (ran !== listed.length) fail(profile + ": the caller ran " + ran + " vectors; the manifest lists " + listed.length);
     console.log("corpus " + Role + " " + profile + ": ran " + ran + " of the " + listed.length + " vectors the manifest lists");
   }
+  await regressions(fail);
   return failed;
 };
 

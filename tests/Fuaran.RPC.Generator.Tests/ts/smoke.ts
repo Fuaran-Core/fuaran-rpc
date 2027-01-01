@@ -195,6 +195,26 @@ const streams = async (): Promise<void> => {
   const refusedStream = streamFake(403, "application/json", ['{"$type":"refused","message":"no","reason":"policy"}'], false);
   same("stream: another status is read as a call's failure", { ok: false, error: { $type: "refused", reason: "policy", message: "no" } }, await stream(refusedStream.http, "", watching, () => undefined).outcome);
 
+  const largeFailureText = '{"$type":"declined","message":"' + "x".repeat(200_000) + '"}';
+  const largeRefusedStream = streamFake(422, "application/json", [largeFailureText], false);
+  let largeStreamOutcome: Reply<void> | string;
+  try {
+    largeStreamOutcome = await stream(largeRefusedStream.http, "", watching, () => undefined).outcome;
+  } catch (e) {
+    largeStreamOutcome = String(e);
+  }
+  check(
+    "stream: a non-200 error chunk past 65 KB is read without overflowing the call stack",
+    typeof largeStreamOutcome !== "string" && !largeStreamOutcome.ok && largeStreamOutcome.error.$type === "declined" && largeStreamOutcome.error.message.length === 200_000,
+  );
+
+  const unservedStream = streamFake(200, "application/json-seq", [frame('{"$type":"end","id":0}')], false);
+  same(
+    "stream: an empty serves list ends unsent as versionUnsupported",
+    [{ ok: false, error: { $type: "versionUnsupported", served: [] } }, 0],
+    [await stream(unservedStream.http, "", { ...watching, serves: [] }, () => undefined).outcome, unservedStream.sent.length],
+  );
+
   // Stopping: the request is abandoned (its signal aborted), the outcome is cancelled, and nothing more is delivered.
   const open = streamFake(200, "application/json-seq", [frame('{"$type":"item","id":0,"value":' + stockText + "}") + frame('{"$type":"item","id":1,"value":' + stockText + "}")], true);
   let delivered = 0;
@@ -349,6 +369,14 @@ const batches = async (): Promise<void> => {
   ]);
   const resent = await sendBatch(versions.http, "", [{ call: InventoryCalls.count() }, { call: InventoryCalls.count() }]);
   same("batch: a call answered versionUnsupported is sent once more under the common version", [[1, 2], "1"], [resent.map((o) => (o.ok ? o.value : -1)), versions.sent[1]?.headers["Fuaran-Rpc-Schema"]]);
+
+  const unservedBatch = fake([{ status: 200, body: "5" }]);
+  const unservedBatchOutcomes = await sendBatch(unservedBatch.http, "", [{ call: { ...InventoryCalls.count(), serves: [] } }, { call: InventoryCalls.count() }]);
+  same(
+    "batch: a call with an empty serves list is refused unsent while the remaining call is sent",
+    [[{ ok: false, error: { $type: "versionUnsupported", served: [] } }, { ok: true, value: 5 }], ["/Inventory/count"]],
+    [unservedBatchOutcomes, unservedBatch.sent.map((r) => r.url)],
+  );
 };
 
 const binary = async (): Promise<void> => {
@@ -397,6 +425,26 @@ const binary = async (): Promise<void> => {
 
   const json200 = await sendBinary(binaryFake([{ status: 200, headers: { "Content-Type": "application/json" }, body: ascii("7") }]).http, "", InventoryCalls.count());
   check("binary: a 200 of another media type is InvalidJson", !json200.ok && json200.error.$type === "decode" && json200.error.errors[0]?.code === "InvalidJson");
+
+  const largeNote = "n".repeat(200_000);
+  const largePut = binaryFake([{ status: 200, headers: { "Content-Type": "application/cbor" }, body: new Uint8Array(0) }]);
+  let largePutOutcome: Reply<void> | string;
+  try {
+    largePutOutcome = await sendBinary(largePut.http, "", InventoryCalls.put({ line: { ...line, bins: [...line.bins] }, note: largeNote }));
+  } catch (e) {
+    largePutOutcome = String(e);
+  }
+  check(
+    "binary: a 200 KB text argument is encoded and sent without overflowing the call stack",
+    typeof largePutOutcome !== "string" && largePutOutcome.ok && (largePut.sent[0]?.body.length ?? 0) > 200_000,
+  );
+
+  const unservedBinary = binaryFake([cborReply([0x07])]);
+  same(
+    "binary: an empty serves list ends unsent as versionUnsupported",
+    [{ ok: false, error: { $type: "versionUnsupported", served: [] } }, 0],
+    [await sendBinary(unservedBinary.http, "", { ...InventoryCalls.count(), serves: [] }), unservedBinary.sent.length],
+  );
 };
 
 const sending = async (): Promise<void> => {
@@ -438,6 +486,20 @@ const sending = async (): Promise<void> => {
 
   const down = await send(fake([]).http, "", InventoryCalls.count());
   check("send: no response at all is transport without a status", !down.ok && down.error.$type === "transport" && down.error.status === undefined);
+
+  const unserved = fake([{ status: 200, body: "7" }]);
+  same(
+    "send: an empty serves list ends unsent as versionUnsupported",
+    [{ ok: false, error: { $type: "versionUnsupported", served: [] } }, 0],
+    [await send(unserved.http, "", { ...InventoryCalls.count(), serves: [] }), unserved.sent.length],
+  );
+
+  const unservedJob = fake([{ status: 202, body: '{"$type":"queued","handle":"job-1"}' }]);
+  same(
+    "startJob: an empty serves list ends unsent as versionUnsupported",
+    [{ ok: false, error: { $type: "versionUnsupported", served: [] } }, 0],
+    [await startJob(unservedJob.http, "", { ...InventoryCalls.export(), serves: [] }), unservedJob.sent.length],
+  );
 };
 
 sending()

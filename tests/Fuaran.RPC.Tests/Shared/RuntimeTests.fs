@@ -13,6 +13,16 @@ open Fuaran.RPC.Tests.Check
 
 let private replacement = string (char 0xFFFD)
 
+#if FABLE_COMPILER
+let private startTimer () : unit -> int64 =
+    let started = System.DateTime.UtcNow
+    fun () -> int64 (System.DateTime.UtcNow - started).TotalMilliseconds
+#else
+let private startTimer () : unit -> int64 =
+    let sw = System.Diagnostics.Stopwatch.StartNew()
+    fun () -> sw.ElapsedMilliseconds
+#endif
+
 /// The cases that need no corpus.
 let cases: Case list = [
     case "a carriage return is white space between tokens"
@@ -260,6 +270,127 @@ let cases: Case list = [
 
             equal expect "the versions served" [ 1; 2 ] (ContractDocument.methods first |> List.collect _.Method.Serves)
         | first, second -> expect (sprintf "a spelling did not read: %A, %A" first second) false
+
+    case "Stream.feed refuses a single 0x0A byte immediately on byte 1 without waiting for further bytes"
+    <| fun expect ->
+        match Stream.feed Ok [| 0x0Auy |] Stream.reader with
+        | Error refusal ->
+            equal expect "code" DecodeCode.InvalidJson refusal.Code
+            equal expect "path" [ PathSegment.Index 0 ] refusal.Path
+        | Ok other -> expect (sprintf "expected immediate InvalidJson refusal on 0x0A, got %A" other) false
+
+    case
+        "Stream.feedWithMaxBytes enforces MaxFrameBytes per frame without buffering further bytes and resets across frames"
+    <| fun expect ->
+        equal expect "default ceiling is 4 MB" 4_194_304 Stream.DefaultMaxFrameBytes
+
+        let frame0 =
+            match Stream.writeFrame 0 (Frame.Item(JStr "alpha")) with
+            | Ok bytes -> bytes
+            | Error e -> failwith e
+
+        let frame1 =
+            match Stream.writeFrame 1 (Frame.Item(JStr "bravo")) with
+            | Ok bytes -> bytes
+            | Error e -> failwith e
+
+        let endFrame =
+            match Stream.writeFrame 2 Frame.End with
+            | Ok bytes -> bytes
+            | Error e -> failwith e
+
+        // Each frame's wire bytes are 1E + text + 0A, so text length is bytes.Length - 2.
+        let exactLimit = frame0.Length - 2
+
+        // Admitted at the exact per-frame limit, even when three frames together exceed exactLimit * 2.
+        let allThree = Array.concat [ frame0; frame1; endFrame ]
+
+        match Stream.readWithMaxBytes exactLimit Ok allThree with
+        | Ok frames ->
+            equal
+                expect
+                "three frames admitted when each is within exactLimit"
+                [ Frame.Item(JStr "alpha"); Frame.Item(JStr "bravo"); Frame.End ]
+                frames
+        | Error e -> expect (sprintf "exact limit refused valid stream: %s" (DecodeError.render e)) false
+
+        // Refused immediately at position 1 when the second frame exceeds exactLimit - 1 by 1 byte, without needing 0A.
+        let halfOpenOversized =
+            Array.append frame0 (Array.append [| 0x1Euy |] (Array.create (exactLimit + 1) (byte 'x')))
+
+        match Stream.feedWithMaxBytes exactLimit Ok halfOpenOversized Stream.reader with
+        | Error refusal ->
+            equal expect "limit exceeded code" DecodeCode.LimitExceeded refusal.Code
+            equal expect "limit exceeded path at second frame" [ PathSegment.Index 1 ] refusal.Path
+        | Ok other -> expect (sprintf "expected LimitExceeded on oversized frame, got %A" other) false
+
+        // Default 4 MB ceiling refuses an unterminated frame once buffered bytes cross 4 MB + 1 byte.
+        let over4MbPrefix =
+            Array.append [| 0x1Euy |] (Array.create (Stream.DefaultMaxFrameBytes + 1) (byte 'a'))
+
+        match Stream.feed Ok over4MbPrefix Stream.reader with
+        | Error refusal ->
+            equal expect "default 4 MB LimitExceeded code" DecodeCode.LimitExceeded refusal.Code
+            equal expect "default 4 MB LimitExceeded path" [ PathSegment.Index 0 ] refusal.Path
+        | Ok _ -> expect "expected default 4 MB LimitExceeded refusal" false
+
+        // Multi-line pretty-printed JSON inside a frame and persistent FrameReader branching continue to work.
+        let multiLinePart1 =
+            Hash.utf8Bytes "\u001e{\n  \"$type\": \"item\",\n  \"id\": 0,\n"
+
+        let multiLinePart2 =
+            Hash.utf8Bytes "  \"value\": \"ok\"\n}\n\u001e{\"$type\":\"end\",\"id\":1}\n"
+
+        match Stream.feed Ok multiLinePart1 Stream.reader with
+        | Error e -> expect (sprintf "part 1 refused: %s" (DecodeError.render e)) false
+        | Ok(branched, partial) ->
+            equal expect "no frame yet after embedded newlines" [] partial
+
+            match Stream.feed Ok multiLinePart2 branched, Stream.feed Ok [| 0x1Euy |] branched with
+            | Ok(afterValid, completed), Error nestedFault ->
+                equal expect "completed multi-line frames" [ Frame.Item(JStr "ok"); Frame.End ] completed
+                equal expect "finished" (Ok()) (Stream.finish afterValid)
+                equal expect "branched reader stays independent" DecodeCode.InvalidJson nestedFault.Code
+            | other -> expect (sprintf "unexpected branched outcome: %A" other) false
+
+    case "Stream.feed completes a 512 KB frame fed in 512-byte chunks in linear time"
+    <| fun expect ->
+        let payloadLen = 524_288
+        let payload = System.String('a', payloadLen)
+
+        let body =
+            match Stream.writeFrame 0 (Frame.Item(JStr payload)), Stream.writeFrame 1 Frame.End with
+            | Ok itemBytes, Ok endBytes -> Array.append itemBytes endBytes
+            | other -> failwith (sprintf "writeFrame failed: %A" other)
+
+        let chunkSize = 512
+        let elapsedMs = startTimer ()
+        let mutable reader = Stream.reader
+        let delivered = ResizeArray<Frame<string>>()
+        let mutable offset = 0
+
+        let readStr =
+            function
+            | JStr s -> Ok s
+            | other -> Error(DecodeError.make DecodeCode.WrongKind "a string" (sprintf "%A" other))
+
+        while offset < body.Length do
+            let take = min chunkSize (body.Length - offset)
+            let chunk = Array.sub body offset take
+
+            match Stream.feed readStr chunk reader with
+            | Error e -> failwith (sprintf "Stream.feed failed at offset %d: %s" offset (DecodeError.render e))
+            | Ok(next, frames) ->
+                reader <- next
+                delivered.AddRange frames
+                offset <- offset + take
+
+        equal expect "stream finished cleanly" (Ok()) (Stream.finish reader)
+        let elapsed = elapsedMs ()
+
+        equal expect "frames delivered" [ Frame.Item payload; Frame.End ] (List.ofSeq delivered)
+
+        expect (sprintf "512 KB frame in 512-byte chunks took %d ms (expected < 1500 ms)" elapsed) (elapsed < 1500L)
 ]
 
 /// The cases that read the fixture contract: the descriptor a host reads at run time, and the codecs' refusals of
