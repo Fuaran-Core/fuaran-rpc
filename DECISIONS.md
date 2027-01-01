@@ -1508,3 +1508,56 @@ as a host failure:
 - Treating any `OperationCanceledException` regardless of `ct.IsCancellationRequested` as request cancellation:
   rejected — a downstream timeout on a local token inside a handler is a host failure, not caller cancellation, and
   must still report to `OnFault` and answer `Rejected(Category.System, "the host failed")`.
+
+## D67 — Every job watch passes host admission without recorded replies, and `ServerHost` requires an explicit `BodyLimit`; D15, D16, D64, D65 and D66 amended (2027-01-01, fuaran-core#965)
+
+**Decided.** `Fuaran.RPC.Server` (`src/Fuaran.RPC.Server/Server.fs`) admits every `$watch` that accesses a held job
+through `ServerHost.Admit` and replaces `ServerHost.MaxBodyBytes: int option` with an explicit closed union `BodyLimit`
+that no constructor or default fills silently:
+
+1. **Watching a job passes `host.Admit` (`CallAdmission`, `AdmissionKind`, `Admission`, amending D15, D65 and D66).**
+   Previously `$watch` in `Server.serveProfiles` looked up `jobs.Held(principal, handle)` and returned
+   `ServerAnswer.Streaming(watchOf held)` directly without calling `host.Admit`, so authority withdrawn after a job
+   started could still read its output and a host's rate limiter never saw watches.
+   `Admission` now carries `Method: MethodDescriptor` and `Kind: AdmissionKind`, where `AdmissionKind` is a closed
+   union of `Call of call: CallAdmission` (`{ Version: int; Arguments: Arguments; Key: string option }`) and
+   `Watch of handle: string`. Hosts that judge only `admission.Method` (such as authority and method-level rate-limit
+   checks) apply uniformly to calls and watches through their single `Admit` function; hosts that inspect `Version`,
+   `Arguments`, or `Key` (such as replay stores or argument-level policies) match `admission.Kind` and cannot
+   accidentally treat a watch as a zero-argument call or look up an idempotency key for it.
+
+   **Ordering against handle ownership (specification sections 13.2 and 13.5).** A `$watch` request carries only
+   `{"handle": H}` on the wire and does not name a method; only `JobStore` knows the job's `MethodDescriptor`, and
+   section 13.2 requires that a watch of another caller's handle be answered identically to an unknown handle
+   (`Rejected(Category.NotFound, ...)`) so a leaked handle reveals nothing. `Server.serveProfiles` therefore resolves
+   `jobs.Held(principal, handle)` first (inspecting only handle existence and owner equality, never reading job state
+   or output): `None` answers `404 NotFound` without calling `Admit`, while `Some held` calls `guardAdmit` with
+   `{ Method = held.Method; Kind = AdmissionKind.Watch handle }` before `watchOf` or `held.Current()` is ever reached.
+   A refusal answers as it does for a call (`ServerAnswer.Reply(errorReply refused)`), a throwing `Admit` reports once
+   to `host.OnFault` and answers `500` `"the host failed"`, request cancellation ends through `ccont` without calling
+   `OnFault`, and a job forgotten while `Admit` is awaiting is re-checked and answered `404 NotFound`. `ServerHost.Complete`
+   is not called for watches, because watching is a read (section 13.6) and produces no `CallOutcome`.
+
+   **Exclusion of `RecordedReply` for watches.** `RecordedReply` carries only `Result`, `Job`, and `Error` (no watch
+   case), and `AdmissionKind.Watch` carries no `Key`, `Version`, or `Arguments`. Because F#'s single `Admit` function
+   field returns `AdmissionResult<'Context>` for both `Call` and `Watch`, `Server.serveProfiles` also rejects any
+   `AdmissionResult.Replay _` returned for a watch as a host fault (`Rejected(Category.System, ...)`, status 500, per
+   D16 and D65), never opening the watch and never replaying a recorded reply.
+
+2. **Explicit `BodyLimit` on `ServerHost` (`BodyLimit.Bytes` | `BodyLimit.Unbounded`, amending D15 and D64).**
+   `ServerHost.MaxBodyBytes` changes from `int option` (where `None` silently meant no limit and `ServerHost.defaults`
+   filled `None`) to `BodyLimit`, a closed union of `BodyLimit.Bytes of bytes: int` and `BodyLimit.Unbounded`.
+   `ServerHost.defaults` now takes `maxBodyBytes: BodyLimit` as its first parameter, and `ServerHost.withMaxBodyBytes`
+   takes `BodyLimit`. No constructor, builder, or default fills a body limit silently, so a host or adapter that leaves
+   its body limit unstated does not compile. Choosing a default byte ceiling for the library remains out of scope:
+   an HTTP adapter passes its framework's limit (`BodyLimit.Bytes n`) or states `BodyLimit.Unbounded` explicitly when
+   the surrounding adapter enforces the limit itself.
+
+**Considered.**
+- Adding a separate `ServerHost.AdmitWatch` field returning `Async<Result<unit, CallError>>`: rejected — splitting
+  admission into two host functions allows a host to update authority or rate-limit rules in `Admit` while forgetting
+  `AdmitWatch`, and violates the single-choke-point design where every path to a job's output passes `host.Admit`.
+- Keeping `Admission` as a flat 4-field record and passing `Version = 0; Arguments = []; Key = None` for watches:
+  rejected — `0` is not a valid schema version (section 7.1), `Arguments = []` is indistinguishable from a zero-argument
+  call and crashes hosts that serialise `admission.Arguments` against a job method declaring required arguments, and
+  it fails to exclude idempotency-key replay lookups from watches by type.

@@ -401,10 +401,16 @@ let cases (host: Host) : Case list = [
             Stock.host with
                 Admit =
                     fun principal admission ->
-                        match Request.write admission.Method admission.Arguments with
-                        | Ok text ->
-                            seen.Add(Hash.sha256HexOfBytes (Hash.utf8Bytes text), admission.Method.Document.Identity)
-                        | Error reason -> failwith reason
+                        match admission.Kind with
+                        | AdmissionKind.Call call ->
+                            match Request.write admission.Method call.Arguments with
+                            | Ok text ->
+                                seen.Add(
+                                    Hash.sha256HexOfBytes (Hash.utf8Bytes text),
+                                    admission.Method.Document.Identity
+                                )
+                            | Error reason -> failwith reason
+                        | AdmissionKind.Watch _ -> ()
 
                         admit principal admission
         }
@@ -1524,42 +1530,50 @@ let cases (host: Host) : Case list = [
         let records =
             System.Collections.Generic.Dictionary<string * string, string * string * RecordedReply>()
 
-        let canonicalArgs (a: Admission) : string =
-            match Request.write a.Method a.Arguments with
+        let canonicalArgs (d: MethodDescriptor) (args: Arguments) : string =
+            match Request.write d args with
             | Ok text -> text
             | Error reason -> failwith reason
 
         let recordingHost =
-            ServerHost.defaults (fun (principal: Principal) (admission: Admission) -> async {
+            ServerHost.defaults (BodyLimit.Bytes 4096) (fun (principal: Principal) (admission: Admission) -> async {
                 let! baseDecision = admit principal admission
 
                 match baseDecision with
                 | AdmissionResult.Refuse err -> return AdmissionResult.Refuse err
                 | AdmissionResult.Replay r -> return AdmissionResult.Replay r
                 | AdmissionResult.Run caller ->
-                    let methodName = MethodDescriptor.name admission.Method
-                    let argsText = canonicalArgs admission
+                    match admission.Kind with
+                    | AdmissionKind.Watch _ -> return AdmissionResult.Run caller
+                    | AdmissionKind.Call call ->
+                        let methodName = MethodDescriptor.name admission.Method
+                        let argsText = canonicalArgs admission.Method call.Arguments
 
-                    match admission.Key with
-                    | None -> return AdmissionResult.Run caller
-                    | Some key ->
-                        match records.TryGetValue((principal.Name, key)) with
-                        | false, _ -> return AdmissionResult.Run caller
-                        | true, (rm, ra, rr) when rm = methodName && ra = argsText -> return AdmissionResult.Replay rr
-                        | true, _ ->
-                            return
-                                AdmissionResult.Refuse(
-                                    CallError.Rejected(Category.User, "key reused with different call")
-                                )
+                        match call.Key with
+                        | None -> return AdmissionResult.Run caller
+                        | Some key ->
+                            match records.TryGetValue((principal.Name, key)) with
+                            | false, _ -> return AdmissionResult.Run caller
+                            | true, (rm, ra, rr) when rm = methodName && ra = argsText ->
+                                return AdmissionResult.Replay rr
+                            | true, _ ->
+                                return
+                                    AdmissionResult.Refuse(
+                                        CallError.Rejected(Category.User, "key reused with different call")
+                                    )
             })
-            |> ServerHost.withMaxBodyBytes (Some 4096)
             |> ServerHost.withComplete (fun principal admission outcome -> async {
-                match admission.Key, outcome with
-                | Some key, CallOutcome.Replied reply ->
-                    records.[(principal.Name, key)] <-
-                        (MethodDescriptor.name admission.Method, canonicalArgs admission, reply)
+                match admission.Kind, outcome with
+                | AdmissionKind.Call call, CallOutcome.Replied reply ->
+                    match call.Key with
+                    | Some key ->
+                        records.[(principal.Name, key)] <-
+                            (MethodDescriptor.name admission.Method,
+                             canonicalArgs admission.Method call.Arguments,
+                             reply)
+                    | None -> ()
                 | _, CallOutcome.StreamOpened
-                | None, _ -> ()
+                | AdmissionKind.Watch _, _ -> ()
             })
 
         let abandoned = ref false

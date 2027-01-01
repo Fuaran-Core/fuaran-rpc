@@ -88,7 +88,10 @@ and `JobEntry` binding seam, and bounded linear `Stream` framing (`DefaultMaxFra
 large-payload CBOR encoding, canonical float re-encoding, `"__proto__"` record decoding, and empty
 `serves` handling in `Templates/client-runtime.ts`, `Fuaran.RPC.MVU` changes `Performer.Query` / `Performer.query` so
 a query started while an answer is held within its cache lifetime sends no request (adding `Performer.RefreshQuery` and
-`Performer.refreshQuery` for the opt-in), and `Fuaran.RPC.Server` changes `ServerHost.Admit` to return
+`Performer.refreshQuery` for the opt-in), and `Fuaran.RPC.Server` changes `ServerHost.MaxBodyBytes` from `int option` to `BodyLimit` (`Bytes` or `Unbounded`,
+required by `ServerHost.defaults`), splits `Admission` into `Method` plus `Kind` (`AdmissionKind.Call` with
+`CallAdmission`, or `AdmissionKind.Watch`), admits every `$watch` through `ServerHost.Admit` before reading job state,
+changes `ServerHost.Admit` to return
 `AdmissionResult<'Context>` (`Run`, `Refuse`, or `Replay` of a `RecordedReply`), adds `ServerHost.Complete` (taking
 `CallOutcome`), `ServerHost.noComplete`, and `ServerHost.withComplete`, adds `ServerHost.OnFault` (`ServerHost.noFault`,
 `ServerHost.withOnFault`), guards every host-supplied argument decoder (`Decode(Arguments, InvalidJson)`) and host call,
@@ -96,8 +99,23 @@ and stops cancelled calls, batches, and streams as cancelled without invoking `O
 `ServerHost.BatchConcurrency` (and the `ServerHost` module) to overlap contiguous read-only `$batch` calls across
 `WritesHost` barriers, renders `Server.errorReply` in a single pass, and changes `JobStore.Start`,
 `Server.registerProfiles`, and `RegistrationFault` while making `JobStore` thread-safe and cleaning up disconnected or
-forgotten `$watch` waiters (DECISIONS D60, D61, D62, D63, D64, D65, D66). No specification pin or corpus-pinned wire
+forgotten `$watch` waiters (DECISIONS D60, D61, D62, D63, D64, D65, D66, D67). No specification pin or corpus-pinned wire
 text moves.
+
+- **`Fuaran.RPC.Server` — `$watch` admission through `ServerHost.Admit` and explicit `BodyLimit` on `ServerHost`**
+  (`fuaran-core#965`, DECISIONS D67, amending D15, D16, D64, D65 and D66). Breaking on 0.x:
+  `ServerHost.MaxBodyBytes` changes from `int option` to `BodyLimit` (`BodyLimit.Bytes of bytes: int` or
+  `BodyLimit.Unbounded`), `ServerHost.defaults` now requires `maxBodyBytes: BodyLimit` as its first parameter (no
+  constructor or default silently leaves bodies unbounded), and `ServerHost.withMaxBodyBytes` takes `BodyLimit`;
+  `Admission` changes from `{ Method; Version; Arguments; Key }` to `{ Method; Kind: AdmissionKind }` where
+  `AdmissionKind` is `Call of CallAdmission` (`{ Version; Arguments; Key }`) or `Watch of handle: string`. On `$watch`,
+  unknown and foreign-principal handles still answer `404` `Rejected(NotFound, ...)` without calling `Admit` per
+  specification sections 13.2 and 13.5, while every watch of a held job passes `host.Admit` (inside `guardAdmit`, so
+  faults reach `OnFault` and request cancellation ends via `ccont`) with `held.Method` and `AdmissionKind.Watch handle`
+  before any job state is read. A refusal ends the watch as it ends a call without reading job state; `RecordedReply`
+  carries no watch case and `AdmissionKind.Watch` carries no idempotency key or arguments (and any
+  `AdmissionResult.Replay _` returned for a watch is rejected as a host fault `500`); `ServerHost.Complete` is not
+  called for watches.
 
 - **`Fuaran.RPC.Server` — `ServerHost.OnFault` fault sink, guarded decoders and host calls, and request cancellation**
   (`fuaran-core#964`, DECISIONS D66, amending D15, D16, D64 and D65). Breaking on 0.x (`ServerHost` gains
@@ -233,13 +251,17 @@ query always sending a request on start even while a held answer is within its c
 `<Contract>Query.Refresh` (or call `Performer.RefreshQuery` / `Performer.refreshQuery` directly), and add `Refresh` to
 any hand-written exhaustive match over `<Contract>Query`. On a caller that constructs a `Client`
 record literal directly rather than through `Client.create`, add `MaxFrameBytes = Stream.DefaultMaxFrameBytes` (callers
-using `Client.create` need no change). On a server, update `ServerHost.Admit` functions to return
+using `Client.create` need no change). On a server, update `ServerHost.MaxBodyBytes` from `Some n` / `None` to `BodyLimit.Bytes n` / `BodyLimit.Unbounded`
+(and pass `BodyLimit` as the first argument to `ServerHost.defaults maxBodyBytes admit` and
+`ServerHost.withMaxBodyBytes`), update `ServerHost.Admit` functions to return
 `AdmissionResult.Run context` in place of `Ok context` and `AdmissionResult.Refuse error` in place of `Error error` (or
-`AdmissionResult.Replay reply` to answer a `RecordedReply` without running the method), and on any direct `ServerHost`
+`AdmissionResult.Replay reply` to answer a `RecordedReply` without running the method for `AdmissionKind.Call`), match
+`admission.Kind` (`AdmissionKind.Call call` vs `AdmissionKind.Watch handle`) wherever `Version`, `Arguments`, or `Key`
+is read (hosts that inspect only `admission.Method` need no change there), and on any direct `ServerHost`
 record literal add `BatchConcurrency = ServerHost.DefaultBatchConcurrency` (`8`, or `1` when read handlers or admission
 must run strictly one at a time within a batch), `Complete = ServerHost.noComplete`, and `OnFault = ServerHost.noFault`
-(or build the host with `ServerHost.defaults admit` and attach hooks via `ServerHost.withComplete complete` and
-`ServerHost.withOnFault onFault`). On a server that implements a contract
+(or build the host with `ServerHost.defaults maxBodyBytes admit` and attach hooks via `ServerHost.withComplete complete`
+and `ServerHost.withOnFault onFault`). On a server that implements a contract
 declaring a `job` method, add the `(float -> unit)` progress reporter parameter to each `job` field of
 `<Contract>.Server<'Context>` (calling it with values in `[0.0, 1.0]` to report progress, or ignoring it with `_`),
 pass `<Contract>.jobs server` as the second argument to

@@ -144,10 +144,15 @@ and refuses a method that declares no authority, a method that is not a call and
 takes a request as data and answers a reply as data, running the specification's checks in their order (the route,
 the HTTP method, the media types, the schema version, the body's size, the arguments, then the host's admission and
 the method). A route the table does not hold is refused by name. What the core does not decide, the host supplies
-through `ServerHost`: the largest body it reads, the maximum concurrency of contiguous read-only calls in a `$batch`
-request (`BatchConcurrency`, defaulting to `8` in `ServerHost.defaults`; `1` runs every batch call strictly serially),
-the admission of each call (`Admit`, returning `AdmissionResult.Run context`, `AdmissionResult.Refuse error`, or
-`AdmissionResult.Replay reply` to answer a `RecordedReply` from the host's record without running the method), where the
+through `ServerHost`: the largest body it reads (`MaxBodyBytes: BodyLimit`, explicitly stated as either
+`BodyLimit.Bytes n` or `BodyLimit.Unbounded` with no default filling it), the maximum concurrency of contiguous
+read-only calls in a `$batch` request (`BatchConcurrency`, defaulting to `8` in `ServerHost.defaults`; `1` runs every
+batch call strictly serially),
+the admission of each call or job watch (`Admit`, handed `Admission` with `Method` and `Kind`:
+`AdmissionKind.Call { Version; Arguments; Key }` for a call, `$batch` member, job start, or stream opening, or
+`AdmissionKind.Watch handle` for a `$watch`; returning `AdmissionResult.Run context`, `AdmissionResult.Refuse error`, or
+— for calls only — `AdmissionResult.Replay reply` to answer a `RecordedReply` from the host's record without running the
+method), where the
 authority the method declares, policy, replay records and rate limits are judged, a completion hook (`Complete`,
 defaulting to `ServerHost.noComplete` and set with `ServerHost.withComplete`) handed each admitted call's `CallOutcome`
 (`CallOutcome.Replied reply` or `CallOutcome.StreamOpened`, once per call and once per `$batch` member) and awaited
@@ -160,8 +165,7 @@ itself are contained and never alter the reply):
 ```fsharp
 let table = Server.register (Shop.Contracts.Catalogue.entries implementation) |> Result.defaultWith (failwithf "%A")
 let host =
-    ServerHost.defaults (fun principal admission -> admit principal admission)
-    |> ServerHost.withMaxBodyBytes (Some 65536)
+    ServerHost.defaults (BodyLimit.Bytes 65536) (fun principal admission -> admit principal admission)
     |> ServerHost.withComplete (fun principal admission outcome -> recordOutcome principal admission outcome)
     |> ServerHost.withOnFault (fun methodName principal ex -> logError methodName principal ex)
 let! reply = Server.serve host table principal { Method = "POST"; Route = route; Headers = headers; Body = bytes }
@@ -190,10 +194,13 @@ answers each (continuing to serve `alone` methods per specification section 11.8
 host's function hands its results over;
 a job is started under a `JobStore` the host supplies with a source of handles and a scheduler, handed a progress
 reporter `(float -> unit)` built for that job alone (with `JobStore.Progress` and `JobStore.Complete` for work that runs
-out of process), and answered 202 with its handle, and `$watch` streams its state. Cancelling a watch's workflow
-removes its waiter at once while the job runs on, and `JobStore.Forget` drops the handle and wakes any active watch
-(ending a watched non-terminal job with an `error` frame, `notFound`). The store keeps a job's owner, and a watch by
-another principal is answered `rejected`, category `notFound`, as one of a handle the store does not hold. The host's
+out of process), and answered 202 with its handle, and `$watch` streams its state once admitted. Cancelling a watch's
+workflow removes its waiter at once while the job runs on, and `JobStore.Forget` drops the handle and wakes any active
+watch (ending a watched non-terminal job with an `error` frame, `notFound`). The store keeps a job's owner, and a watch
+by another principal is answered `rejected`, category `notFound`, as one of a handle the store does not hold, without
+calling `Admit` so a leaked handle reveals nothing. Every watch of a held job passes `host.Admit` with the job's
+`MethodDescriptor` and `AdmissionKind.Watch handle` (inside the fault/cancellation guard, with no `RecordedReply`
+replayed and no `Complete` call) before any job state is read. The host's
 admission is handed each call's idempotency key and may return `AdmissionResult.Replay` with a `RecordedReply` (`Result`
 for a call, `Job` for a job start's handle and opening state, or `Error` for an error envelope) so a retried keyed call,
 batch member, or job start runs once and answers byte-identical wire output, while `ServerHost.Complete` receives every

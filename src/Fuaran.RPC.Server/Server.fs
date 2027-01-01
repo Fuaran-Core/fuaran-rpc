@@ -44,12 +44,20 @@ type BinaryServerReply = {
     Body: byte[] option
 }
 
-/// What a host decides a call on at check 8 of section 5.6: the method, the schema version the request is read under
-/// and the arguments as the method's declared types read them.
-type Admission = {
-    /// The method called. Its declaration carries what the host judges: its authority, effect, destination, what it
-    /// may record, its audit kind and its rate limit.
-    Method: MethodDescriptor
+/// The largest request body a host reads (section 5.6, check 6). A host states its limit explicitly: either a ceiling
+/// in bytes or `Unbounded` when no limit is set by the server core (for example, when the surrounding HTTP adapter
+/// enforces the limit itself).
+[<RequireQualifiedAccess>]
+type BodyLimit =
+    /// Refuse any request body larger than `bytes` bytes (`DecodeCode.LimitExceeded`, HTTP 413).
+    | Bytes of bytes: int
+    /// No body-size limit enforced by the server core.
+    | Unbounded
+
+/// The call-specific data carried by an `Admission` for a method invocation (`call`, `job`, `stream`, or `$batch`
+/// member): absent for a `$watch` (section 13.5), which carries no schema version, method arguments, or idempotency
+/// key.
+type CallAdmission = {
     /// The schema version the request states and the method serves (section 7.3).
     Version: int
     /// The arguments, by name, at their declared types.
@@ -58,6 +66,27 @@ type Admission = {
     /// `Fuaran-Rpc-Idempotency-Key` of a call sent alone. A host that keeps keys keeps them here, for the principal;
     /// one that keeps none ignores it.
     Key: string option
+}
+
+/// Whether an `Admission` is for a method invocation or for watching a held job (`$watch`, section 13.5).
+[<RequireQualifiedAccess>]
+type AdmissionKind =
+    /// A method call (`call`, `job`, `stream`, or `$batch` member), carrying its schema version, decoded arguments,
+    /// and optional idempotency key.
+    | Call of call: CallAdmission
+    /// A watch on a held job (`$watch`, section 13.5), carrying the job's handle. A watch carries no schema version,
+    /// method arguments, or idempotency key, and cannot be answered with a `RecordedReply`.
+    | Watch of handle: string
+
+/// What a host decides a call or watch on at check 8 of section 5.6 (or section 13.5 for a watch): the method
+/// descriptor and whether the request is a call (with its schema version, decoded arguments, and optional idempotency
+/// key) or a watch on a held job's handle.
+type Admission = {
+    /// The method called, or the method of the job being watched. Its declaration carries what the host judges: its
+    /// authority, effect, destination, what it may record, its audit kind and its rate limit.
+    Method: MethodDescriptor
+    /// Whether this admission is for a method call or a job watch.
+    Kind: AdmissionKind
 }
 
 /// A reply a host recorded from an earlier call and can answer at admission in place of running the method
@@ -98,18 +127,20 @@ type CallOutcome =
 /// host's to establish from the request before it is served (a credential, a cookie, a client certificate: section
 /// 5.2), and is passed to every admission and completion.
 type ServerHost<'Principal, 'Context> = {
-    /// The largest body the host reads, in bytes (section 5.6, check 6). `None` sets no limit of the host's.
-    MaxBodyBytes: int option
+    /// The largest body the host reads (section 5.6, check 6): a ceiling in bytes or `BodyLimit.Unbounded`.
+    MaxBodyBytes: BodyLimit
     /// The maximum number of contiguous read-only (`Pure` or `ReadsHost`) calls a `$batch` request may overlap at once
     /// (section 11.3). Values `<= 1` clamp to `1` (strictly serial execution); `WritesHost` and unresolved calls
     /// always act as serial barriers.
     BatchConcurrency: int
-    /// Admit a call the server core has read (section 5.6, check 8), before the method runs: enforce the authority
-    /// the method declares, the host's policy, any approval the call needs, the host's replay record and the method's
-    /// rate limit. Answer `Run` with the context the method runs under, `Refuse` with the error that ends the call
-    /// (`Rejected` with category `Auth` for authority the principal does not hold, `Refused` with reason `Policy` or
-    /// `Approval`, `Rejected` with category `User` for a key reused with another method or arguments, `Rejected` with
-    /// category `RateLimit`), or `Replay` with a `RecordedReply` answered without running the method.
+    /// Admit a call or watch the server core has read (section 5.6, check 8; section 13.5 for `$watch`), before the
+    /// method runs or the job's state is read: enforce the authority the method declares, the host's policy, any
+    /// approval the call needs, the host's replay record (for `AdmissionKind.Call` only) and the method's rate limit.
+    /// Answer `Run` with the context the method runs under (ignored for `AdmissionKind.Watch`), `Refuse` with the
+    /// error that ends the call or watch (`Rejected` with category `Auth` for authority the principal does not hold,
+    /// `Refused` with reason `Policy` or `Approval`, `Rejected` with category `User` for a key reused with another
+    /// method or arguments, `Rejected` with category `RateLimit`), or `Replay` with a `RecordedReply` answered without
+    /// running the method (`AdmissionKind.Call` only; answering `Replay` for `AdmissionKind.Watch` is a host fault).
     Admit: 'Principal -> Admission -> Async<AdmissionResult<'Context>>
     /// Told the outcome of each call `Admit` answered `Run` for, once per call and once per member of a batch, and
     /// awaited before the reply leaves so a host's record can be durable before any caller sees the answer. If it
@@ -139,13 +170,14 @@ module ServerHost =
     /// A fault sink that discards reported faults.
     let noFault (_: string) (_: 'Principal) (_: exn) : unit = ()
 
-    /// Build a `ServerHost` with `MaxBodyBytes = None`, `BatchConcurrency = DefaultBatchConcurrency` (`8`),
+    /// Build a `ServerHost` with the stated `maxBodyBytes` limit, `BatchConcurrency = DefaultBatchConcurrency` (`8`),
     /// `Complete = noComplete`, `OnFault = noFault`, and the admission given.
     let defaults
+        (maxBodyBytes: BodyLimit)
         (admit: 'Principal -> Admission -> Async<AdmissionResult<'Context>>)
         : ServerHost<'Principal, 'Context> =
         {
-            MaxBodyBytes = None
+            MaxBodyBytes = maxBodyBytes
             BatchConcurrency = DefaultBatchConcurrency
             Admit = admit
             Complete = noComplete
@@ -154,7 +186,7 @@ module ServerHost =
 
     /// Set `MaxBodyBytes` on a `ServerHost`.
     let withMaxBodyBytes
-        (maxBodyBytes: int option)
+        (maxBodyBytes: BodyLimit)
         (host: ServerHost<'Principal, 'Context>)
         : ServerHost<'Principal, 'Context> =
         {
@@ -903,14 +935,15 @@ module Server =
         (request: ServerRequest)
         : Result<string, DecodeError> =
         match host.MaxBodyBytes with
-        | Some limit when request.Body.Length > limit ->
+        | BodyLimit.Bytes limit when request.Body.Length > limit ->
             Error(
                 DecodeError.make
                     DecodeCode.LimitExceeded
                     $"a body of at most {limit} bytes"
                     $"a body of {request.Body.Length} bytes"
             )
-        | _ ->
+        | BodyLimit.Bytes _
+        | BodyLimit.Unbounded ->
             match Utf8.decode request.Body with
             | Some text -> Ok text
             | None -> Error(DecodeError.make DecodeCode.InvalidJson "UTF-8 text" "the bytes are not UTF-8")
@@ -1011,8 +1044,9 @@ module Server =
                                 match encoding with
                                 | Encoding.Binary ->
                                     match host.MaxBodyBytes with
-                                    | Some limit when request.Body.Length > limit -> bodyText host request
-                                    | _ -> Request.textOfBinary d request.Body
+                                    | BodyLimit.Bytes limit when request.Body.Length > limit -> bodyText host request
+                                    | BodyLimit.Bytes _
+                                    | BodyLimit.Unbounded -> Request.textOfBinary d request.Body
                                 | Encoding.Json -> bodyText host request
 
                             match text with
@@ -1025,9 +1059,12 @@ module Server =
                                 | Ok call ->
                                     let admission: Admission = {
                                         Method = d
-                                        Version = version
-                                        Arguments = call.Arguments
-                                        Key = statedKey request.Headers
+                                        Kind =
+                                            AdmissionKind.Call {
+                                                Version = version
+                                                Arguments = call.Arguments
+                                                Key = statedKey request.Headers
+                                            }
                                     }
 
                                     let! decidedResult = guardAdmit ct host d principal admission
@@ -1200,9 +1237,12 @@ module Server =
                     | Ok read ->
                         let admission: Admission = {
                             Method = d
-                            Version = version
-                            Arguments = read.Arguments
-                            Key = call.Key
+                            Kind =
+                                AdmissionKind.Call {
+                                    Version = version
+                                    Arguments = read.Arguments
+                                    Key = call.Key
+                                }
                         }
 
                         let! decidedResult = guardAdmit ct host d principal admission
@@ -1591,7 +1631,42 @@ module Server =
                                         CallError.Rejected(Category.NotFound, "no job is held under this handle")
                                     )
                                 )
-                        | Some held -> return ServerAnswer.Streaming(watchOf held)
+                        | Some held ->
+                            let d = held.Method
+
+                            let admission: Admission = {
+                                Method = d
+                                Kind = AdmissionKind.Watch handle
+                            }
+
+                            let! decidedResult = guardAdmit ct host d principal admission
+
+                            match decidedResult with
+                            | Error err -> return ServerAnswer.Reply(errorReply err)
+                            | Ok(AdmissionResult.Refuse refused) -> return ServerAnswer.Reply(errorReply refused)
+                            | Ok(AdmissionResult.Replay _) ->
+                                return
+                                    ServerAnswer.Reply(
+                                        errorReply (
+                                            CallError.Rejected(
+                                                Category.System,
+                                                $"the host answered a recorded reply for a watch of {MethodDescriptor.name d}"
+                                            )
+                                        )
+                                    )
+                            | Ok(AdmissionResult.Run _) ->
+                                match jobs.Held(principal, handle) with
+                                | None ->
+                                    return
+                                        ServerAnswer.Reply(
+                                            errorReply (
+                                                CallError.Rejected(
+                                                    Category.NotFound,
+                                                    "no job is held under this handle"
+                                                )
+                                            )
+                                        )
+                                | Some current -> return ServerAnswer.Streaming(watchOf current)
             | _, Some entry, _ ->
                 let d = entry.Method
 
@@ -1611,9 +1686,12 @@ module Server =
                             | Ok job ->
                                 let admission: Admission = {
                                     Method = d
-                                    Version = version
-                                    Arguments = job.Arguments
-                                    Key = statedKey request.Headers
+                                    Kind =
+                                        AdmissionKind.Call {
+                                            Version = version
+                                            Arguments = job.Arguments
+                                            Key = statedKey request.Headers
+                                        }
                                 }
 
                                 let! decidedResult = guardAdmit ct host d principal admission
@@ -1686,9 +1764,12 @@ module Server =
                             | Ok stream ->
                                 let admission: Admission = {
                                     Method = d
-                                    Version = version
-                                    Arguments = stream.Arguments
-                                    Key = statedKey request.Headers
+                                    Kind =
+                                        AdmissionKind.Call {
+                                            Version = version
+                                            Arguments = stream.Arguments
+                                            Key = statedKey request.Headers
+                                        }
                                 }
 
                                 let! decidedResult = guardAdmit ct host d principal admission

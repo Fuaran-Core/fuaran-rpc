@@ -333,13 +333,16 @@ let private sharedCases: Case list = [
             host with
                 Admit =
                     fun principal admission ->
-                        seen.Value <-
-                            Some(
-                                principal.Name,
-                                MethodDescriptor.name admission.Method,
-                                admission.Version,
-                                admission.Arguments
-                            )
+                        match admission.Kind with
+                        | AdmissionKind.Call call ->
+                            seen.Value <-
+                                Some(
+                                    principal.Name,
+                                    MethodDescriptor.name admission.Method,
+                                    call.Version,
+                                    call.Arguments
+                                )
+                        | AdmissionKind.Watch _ -> ()
 
                         admit principal admission
         }
@@ -811,7 +814,10 @@ let private sharedCases: Case list = [
         }
 
         // (a) BatchConcurrency = 6: all 6 ReadsHost calls reach the barrier concurrently; complete in permuted order.
-        let host6 = ServerHost.defaults admit |> ServerHost.withBatchConcurrency 6
+        let host6 =
+            ServerHost.defaults BodyLimit.Unbounded admit
+            |> ServerHost.withBatchConcurrency 6
+
         let settled6 = ref (None: ServerAnswer option)
 
         Async.StartWithContinuations(
@@ -822,7 +828,9 @@ let private sharedCases: Case list = [
         )
 
         awaitSettled (fun () -> lock testSync (fun () -> if parked.Count = 6 then Some() else None))
+
         equal expect "all 6 ReadsHost calls reached the barrier concurrently" 6 (lock testSync (fun () -> parked.Count))
+
         equal expect "peak in-flight count at barrier is 6" 6 (lock testSync (fun () -> peakInFlight.Value))
 
         let snapshot =
@@ -987,8 +995,8 @@ let private sharedCases: Case list = [
                     Admit =
                         fun p a ->
                             let sku =
-                                match a.Arguments with
-                                | [ "sku", VStr s ] -> s
+                                match a.Kind with
+                                | AdmissionKind.Call { Arguments = [ "sku", VStr s ] } -> s
                                 | _ -> "?"
 
                             lock testSync (fun () -> admitted.Add $"admit:{sku}")
@@ -1522,8 +1530,10 @@ let private sharedCases: Case list = [
                 BatchConcurrency = 8
                 Admit =
                     fun p a ->
-                        match a.Arguments with
-                        | [ "sku", VStr "throw-admit" ] -> failwith "admit secret failure"
+                        match a.Kind with
+                        | AdmissionKind.Call {
+                                                 Arguments = [ "sku", VStr "throw-admit" ]
+                                             } -> failwith "admit secret failure"
                         | _ -> admit p a
         }
 
@@ -1710,6 +1720,7 @@ let private sharedCases: Case list = [
 
         equal expect "rate-limit status" 429 rateReply.Status
         equal expect "rate-limit Retry-After header" [ "12" ] (field "Retry-After" rateReply)
+
         equal expect "rate-limit envelope" (Ok(CallError.Rejected(Category.RateLimit 12, "wait"))) (envelope rateReply)
 
         let loneHigh = string (char 0xD800)
@@ -1887,49 +1898,56 @@ let private sharedCases: Case list = [
 
         let completions = ResizeArray<string * string * string option * CallOutcome>()
 
-        let canonicalArgs (a: Admission) : string =
-            match Request.write a.Method a.Arguments with
+        let canonicalArgs (d: MethodDescriptor) (args: Arguments) : string =
+            match Request.write d args with
             | Ok text -> text
             | Error reason -> failwith reason
 
         let recordingHost =
-            ServerHost.defaults (fun (principal: Principal) (admission: Admission) -> async {
+            ServerHost.defaults (BodyLimit.Bytes 4096) (fun (principal: Principal) (admission: Admission) -> async {
                 let! baseDecision = admit principal admission
 
                 match baseDecision with
                 | AdmissionResult.Refuse err -> return AdmissionResult.Refuse err
                 | AdmissionResult.Replay r -> return AdmissionResult.Replay r
                 | AdmissionResult.Run caller ->
-                    let methodName = MethodDescriptor.name admission.Method
-                    let argsText = canonicalArgs admission
+                    match admission.Kind with
+                    | AdmissionKind.Watch _ -> return AdmissionResult.Run caller
+                    | AdmissionKind.Call call ->
+                        let methodName = MethodDescriptor.name admission.Method
+                        let argsText = canonicalArgs admission.Method call.Arguments
 
-                    match admission.Key with
-                    | None -> return AdmissionResult.Run caller
-                    | Some key ->
-                        match records.TryGetValue((principal.Name, key)) with
-                        | false, _ -> return AdmissionResult.Run caller
-                        | true, (recordedMethod, recordedArgs, recordedReply) ->
-                            if recordedMethod = methodName && recordedArgs = argsText then
-                                return AdmissionResult.Replay recordedReply
-                            else
-                                return
-                                    AdmissionResult.Refuse(
-                                        CallError.Rejected(
-                                            Category.User,
-                                            "idempotency key was already used for another method or arguments"
+                        match call.Key with
+                        | None -> return AdmissionResult.Run caller
+                        | Some key ->
+                            match records.TryGetValue((principal.Name, key)) with
+                            | false, _ -> return AdmissionResult.Run caller
+                            | true, (recordedMethod, recordedArgs, recordedReply) ->
+                                if recordedMethod = methodName && recordedArgs = argsText then
+                                    return AdmissionResult.Replay recordedReply
+                                else
+                                    return
+                                        AdmissionResult.Refuse(
+                                            CallError.Rejected(
+                                                Category.User,
+                                                "idempotency key was already used for another method or arguments"
+                                            )
                                         )
-                                    )
             })
-            |> ServerHost.withMaxBodyBytes (Some 4096)
             |> ServerHost.withComplete (fun principal admission outcome -> async {
-                completions.Add(principal.Name, MethodDescriptor.name admission.Method, admission.Key, outcome)
+                match admission.Kind with
+                | AdmissionKind.Watch _ -> ()
+                | AdmissionKind.Call call ->
+                    completions.Add(principal.Name, MethodDescriptor.name admission.Method, call.Key, outcome)
 
-                match admission.Key, outcome with
-                | Some key, CallOutcome.Replied reply ->
-                    records.[(principal.Name, key)] <-
-                        (MethodDescriptor.name admission.Method, canonicalArgs admission, reply)
-                | _, CallOutcome.StreamOpened
-                | None, _ -> ()
+                    match call.Key, outcome with
+                    | Some key, CallOutcome.Replied reply ->
+                        records.[(principal.Name, key)] <-
+                            (MethodDescriptor.name admission.Method,
+                             canonicalArgs admission.Method call.Arguments,
+                             reply)
+                    | _, CallOutcome.StreamOpened
+                    | None, _ -> ()
             })
 
         // 1. Keyed JSON value call runs once and answers identical bytes on retry.
@@ -2088,47 +2106,55 @@ let private sharedCases: Case list = [
 
         let completedKeys = ResizeArray<string * string option>()
 
-        let canonicalArgs (a: Admission) : string =
-            match Request.write a.Method a.Arguments with
+        let canonicalArgs (d: MethodDescriptor) (args: Arguments) : string =
+            match Request.write d args with
             | Ok text -> text
             | Error reason -> failwith reason
 
         let recordingHost =
-            ServerHost.defaults (fun (principal: Principal) (admission: Admission) -> async {
+            ServerHost.defaults BodyLimit.Unbounded (fun (principal: Principal) (admission: Admission) -> async {
                 let! baseDecision = admit principal admission
 
                 match baseDecision with
                 | AdmissionResult.Refuse err -> return AdmissionResult.Refuse err
                 | AdmissionResult.Replay r -> return AdmissionResult.Replay r
                 | AdmissionResult.Run caller ->
-                    let methodName = MethodDescriptor.name admission.Method
-                    let argsText = canonicalArgs admission
+                    match admission.Kind with
+                    | AdmissionKind.Watch _ -> return AdmissionResult.Run caller
+                    | AdmissionKind.Call call ->
+                        let methodName = MethodDescriptor.name admission.Method
+                        let argsText = canonicalArgs admission.Method call.Arguments
 
-                    match admission.Key with
-                    | None -> return AdmissionResult.Run caller
-                    | Some key ->
-                        return
-                            lock testSync (fun () ->
-                                match records.TryGetValue((principal.Name, key)) with
-                                | false, _ -> AdmissionResult.Run caller
-                                | true, (rm, ra, rr) when rm = methodName && ra = argsText ->
-                                    AdmissionResult.Replay rr
-                                | true, _ ->
-                                    AdmissionResult.Refuse(
-                                        CallError.Rejected(Category.User, "key reused with different call")
-                                    ))
+                        match call.Key with
+                        | None -> return AdmissionResult.Run caller
+                        | Some key ->
+                            return
+                                lock testSync (fun () ->
+                                    match records.TryGetValue((principal.Name, key)) with
+                                    | false, _ -> AdmissionResult.Run caller
+                                    | true, (rm, ra, rr) when rm = methodName && ra = argsText ->
+                                        AdmissionResult.Replay rr
+                                    | true, _ ->
+                                        AdmissionResult.Refuse(
+                                            CallError.Rejected(Category.User, "key reused with different call")
+                                        ))
             })
             |> ServerHost.withBatchConcurrency 4
             |> ServerHost.withComplete (fun principal admission outcome -> async {
-                lock testSync (fun () ->
-                    completedKeys.Add(MethodDescriptor.name admission.Method, admission.Key)
+                match admission.Kind with
+                | AdmissionKind.Watch _ -> ()
+                | AdmissionKind.Call call ->
+                    lock testSync (fun () ->
+                        completedKeys.Add(MethodDescriptor.name admission.Method, call.Key)
 
-                    match admission.Key, outcome with
-                    | Some key, CallOutcome.Replied reply ->
-                        records.[(principal.Name, key)] <-
-                            (MethodDescriptor.name admission.Method, canonicalArgs admission, reply)
-                    | _, CallOutcome.StreamOpened
-                    | None, _ -> ())
+                        match call.Key, outcome with
+                        | Some key, CallOutcome.Replied reply ->
+                            records.[(principal.Name, key)] <-
+                                (MethodDescriptor.name admission.Method,
+                                 canonicalArgs admission.Method call.Arguments,
+                                 reply)
+                        | _, CallOutcome.StreamOpened
+                        | None, _ -> ())
             })
 
         let batchRequest (calls: BatchCall list) : ServerRequest =
@@ -2416,46 +2442,55 @@ let private sharedCases: Case list = [
 
         let completedOutcomes = ResizeArray<string * string option * CallOutcome>()
 
-        let canonicalArgs (a: Admission) : string =
-            match Request.write a.Method a.Arguments with
+        let canonicalArgs (d: MethodDescriptor) (args: Arguments) : string =
+            match Request.write d args with
             | Ok text -> text
             | Error reason -> failwith reason
 
         let recordingHost =
-            ServerHost.defaults (fun (principal: Principal) (admission: Admission) -> async {
+            ServerHost.defaults BodyLimit.Unbounded (fun (principal: Principal) (admission: Admission) -> async {
                 let! baseDecision = admit principal admission
 
                 match baseDecision with
                 | AdmissionResult.Refuse err -> return AdmissionResult.Refuse err
                 | AdmissionResult.Replay r -> return AdmissionResult.Replay r
                 | AdmissionResult.Run caller ->
-                    let methodName = MethodDescriptor.name admission.Method
-                    let argsText = canonicalArgs admission
+                    match admission.Kind with
+                    | AdmissionKind.Watch _ -> return AdmissionResult.Run caller
+                    | AdmissionKind.Call call ->
+                        let methodName = MethodDescriptor.name admission.Method
+                        let argsText = canonicalArgs admission.Method call.Arguments
 
-                    match admission.Key with
-                    | None -> return AdmissionResult.Run caller
-                    | Some key ->
-                        match records.TryGetValue((principal.Name, key)) with
-                        | false, _ -> return AdmissionResult.Run caller
-                        | true, (rm, ra, rr) when rm = methodName && ra = argsText -> return AdmissionResult.Replay rr
-                        | true, _ ->
-                            return
-                                AdmissionResult.Refuse(
-                                    CallError.Rejected(
-                                        Category.User,
-                                        "idempotency key reused with different method or arguments"
+                        match call.Key with
+                        | None -> return AdmissionResult.Run caller
+                        | Some key ->
+                            match records.TryGetValue((principal.Name, key)) with
+                            | false, _ -> return AdmissionResult.Run caller
+                            | true, (rm, ra, rr) when rm = methodName && ra = argsText ->
+                                return AdmissionResult.Replay rr
+                            | true, _ ->
+                                return
+                                    AdmissionResult.Refuse(
+                                        CallError.Rejected(
+                                            Category.User,
+                                            "idempotency key reused with different method or arguments"
+                                        )
                                     )
-                                )
             })
             |> ServerHost.withComplete (fun principal admission outcome -> async {
-                completedOutcomes.Add(MethodDescriptor.name admission.Method, admission.Key, outcome)
+                match admission.Kind with
+                | AdmissionKind.Watch _ -> ()
+                | AdmissionKind.Call call ->
+                    completedOutcomes.Add(MethodDescriptor.name admission.Method, call.Key, outcome)
 
-                match admission.Key, outcome with
-                | Some key, CallOutcome.Replied reply ->
-                    records.[(principal.Name, key)] <-
-                        (MethodDescriptor.name admission.Method, canonicalArgs admission, reply)
-                | _, CallOutcome.StreamOpened
-                | None, _ -> ()
+                    match call.Key, outcome with
+                    | Some key, CallOutcome.Replied reply ->
+                        records.[(principal.Name, key)] <-
+                            (MethodDescriptor.name admission.Method,
+                             canonicalArgs admission.Method call.Arguments,
+                             reply)
+                    | _, CallOutcome.StreamOpened
+                    | None, _ -> ()
             })
 
         let unaryOf (ans: ServerAnswer) : ServerReply =
@@ -2605,7 +2640,7 @@ let private sharedCases: Case list = [
         let singleSettled = ref (None: ServerReply option)
 
         let gatedHost =
-            ServerHost.defaults admit
+            ServerHost.defaults BodyLimit.Unbounded admit
             |> ServerHost.withComplete (fun _ admission _ ->
                 Async.FromContinuations(fun (resume, _, _) ->
                     lock testSync (fun () -> parkedCompletes.Add(MethodDescriptor.name admission.Method, resume))))
@@ -2723,7 +2758,7 @@ let private sharedCases: Case list = [
         // 3. A failed Complete hook answers Rejected(Category.System, "the host failed") without leaking exception text,
         //    and isolates per member inside a batch.
         let throwingCompleteHost =
-            ServerHost.defaults admit
+            ServerHost.defaults BodyLimit.Unbounded admit
             |> ServerHost.withComplete (fun _ admission _ -> async {
                 if MethodDescriptor.name admission.Method = "Inventory.count" then
                     failwith "secret-replay-store-connection-string"
@@ -2736,6 +2771,7 @@ let private sharedCases: Case list = [
 
         equal expect "failed hook unary status 500" 500 failedUnary.Status
         equal expect "failed hook unary envelope" (Ok expectedSystemFail) (envelope failedUnary)
+
         expect "failed hook unary leaks no secret text" (not (failedUnary.Body.Value.Contains "secret-replay-store"))
 
         let cborCountBody =
@@ -2776,7 +2812,7 @@ let private sharedCases: Case list = [
         | ServerAnswer.Streaming _ -> expect "unexpected stream" false
 
         let jobFailHost =
-            ServerHost.defaults admit
+            ServerHost.defaults BodyLimit.Unbounded admit
             |> ServerHost.withComplete (fun _ _ _ -> async { failwith "secret-hook-failure" })
 
         match now (Server.serveProfiles jobFailHost jobs profiles clerk (request "Inventory/export" "{}")) with
@@ -2805,7 +2841,7 @@ let private sharedCases: Case list = [
         // 4. Mismatched RecordedReply shapes (e.g. Job replayed on call/stream, Result replayed on job/stream) answer system failure,
         //    and RecordedReply.Error replays cleanly on job and stream routes.
         let mismatchJobOnCallHost =
-            ServerHost.defaults (fun _ _ -> async {
+            ServerHost.defaults BodyLimit.Unbounded (fun _ _ -> async {
                 return
                     AdmissionResult.Replay(
                         RecordedReply.Job {
@@ -2821,7 +2857,9 @@ let private sharedCases: Case list = [
         equal expect "Job replayed on call route answers 500" 500 wrongCallReply.Status
 
         let mismatchResultOnJobOrStreamHost =
-            ServerHost.defaults (fun _ _ -> async { return AdmissionResult.Replay(RecordedReply.Result(Some "7")) })
+            ServerHost.defaults BodyLimit.Unbounded (fun _ _ -> async {
+                return AdmissionResult.Replay(RecordedReply.Result(Some "7"))
+            })
 
         match
             now (
@@ -2843,7 +2881,7 @@ let private sharedCases: Case list = [
         let recordedPolicyError = CallError.Refused(RefusalReason.Policy, "recorded denial")
 
         let errorReplayHost =
-            ServerHost.defaults (fun _ _ -> async {
+            ServerHost.defaults BodyLimit.Unbounded (fun _ _ -> async {
                 return AdmissionResult.Replay(RecordedReply.Error recordedPolicyError)
             })
 
@@ -2903,7 +2941,9 @@ let private sharedCases: Case list = [
                 watch = fun _ _ _ -> async { return raise streamProdBoom }
         }
 
-        let recordingHost = ServerHost.defaults admit |> ServerHost.withOnFault recordFault
+        let recordingHost =
+            ServerHost.defaults BodyLimit.Unbounded admit
+            |> ServerHost.withOnFault recordFault
 
         // 1. Single call (JSON): sync throw, async throw, and non-throwing decline / refusal / decode.
         let raisingTable =
@@ -3024,7 +3064,7 @@ let private sharedCases: Case list = [
         let admitCompleteCalled = ref 0
 
         let throwingAdmitHost =
-            ServerHost.defaults (fun _ _ -> async { return raise admitBoom })
+            ServerHost.defaults BodyLimit.Unbounded (fun _ _ -> async { return raise admitBoom })
             |> ServerHost.withComplete (fun _ _ _ -> async {
                 admitCompleteCalled.Value <- admitCompleteCalled.Value + 1
             })
@@ -3044,7 +3084,7 @@ let private sharedCases: Case list = [
         | other -> expect (sprintf "expected 1 admit fault, got %d" other.Length) false
 
         let throwingCompleteHost =
-            ServerHost.defaults admit
+            ServerHost.defaults BodyLimit.Unbounded admit
             |> ServerHost.withComplete (fun _ _ _ -> async { return raise completeBoom })
             |> ServerHost.withOnFault recordFault
 
@@ -3072,13 +3112,17 @@ let private sharedCases: Case list = [
             | Error e -> failwithf "%A" e
 
         let batchHost =
-            ServerHost.defaults (fun p a ->
-                match a.Arguments with
-                | [ "sku", VStr "admit-boom" ] -> async { return raise admitBoom }
+            ServerHost.defaults BodyLimit.Unbounded (fun p a ->
+                match a.Kind with
+                | AdmissionKind.Call {
+                                         Arguments = [ "sku", VStr "admit-boom" ]
+                                     } -> async { return raise admitBoom }
                 | _ -> admit p a)
             |> ServerHost.withComplete (fun _ a _ -> async {
-                match a.Arguments with
-                | [ "sku", VStr "complete-boom" ] -> return raise completeBoom
+                match a.Kind with
+                | AdmissionKind.Call {
+                                         Arguments = [ "sku", VStr "complete-boom" ]
+                                     } -> return raise completeBoom
                 | _ -> ()
             })
             |> ServerHost.withOnFault recordFault
@@ -3396,7 +3440,7 @@ let private sharedCases: Case list = [
         let completeCalled = ref 0
 
         let watchingHost =
-            ServerHost.defaults (fun p a ->
+            ServerHost.defaults BodyLimit.Unbounded (fun p a ->
                 admitCalled.Value <- admitCalled.Value + 1
                 admit p a)
             |> ServerHost.withComplete (fun _ _ _ -> async { completeCalled.Value <- completeCalled.Value + 1 })
@@ -3608,7 +3652,7 @@ let private sharedCases: Case list = [
         let sinkHits = ref 0
 
         let explodingSinkHost =
-            ServerHost.defaults admit
+            ServerHost.defaults BodyLimit.Unbounded admit
             |> ServerHost.withOnFault (fun _ _ _ ->
                 sinkHits.Value <- sinkHits.Value + 1
                 failwith "sink-itself-exploded")
@@ -3806,7 +3850,7 @@ let private sharedCases: Case list = [
                 | Error e -> failwithf "%A" e
 
             let cancelHost =
-                ServerHost.defaults (fun p a -> async {
+                ServerHost.defaults BodyLimit.Unbounded (fun p a -> async {
                     if cancelIn = "admit" then
                         cts.Cancel()
                         return raise (System.OperationCanceledException())
@@ -3854,7 +3898,9 @@ let private sharedCases: Case list = [
                 | Ok t -> t
                 | Error e -> failwithf "%A" e
 
-            let cancelHost = ServerHost.defaults admit |> ServerHost.withOnFault recordFault
+            let cancelHost =
+                ServerHost.defaults BodyLimit.Unbounded admit
+                |> ServerHost.withOnFault recordFault
 
             let cborCountBody =
                 match Request.writeBinary Inventory.Methods.count.Method [] with
@@ -3930,18 +3976,20 @@ let private sharedCases: Case list = [
                 | Error e -> failwithf "%A" e
 
             let batchHost =
-                ServerHost.defaults (fun p a -> async {
-                    if cancelIn = "admit" && a.Arguments = [ "sku", VStr "first" ] then
+                ServerHost.defaults BodyLimit.Unbounded (fun p a -> async {
+                    match a.Kind with
+                    | AdmissionKind.Call { Arguments = [ "sku", VStr "first" ] } when cancelIn = "admit" ->
                         cts.Cancel()
                         return raise (System.OperationCanceledException())
-                    else
-                        return! admit p a
+                    | _ -> return! admit p a
                 })
                 |> ServerHost.withBatchConcurrency 1
                 |> ServerHost.withComplete (fun _ a _ -> async {
-                    if cancelIn = "complete" && a.Arguments = [ "sku", VStr "first" ] then
+                    match a.Kind with
+                    | AdmissionKind.Call { Arguments = [ "sku", VStr "first" ] } when cancelIn = "complete" ->
                         cts.Cancel()
                         return raise (System.OperationCanceledException())
+                    | _ -> ()
                 })
                 |> ServerHost.withOnFault recordFault
 
@@ -4019,7 +4067,7 @@ let private sharedCases: Case list = [
                 | Error e -> failwithf "%A" e
 
             let concurrentHost =
-                ServerHost.defaults admit
+                ServerHost.defaults BodyLimit.Unbounded admit
                 |> ServerHost.withBatchConcurrency 2
                 |> ServerHost.withOnFault recordFault
 
@@ -4091,7 +4139,7 @@ let private sharedCases: Case list = [
                 | Error e -> failwithf "%A" e
 
             let cancelJobHost =
-                ServerHost.defaults (fun _ _ -> async {
+                ServerHost.defaults BodyLimit.Unbounded (fun _ _ -> async {
                     jobCts.Cancel()
                     return raise (System.OperationCanceledException())
                 })
@@ -4122,7 +4170,10 @@ let private sharedCases: Case list = [
                 | Ok t -> t
                 | Error e -> failwithf "%A" e
 
-            let streamHost = ServerHost.defaults admit |> ServerHost.withOnFault recordFault
+            let streamHost =
+                ServerHost.defaults BodyLimit.Unbounded admit
+                |> ServerHost.withOnFault recordFault
+
             let jobs = JobStore<Principal>((fun () -> "unused"), ignore)
 
             let streamReq: ServerRequest = {
@@ -4150,6 +4201,288 @@ let private sharedCases: Case list = [
             | ServerAnswer.Reply r -> expect $"expected streaming answer, got {r.Status}" false
 
         equal expect "no cancellation path reached OnFault" 0 (lock testSync (fun () -> faults.Count))
+
+    case
+        "watching a job passes host.Admit naming the job's method, refuses without reading, and excludes recorded replies"
+    <| fun expect ->
+        let profiles =
+            match
+                Server.registerProfiles
+                    (Inventory.entries implementation)
+                    (Inventory.jobs implementation)
+                    (Inventory.streams implementation)
+            with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let jobs = JobStore<Principal>((fun () -> "job-admit-1"), fun start -> start ())
+        let seenAdmissions = ResizeArray<Principal * Admission>()
+        let completions = ResizeArray<Admission>()
+        let faults = ResizeArray<string * Principal * exn>()
+
+        let mutable nextWatchDecision: (Principal -> Admission -> Async<AdmissionResult<string>>) option =
+            None
+
+        let watchHost =
+            ServerHost.defaults (BodyLimit.Bytes 4096) (fun principal admission -> async {
+                seenAdmissions.Add(principal, admission)
+
+                match admission.Kind, nextWatchDecision with
+                | AdmissionKind.Watch _, Some decide -> return! decide principal admission
+                | _ -> return! admit principal admission
+            })
+            |> ServerHost.withComplete (fun _ admission _ -> async { completions.Add admission })
+            |> ServerHost.withOnFault (fun m p ex -> faults.Add(m, p, ex))
+
+        let watchReq (handle: string) : ServerRequest = {
+            Method = "POST"
+            Route = Job.WatchRoute
+            Headers = [ "Content-Type", "application/json"; "Accept", Stream.MediaType ]
+            Body = Hash.utf8Bytes $"""{{"handle":"{handle}"}}"""
+        }
+
+        // Start a job as clerk; it completes immediately with [| 1uy; 2uy; 3uy |].
+        match now (Server.serveProfiles watchHost jobs profiles clerk (request "Inventory/export" "{}")) with
+        | ServerAnswer.Reply r -> equal expect "job start status" 202 r.Status
+        | ServerAnswer.Streaming _ -> expect "job start must not stream" false
+
+        seenAdmissions.Clear()
+        completions.Clear()
+
+        // 1. Unknown handle and foreign principal's handle both answer 404 NotFound without calling Admit (spec 13.2/13.5).
+        match now (Server.serveProfiles watchHost jobs profiles clerk (watchReq "no-such-handle")) with
+        | ServerAnswer.Reply r ->
+            equal expect "unknown handle status" 404 r.Status
+
+            equal
+                expect
+                "unknown handle envelope"
+                (Ok(CallError.Rejected(Category.NotFound, "no job is held under this handle")))
+                (envelope r)
+        | ServerAnswer.Streaming _ -> expect "unknown handle must not stream" false
+
+        match now (Server.serveProfiles watchHost jobs profiles reader (watchReq "job-admit-1")) with
+        | ServerAnswer.Reply r ->
+            equal expect "foreign principal status" 404 r.Status
+
+            equal
+                expect
+                "foreign principal envelope"
+                (Ok(CallError.Rejected(Category.NotFound, "no job is held under this handle")))
+                (envelope r)
+        | ServerAnswer.Streaming _ -> expect "foreign principal must not stream" false
+
+        equal expect "neither unknown nor foreign handle called Admit" 0 seenAdmissions.Count
+
+        // 2. A watch the host refuses (e.g. authority withdrawn after start) is refused and reads nothing.
+        let authRefusal = CallError.Rejected(Category.Auth, "stock.export was revoked")
+
+        nextWatchDecision <- Some(fun _ _ -> async { return AdmissionResult.Refuse authRefusal })
+
+        match now (Server.serveProfiles watchHost jobs profiles clerk (watchReq "job-admit-1")) with
+        | ServerAnswer.Reply r ->
+            equal expect "refused watch status" 403 r.Status
+            equal expect "refused watch envelope" (Ok authRefusal) (envelope r)
+            expect "refused watch leaks no job state" (not (r.Body.Value.Contains "succeeded"))
+        | ServerAnswer.Streaming _ -> expect "refused watch must not stream" false
+
+        equal expect "refused watch called Admit once" 1 seenAdmissions.Count
+
+        equal
+            expect
+            "refused watch passed job method and Watch kind"
+            (clerk, "Inventory.export", AdmissionKind.Watch "job-admit-1")
+            (let p, a = seenAdmissions.[0] in p, MethodDescriptor.name a.Method, a.Kind)
+
+        equal expect "refused watch did not call Complete" 0 completions.Count
+        seenAdmissions.Clear()
+
+        // 3. Rate-limit refusal on $watch answers 429 and reads nothing.
+        let rateRefusal = CallError.Rejected(Category.RateLimit 30, "too many watches")
+        nextWatchDecision <- Some(fun _ _ -> async { return AdmissionResult.Refuse rateRefusal })
+
+        match now (Server.serveProfiles watchHost jobs profiles clerk (watchReq "job-admit-1")) with
+        | ServerAnswer.Reply r ->
+            equal expect "rate-limited watch status" 429 r.Status
+            equal expect "rate-limited watch envelope" (Ok rateRefusal) (envelope r)
+        | ServerAnswer.Streaming _ -> expect "rate-limited watch must not stream" false
+
+        seenAdmissions.Clear()
+
+        // 4. RecordedReply is never replayed for a watch: any Replay case answers 500 host fault and reads nothing.
+        for label, recorded in
+            [
+                "Result", RecordedReply.Result(Some "7")
+                "Job",
+                RecordedReply.Job {
+                    Handle = "job-admit-1"
+                    State = JobState.Queued
+                }
+                "Error", RecordedReply.Error(CallError.Refused(RefusalReason.Policy, "recorded"))
+            ] do
+            nextWatchDecision <- Some(fun _ _ -> async { return AdmissionResult.Replay recorded })
+
+            match now (Server.serveProfiles watchHost jobs profiles clerk (watchReq "job-admit-1")) with
+            | ServerAnswer.Reply r -> equal expect $"Replay({label}) on watch answers 500" 500 r.Status
+            | ServerAnswer.Streaming _ -> expect $"Replay({label}) on watch must not stream" false
+
+        seenAdmissions.Clear()
+
+        // 5. Throwing Admit on $watch reports once to OnFault and answers 500 without leaking exception text.
+        let watchBoom = System.InvalidOperationException("secret-watch-admit-boom")
+        nextWatchDecision <- Some(fun _ _ -> async { return raise watchBoom })
+
+        match now (Server.serveProfiles watchHost jobs profiles clerk (watchReq "job-admit-1")) with
+        | ServerAnswer.Reply r ->
+            equal expect "throwing watch admit status" 500 r.Status
+
+            equal
+                expect
+                "throwing watch admit envelope"
+                (Ok(CallError.Rejected(Category.System, "the host failed")))
+                (envelope r)
+
+            expect "throwing watch admit leaks no secret" (not (r.Body.Value.Contains "secret-watch-admit-boom"))
+        | ServerAnswer.Streaming _ -> expect "throwing watch admit must not stream" false
+
+        equal expect "throwing watch admit reported once to OnFault" 1 faults.Count
+
+        equal
+            expect
+            "throwing watch admit fault details"
+            ("Inventory.export", clerk, "secret-watch-admit-boom")
+            (let m, p, ex = faults.[0] in m, p, ex.Message)
+
+        faults.Clear()
+        seenAdmissions.Clear()
+
+        // 6. Request cancellation during watch Admit ends as cancelled without calling OnFault.
+        use watchCts = new System.Threading.CancellationTokenSource()
+
+        nextWatchDecision <-
+            Some(fun _ _ -> async {
+                watchCts.Cancel()
+                return raise (System.OperationCanceledException())
+            })
+
+        let cancelOutcome = ref (None: string option)
+
+        Async.StartWithContinuations(
+            Server.serveProfiles watchHost jobs profiles clerk (watchReq "job-admit-1"),
+            (fun _ -> cancelOutcome.Value <- Some "ok"),
+            (fun ex -> cancelOutcome.Value <- Some $"ex:{ex.GetType().Name}"),
+            (fun _ -> cancelOutcome.Value <- Some "cancelled"),
+            watchCts.Token
+        )
+
+        equal expect "cancelled watch admit ended via ccont" (Some "cancelled") cancelOutcome.Value
+        equal expect "cancelled watch admit did not call OnFault" 0 faults.Count
+        seenAdmissions.Clear()
+
+        // 7. A watch the host admits behaves as today: streams the terminal job document and end frame, without Complete.
+        nextWatchDecision <- None
+
+        match now (Server.serveProfiles watchHost jobs profiles clerk (watchReq "job-admit-1")) with
+        | ServerAnswer.Reply r -> expect $"admitted watch should stream, got {r.Status}" false
+        | ServerAnswer.Streaming streaming ->
+            equal expect "admitted watch status" 200 streaming.Status
+            let chunks = ResizeArray<byte[]>()
+
+            now (
+                streaming.Body(fun bytes -> async {
+                    chunks.Add bytes
+                    return true
+                })
+            )
+
+            let body = chunks |> Seq.collect id |> Array.ofSeq
+
+            match Stream.read (Job.ofJson Inventory.Methods.export.Method) body with
+            | Ok frames ->
+                equal expect "admitted watch frame count" 2 frames.Length
+
+                match frames.[0] with
+                | Frame.Item job ->
+                    equal expect "watched handle" "job-admit-1" job.Handle
+                    equal expect "watched terminal state" (JobState.Succeeded(Some "\"AQID\"")) job.State
+                | other -> expect (sprintf "expected item frame, got %A" other) false
+
+                equal expect "admitted watch ends with Frame.End" Frame.End frames.[1]
+            | Error e -> expect (sprintf "watch stream read failed: %A" e) false
+
+        equal expect "admitted watch called Admit once" 1 seenAdmissions.Count
+        equal expect "admitted watch did not call Complete" 0 completions.Count
+
+        // 8. A job forgotten while Admit is awaiting answers 404 NotFound once Admit returns Run.
+        nextWatchDecision <-
+            Some(fun _ _ -> async {
+                jobs.Forget "job-admit-1"
+                return AdmissionResult.Run "clerk"
+            })
+
+        match now (Server.serveProfiles watchHost jobs profiles clerk (watchReq "job-admit-1")) with
+        | ServerAnswer.Reply r ->
+            equal expect "forgotten during admit status" 404 r.Status
+
+            equal
+                expect
+                "forgotten during admit envelope"
+                (Ok(CallError.Rejected(Category.NotFound, "no job is held under this handle")))
+                (envelope r)
+        | ServerAnswer.Streaming _ -> expect "forgotten during admit must not stream" false
+
+    case "a ServerHost states its BodyLimit explicitly and enforces Bytes vs Unbounded"
+    <| fun expect ->
+        // Compile-time signature check: ServerHost.defaults requires a BodyLimit argument.
+        let defaultsFn
+            : BodyLimit -> (Principal -> Admission -> Async<AdmissionResult<string>>) -> ServerHost<Principal, string> =
+            ServerHost.defaults
+
+        let boundedHost = defaultsFn (BodyLimit.Bytes 20) admit
+        let unboundedHost = defaultsFn BodyLimit.Unbounded admit
+        let resizedHost = boundedHost |> ServerHost.withMaxBodyBytes (BodyLimit.Bytes 128)
+
+        equal expect "bounded host stores Bytes" (BodyLimit.Bytes 20) boundedHost.MaxBodyBytes
+        equal expect "unbounded host stores Unbounded" BodyLimit.Unbounded unboundedHost.MaxBodyBytes
+        equal expect "withMaxBodyBytes updates limit" (BodyLimit.Bytes 128) resizedHost.MaxBodyBytes
+
+        // Body > 20 bytes is refused 413 under BodyLimit.Bytes 20 and accepted under BodyLimit.Unbounded.
+        let bigBody = """{"quantity":1,"sku":"A-1"}"""
+        expect "test body exceeds 20 bytes" (bigBody.Length > 20)
+
+        let refusedReply =
+            now (Server.serve boundedHost table clerk (request "Inventory/reserve" bigBody))
+
+        equal expect "bounded host refuses oversized body with 413" 413 refusedReply.Status
+
+        match envelope refusedReply with
+        | Ok(CallError.Decode(DecodeSubject.Arguments, [ err ])) ->
+            equal expect "oversized body decode code" DecodeCode.LimitExceeded err.Code
+        | other -> expect (sprintf "expected LimitExceeded decode error, got %A" other) false
+
+        let acceptedReply =
+            now (Server.serve unboundedHost table clerk (request "Inventory/reserve" bigBody))
+
+        equal expect "unbounded host accepts body" 200 acceptedReply.Status
+
+        // Bounded host also enforces BodyLimit on $watch.
+        let profiles =
+            match Server.registerProfiles [] (Inventory.jobs implementation) [] with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let jobs = JobStore<Principal>((fun () -> "unused"), ignore)
+
+        let bigWatchReq: ServerRequest = {
+            Method = "POST"
+            Route = Job.WatchRoute
+            Headers = [ "Content-Type", "application/json"; "Accept", Stream.MediaType ]
+            Body = Hash.utf8Bytes """{"handle":"a-handle-longer-than-twenty-bytes"}"""
+        }
+
+        match now (Server.serveProfiles boundedHost jobs profiles clerk bigWatchReq) with
+        | ServerAnswer.Reply r -> equal expect "bounded host refuses oversized $watch with 413" 413 r.Status
+        | ServerAnswer.Streaming _ -> expect "oversized $watch must not stream" false
 ]
 
 #if FABLE_COMPILER
@@ -4596,7 +4929,9 @@ let private threadedCases: Case list = [
         let recordFault m p ex =
             lock testSync (fun () -> faults.Add(m, p, ex))
 
-        let faultHost = ServerHost.defaults admit |> ServerHost.withOnFault recordFault
+        let faultHost =
+            ServerHost.defaults BodyLimit.Unbounded admit
+            |> ServerHost.withOnFault recordFault
 
         // 1. Single call awaiting a Task bound to the request's own CancellationToken.
         let started = new System.Threading.ManualResetEventSlim(false)
@@ -4795,6 +5130,36 @@ let private threadedCases: Case list = [
 
         equal expect "local TaskCanceledException answers 500" 500 localFaultReply.Status
         equal expect "local TaskCanceledException reached OnFault once" 1 (lock testSync (fun () -> faults.Count))
+
+    case "no public ServerHost builder returns a ServerHost without requiring a BodyLimit or an existing ServerHost"
+    <| fun expect ->
+        let hostType = typeof<ServerHost<Principal, string>>
+
+        match hostType.GetProperty("MaxBodyBytes") with
+        | null -> expect "ServerHost has MaxBodyBytes property" false
+        | prop -> equal expect "MaxBodyBytes has type BodyLimit" typeof<BodyLimit> prop.PropertyType
+
+        match hostType.Assembly.GetType("Fuaran.RPC.ServerHost") with
+        | null -> expect "ServerHost module exists" false
+        | serverHostModule ->
+            for m in
+                serverHostModule.GetMethods(
+                    System.Reflection.BindingFlags.Public ||| System.Reflection.BindingFlags.Static
+                ) do
+                if
+                    m.ReturnType.IsGenericType
+                    && m.ReturnType.GetGenericTypeDefinition() = typedefof<ServerHost<_, _>>
+                then
+                    let ps = m.GetParameters()
+
+                    let requiresLimitOrHost =
+                        ps
+                        |> Array.exists (fun p ->
+                            p.ParameterType = typeof<BodyLimit>
+                            || (p.ParameterType.IsGenericType
+                                && p.ParameterType.GetGenericTypeDefinition() = typedefof<ServerHost<_, _>>))
+
+                    expect $"ServerHost.{m.Name} must require BodyLimit or an existing ServerHost" requiresLimitOrHost
 ]
 #endif
 

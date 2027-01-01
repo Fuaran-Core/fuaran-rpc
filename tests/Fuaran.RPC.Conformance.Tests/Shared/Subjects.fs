@@ -174,7 +174,7 @@ let private post (route: string) (headers: (string * string) list) (body: byte[]
 }
 
 let private admitAll: ServerHost<unit, unit> = {
-    MaxBodyBytes = None
+    MaxBodyBytes = BodyLimit.Unbounded
     BatchConcurrency = ServerHost.DefaultBatchConcurrency
     Admit = fun () _ -> async { return AdmissionResult.Run() }
     Complete = ServerHost.noComplete
@@ -199,7 +199,7 @@ let private readBy
     let admitted = ref None
 
     let host: ServerHost<unit, unit> = {
-        MaxBodyBytes = None
+        MaxBodyBytes = BodyLimit.Unbounded
         BatchConcurrency = ServerHost.DefaultBatchConcurrency
         Admit =
             fun () admission ->
@@ -220,9 +220,10 @@ let private readBy
     match admitted.Value with
     | Some admission when MethodDescriptor.name admission.Method <> MethodDescriptor.name d ->
         Error(mismatch $"the server admitted {MethodDescriptor.name admission.Method}")
-    | Some admission when Server.statedVersion headers <> Some admission.Version ->
-        Error(mismatch $"the server read the request under version {admission.Version}")
-    | Some admission -> Ok admission.Arguments
+    | Some { Kind = AdmissionKind.Call call } when Server.statedVersion headers <> Some call.Version ->
+        Error(mismatch $"the server read the request under version {call.Version}")
+    | Some { Kind = AdmissionKind.Call call } -> Ok call.Arguments
+    | Some { Kind = AdmissionKind.Watch handle } -> Error(mismatch $"the server admitted a watch of {handle}")
     | None ->
         match reply.Status, reply.Body |> Option.map Envelope.read with
         | 400, Some(Ok(CallError.Decode(DecodeSubject.Arguments, [ refusal ]))) when framed reply -> Error refusal
@@ -677,7 +678,7 @@ let profileServer (document: ContractDocument) : ProfileSubject =
         let admissions = ResizeArray<Admission>()
 
         let host: ServerHost<unit, unit> = {
-            MaxBodyBytes = None
+            MaxBodyBytes = BodyLimit.Unbounded
             BatchConcurrency = 1
             Admit =
                 fun () admission ->
@@ -708,7 +709,12 @@ let profileServer (document: ContractDocument) : ProfileSubject =
                     match served bytes with
                     | reply, admissions when reply.Status = 200 ->
                         Ok [
-                            for a in admissions -> MethodDescriptor.name a.Method, a.Version, a.Arguments, a.Key
+                            for a in admissions ->
+                                match a.Kind with
+                                | AdmissionKind.Call call ->
+                                    MethodDescriptor.name a.Method, call.Version, call.Arguments, call.Key
+                                | AdmissionKind.Watch handle ->
+                                    failwith $"unexpected watch admission for {handle} in batch"
                         ]
                     | reply, _ -> Error(refusalOf reply))
             AnswerCall =
@@ -722,7 +728,9 @@ let profileServer (document: ContractDocument) : ProfileSubject =
                             ])
 
                     match served (Hash.utf8Bytes body) with
-                    | _, [ admission ] -> Ok admission.Arguments
+                    | _, [ { Kind = AdmissionKind.Call call } ] -> Ok call.Arguments
+                    | _, [ { Kind = AdmissionKind.Watch handle } ] ->
+                        failwith $"unexpected watch admission for {handle} in batch"
                     | reply, [] when reply.Status = 200 ->
                         match
                             reply.Body
@@ -775,7 +783,7 @@ let profileServer (document: ContractDocument) : ProfileSubject =
                             ])
 
                     let host: ServerHost<unit, unit> = {
-                        MaxBodyBytes = None
+                        MaxBodyBytes = BodyLimit.Unbounded
                         BatchConcurrency = 1
                         Admit = fun () _ -> async { return AdmissionResult.Run() }
                         Complete = ServerHost.noComplete
