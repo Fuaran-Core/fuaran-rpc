@@ -148,10 +148,14 @@ through `ServerHost`: the largest body it reads, the maximum concurrency of cont
 request (`BatchConcurrency`, defaulting to `8` in `ServerHost.defaults`; `1` runs every batch call strictly serially),
 the admission of each call (`Admit`, returning `AdmissionResult.Run context`, `AdmissionResult.Refuse error`, or
 `AdmissionResult.Replay reply` to answer a `RecordedReply` from the host's record without running the method), where the
-authority the method declares, policy, replay records and rate limits are judged, and a completion hook (`Complete`,
+authority the method declares, policy, replay records and rate limits are judged, a completion hook (`Complete`,
 defaulting to `ServerHost.noComplete` and set with `ServerHost.withComplete`) handed each admitted call's `CallOutcome`
 (`CallOutcome.Replied reply` or `CallOutcome.StreamOpened`, once per call and once per `$batch` member) and awaited
-before the reply leaves:
+before the reply leaves, and a fault sink (`OnFault`, defaulting to `ServerHost.noFault` and set with
+`ServerHost.withOnFault`) called once with `(methodName, principal, ex)` whenever any host-supplied function (argument
+decoder, admission, method handler, result encoder, job start or work, stream opening or producer, or completion hook)
+raises an exception while the request's own `Async.CancellationToken` is not cancelled (exceptions raised by `OnFault`
+itself are contained and never alter the reply):
 
 ```fsharp
 let table = Server.register (Shop.Contracts.Catalogue.entries implementation) |> Result.defaultWith (failwithf "%A")
@@ -159,8 +163,15 @@ let host =
     ServerHost.defaults (fun principal admission -> admit principal admission)
     |> ServerHost.withMaxBodyBytes (Some 65536)
     |> ServerHost.withComplete (fun principal admission outcome -> recordOutcome principal admission outcome)
+    |> ServerHost.withOnFault (fun methodName principal ex -> logError methodName principal ex)
 let! reply = Server.serve host table principal { Method = "POST"; Route = route; Headers = headers; Body = bytes }
 ```
+
+Every host-supplied argument decoder runs inside the guard across single calls, binary calls, `$batch` members, job
+starts and stream openings: a throwing decoder reports to `OnFault` once and answers `CallError.Decode` with subject
+`Arguments` (`InvalidJson` at the empty path, HTTP 400) without leaking exception text. When the request's own
+`Async.CancellationToken` is cancelled, calls, batches, job starts and stream bodies end as cancelled without invoking
+`OnFault` or `Complete`, and a `$batch` stops without running any further member.
 
 The host's HTTP adapter turns its framework's request into a `ServerRequest` (the route below where the methods are
 mounted, header values with the white space around them removed) and writes the `ServerReply` back.

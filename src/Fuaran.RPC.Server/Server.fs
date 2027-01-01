@@ -115,6 +115,12 @@ type ServerHost<'Principal, 'Context> = {
     /// awaited before the reply leaves so a host's record can be durable before any caller sees the answer. If it
     /// raises, the call is answered `Rejected` with category `System` ("the host failed") without the exception's text.
     Complete: 'Principal -> Admission -> CallOutcome -> Async<unit>
+    /// Told once, with the method's name (`<contract>.<method>`), the principal and the exception, whenever a
+    /// host-supplied function (argument decoder, admission, method handler, result encoder, job start or job work,
+    /// stream opening or producer, or completion hook) raises an exception while the request's own
+    /// `Async.CancellationToken` is not cancelled. An exception raised by this sink is contained and never changes
+    /// the reply.
+    OnFault: string -> 'Principal -> exn -> unit
 }
 
 /// Defaults and builders for `ServerHost`.
@@ -130,8 +136,11 @@ module ServerHost =
     /// A completion hook that records nothing and completes at once.
     let noComplete (_: 'Principal) (_: Admission) (_: CallOutcome) : Async<unit> = completedUnit
 
+    /// A fault sink that discards reported faults.
+    let noFault (_: string) (_: 'Principal) (_: exn) : unit = ()
+
     /// Build a `ServerHost` with `MaxBodyBytes = None`, `BatchConcurrency = DefaultBatchConcurrency` (`8`),
-    /// `Complete = noComplete`, and the admission given.
+    /// `Complete = noComplete`, `OnFault = noFault`, and the admission given.
     let defaults
         (admit: 'Principal -> Admission -> Async<AdmissionResult<'Context>>)
         : ServerHost<'Principal, 'Context> =
@@ -140,6 +149,7 @@ module ServerHost =
             BatchConcurrency = DefaultBatchConcurrency
             Admit = admit
             Complete = noComplete
+            OnFault = noFault
         }
 
     /// Set `MaxBodyBytes` on a `ServerHost`.
@@ -168,6 +178,13 @@ module ServerHost =
         (host: ServerHost<'Principal, 'Context>)
         : ServerHost<'Principal, 'Context> =
         { host with Complete = complete }
+
+    /// Set `OnFault` on a `ServerHost`.
+    let withOnFault
+        (onFault: string -> 'Principal -> exn -> unit)
+        (host: ServerHost<'Principal, 'Context>)
+        : ServerHost<'Principal, 'Context> =
+        { host with OnFault = onFault }
 
 /// Why a table does not register an entry (section 5.6, check 1, and section 8.2).
 [<RequireQualifiedAccess>]
@@ -737,6 +754,142 @@ module Server =
     /// What the host's own code raised is the host's fault, and its text stays on the server.
     let private failed: ServerReply = errorReply hostFailed
 
+    let private decodeFailed: CallError =
+        CallError.Decode(
+            DecodeSubject.Arguments,
+            [
+                DecodeError.make DecodeCode.InvalidJson "an arguments document" "the arguments could not be read"
+            ]
+        )
+
+    let private toOce (ex: exn) : OperationCanceledException =
+        match ex with
+        | :? OperationCanceledException as oce -> oce
+        | _ -> OperationCanceledException()
+
+    let private cancelAsync (oce: OperationCanceledException) : Async<'T> =
+        Async.FromContinuations(fun (_, _, ccont) -> ccont oce)
+
+    let private reportFault
+        (host: ServerHost<'Principal, 'Context>)
+        (methodName: string)
+        (principal: 'Principal)
+        (ex: exn)
+        : unit =
+        try
+            host.OnFault methodName principal ex
+        with _ ->
+            ()
+
+    /// Run a host-supplied argument decoder under cancellation and fault guards. A decoder that raises while `ct` is
+    /// not cancelled reaches `host.OnFault` once and answers the specification's `Arguments` decode error (`InvalidJson`
+    /// at the empty path) without leaking exception text. When `ct` is cancelled the call ends as cancelled without
+    /// reaching `host.OnFault`.
+    let private guardDecode
+        (ct: Threading.CancellationToken)
+        (host: ServerHost<'Principal, 'Context>)
+        (d: MethodDescriptor)
+        (principal: 'Principal)
+        (read: string -> Result<'Read, CallError>)
+        (text: string)
+        : Async<Result<'Read, CallError>> =
+        async {
+            if ct.IsCancellationRequested then
+                return! cancelAsync (OperationCanceledException())
+            else
+                try
+                    let result = read text
+
+                    if ct.IsCancellationRequested then
+                        return! cancelAsync (OperationCanceledException())
+                    else
+                        return result
+                with ex ->
+                    if ct.IsCancellationRequested then
+                        return! cancelAsync (toOce ex)
+                    else
+                        reportFault host (MethodDescriptor.name d) principal ex
+                        return Error decodeFailed
+        }
+
+    /// Run a host-supplied async operation under cancellation and fault guards. When `ct` is cancelled, ends as
+    /// cancelled (`ccont`) without calling `host.OnFault`. When `ct` is not cancelled and the operation raises `ex`
+    /// (synchronously or asynchronously), reports `ex` once to `host.OnFault` and resumes with `onFault`. When `ct` is
+    /// not cancelled and the operation cancels internally via `ccont`, resumes with `onInternalCancel` without calling
+    /// `host.OnFault`.
+    let private guardHostAsync
+        (ct: Threading.CancellationToken)
+        (host: ServerHost<'Principal, 'Context>)
+        (d: MethodDescriptor)
+        (principal: 'Principal)
+        (onFault: 'T)
+        (onInternalCancel: 'T)
+        (start: unit -> Async<'T>)
+        : Async<'T> =
+        Async.FromContinuations(fun (resume, _, ccont) ->
+            if ct.IsCancellationRequested then
+                ccont (OperationCanceledException())
+            else
+                let handleEx (ex: exn) =
+                    if ct.IsCancellationRequested then
+                        ccont (toOce ex)
+                    else
+                        reportFault host (MethodDescriptor.name d) principal ex
+                        resume onFault
+
+                let handleCancel (oce: OperationCanceledException) =
+                    if ct.IsCancellationRequested then
+                        ccont oce
+                    else
+                        resume onInternalCancel
+
+                let workflow =
+                    try
+                        Some(start ())
+                    with ex ->
+                        handleEx ex
+                        None
+
+                match workflow with
+                | None -> ()
+                | Some wf ->
+                    Async.StartWithContinuations(
+                        wf,
+                        (fun value ->
+                            if ct.IsCancellationRequested then
+                                ccont (OperationCanceledException())
+                            else
+                                resume value),
+                        handleEx,
+                        handleCancel,
+                        ct
+                    ))
+
+    let private guardAdmit
+        (ct: Threading.CancellationToken)
+        (host: ServerHost<'Principal, 'Context>)
+        (d: MethodDescriptor)
+        (principal: 'Principal)
+        (admission: Admission)
+        : Async<Result<AdmissionResult<'Context>, CallError>> =
+        guardHostAsync ct host d principal (Error hostFailed) (Error CallError.Cancelled) (fun () -> async {
+            let! decided = host.Admit principal admission
+            return Ok decided
+        })
+
+    let private guardComplete
+        (ct: Threading.CancellationToken)
+        (host: ServerHost<'Principal, 'Context>)
+        (d: MethodDescriptor)
+        (principal: 'Principal)
+        (admission: Admission)
+        (outcome: CallOutcome)
+        : Async<Result<unit, CallError>> =
+        guardHostAsync ct host d principal (Error hostFailed) (Error CallError.Cancelled) (fun () -> async {
+            do! host.Complete principal admission outcome
+            return Ok()
+        })
+
     /// Check 2 of section 5.6: the request is a `POST`.
     let private posted (request: ServerRequest) : Result<unit, ServerReply> =
         if request.Method = "POST" then
@@ -818,6 +971,8 @@ module Server =
         (request: ServerRequest)
         : Async<ServerReply * byte[] option> =
         async {
+            let! ct = Async.CancellationToken
+
             match tryEntry table request.Route with
             | Some entry ->
                 let d = entry.Method
@@ -863,7 +1018,9 @@ module Server =
                             match text with
                             | Error refusal -> return refusedAt refusal, None
                             | Ok text ->
-                                match entry.Read text with
+                                let! readResult = guardDecode ct host d principal entry.Read text
+
+                                match readResult with
                                 | Error refused -> return errorReply refused, None
                                 | Ok call ->
                                     let admission: Admission = {
@@ -873,31 +1030,35 @@ module Server =
                                         Key = statedKey request.Headers
                                     }
 
-                                    try
-                                        let! decided = host.Admit principal admission
+                                    let! decidedResult = guardAdmit ct host d principal admission
 
-                                        match decided with
-                                        | AdmissionResult.Refuse refused -> return errorReply refused, None
-                                        | AdmissionResult.Replay recorded ->
-                                            let finalReply, binaryBody =
-                                                settledRecordedCall d recorded |> prepareCallReply encoding d
+                                    match decidedResult with
+                                    | Error err -> return errorReply err, None
+                                    | Ok(AdmissionResult.Refuse refused) -> return errorReply refused, None
+                                    | Ok(AdmissionResult.Replay recorded) ->
+                                        let finalReply, binaryBody =
+                                            settledRecordedCall d recorded |> prepareCallReply encoding d
 
-                                            return replyOfCallReply finalReply, binaryBody
-                                        | AdmissionResult.Run context ->
-                                            let! rawAnswer = async {
-                                                try
-                                                    return! call.Run context
-                                                with _ ->
-                                                    return Error hostFailed
-                                            }
+                                        return replyOfCallReply finalReply, binaryBody
+                                    | Ok(AdmissionResult.Run context) ->
+                                        let! rawAnswer =
+                                            guardHostAsync
+                                                ct
+                                                host
+                                                d
+                                                principal
+                                                (Error hostFailed)
+                                                (Error CallError.Cancelled)
+                                                (fun () -> call.Run context)
 
-                                            let finalReply, binaryBody =
-                                                settled d rawAnswer |> prepareCallReply encoding d
+                                        let finalReply, binaryBody = settled d rawAnswer |> prepareCallReply encoding d
 
-                                            do! host.Complete principal admission (outcomeOfCallReply finalReply)
-                                            return replyOfCallReply finalReply, binaryBody
-                                    with _ ->
-                                        return failed, None
+                                        let! completed =
+                                            guardComplete ct host d principal admission (outcomeOfCallReply finalReply)
+
+                                        match completed with
+                                        | Ok() -> return replyOfCallReply finalReply, binaryBody
+                                        | Error err -> return errorReply err, None
             | _ -> return unknown request.Route, None
         }
 
@@ -1014,30 +1175,6 @@ module Server =
             }
     }
 
-    /// Run one batch call while isolating per-call exceptions (as `system` rejections) and per-call internal
-    /// cancellations (as `Cancelled` envelopes when `ct` itself was not cancelled), propagating cancellation only when
-    /// the outer batch request's `CancellationToken` has been cancelled.
-    let private guardBatchCall (ct: Threading.CancellationToken) (work: Async<CallReply>) : Async<CallReply> =
-        Async.FromContinuations(fun (resume, _, ccont) ->
-            if ct.IsCancellationRequested then
-                ccont (OperationCanceledException())
-            else
-                Async.StartWithContinuations(
-                    work,
-                    resume,
-                    (fun _ ->
-                        if ct.IsCancellationRequested then
-                            ccont (OperationCanceledException())
-                        else
-                            resume (Error hostFailed)),
-                    (fun oce ->
-                        if ct.IsCancellationRequested then
-                            ccont oce
-                        else
-                            resume (Error CallError.Cancelled)),
-                    ct
-                ))
-
     /// One resolved call of a batch, answered as the same call alone would be (section 11.3).
     let private batchCallEntry
         (ct: Threading.CancellationToken)
@@ -1047,13 +1184,18 @@ module Server =
         (entry: DispatchEntry<'Context>)
         : Async<CallReply> =
         async {
-            let d = entry.Method
+            if ct.IsCancellationRequested then
+                return! cancelAsync (OperationCanceledException())
+            else
+                let d = entry.Method
 
-            match Negotiation.serve d.Method.Serves (Some call.Schema) with
-            | Error unsupported -> return Error unsupported
-            | Ok version ->
-                try
-                    match entry.Read(Canonical.write Rendering.CrossHost call.Arguments) with
+                match Negotiation.serve d.Method.Serves (Some call.Schema) with
+                | Error unsupported -> return Error unsupported
+                | Ok version ->
+                    let! readResult =
+                        guardDecode ct host d principal entry.Read (Canonical.write Rendering.CrossHost call.Arguments)
+
+                    match readResult with
                     | Error refused -> return Error(sendable refused)
                     | Ok read ->
                         let admission: Admission = {
@@ -1063,18 +1205,30 @@ module Server =
                             Key = call.Key
                         }
 
-                        let! decided = host.Admit principal admission
+                        let! decidedResult = guardAdmit ct host d principal admission
 
-                        match decided with
-                        | AdmissionResult.Refuse refused -> return Error(sendable refused)
-                        | AdmissionResult.Replay recorded -> return settledRecordedCall d recorded
-                        | AdmissionResult.Run context ->
-                            let! rawAnswer = guardBatchCall ct (read.Run context)
+                        match decidedResult with
+                        | Error err -> return Error err
+                        | Ok(AdmissionResult.Refuse refused) -> return Error(sendable refused)
+                        | Ok(AdmissionResult.Replay recorded) -> return settledRecordedCall d recorded
+                        | Ok(AdmissionResult.Run context) ->
+                            let! rawAnswer =
+                                guardHostAsync
+                                    ct
+                                    host
+                                    d
+                                    principal
+                                    (Error hostFailed)
+                                    (Error CallError.Cancelled)
+                                    (fun () -> read.Run context)
+
                             let finalReply = settled d rawAnswer
-                            do! host.Complete principal admission (outcomeOfCallReply finalReply)
-                            return finalReply
-                with _ ->
-                    return Error hostFailed
+
+                            let! completed = guardComplete ct host d principal admission (outcomeOfCallReply finalReply)
+
+                            match completed with
+                            | Ok() -> return finalReply
+                            | Error err -> return Error err
         }
 
     let private isReadOnlyEffect (entry: DispatchEntry<'Context>) : bool =
@@ -1121,8 +1275,11 @@ module Server =
         elif limit <= 1 || total = 1 then
             async {
                 for i = 0 to total - 1 do
+                    if ct.IsCancellationRequested then
+                        return! cancelAsync (OperationCanceledException())
+
                     let targetIdx, work = span.[i]
-                    let! reply = guardBatchCall ct work
+                    let! reply = work
                     replies.[targetIdx] <- reply
             }
         else
@@ -1190,7 +1347,7 @@ module Server =
                                 let targetIdx, work = span.[i]
 
                                 Async.StartWithContinuations(
-                                    guardBatchCall ct work,
+                                    work,
                                     (fun reply ->
                                         let mutable regToDispose: IDisposable option = None
 
@@ -1242,7 +1399,11 @@ module Server =
                                         | ValueNone -> ()
                                         | ValueSome reg ->
                                             disposeRegistration reg
-                                            econt ex),
+
+                                            if ct.IsCancellationRequested then
+                                                ccont (toOce ex)
+                                            else
+                                                econt ex),
                                     cancelOuter,
                                     ct
                                 )
@@ -1278,18 +1439,22 @@ module Server =
         (request: ServerRequest)
         : Async<ServerReply> =
         async {
+            let! ct = Async.CancellationToken
+
             match framedFor MediaType request with
             | Error reply -> return reply
             | Ok() ->
                 match bodyText host request |> Result.bind Batch.read with
                 | Error refusal -> return refusedAt refusal
                 | Ok calls ->
-                    let! ct = Async.CancellationToken
                     let limit = max 1 host.BatchConcurrency
                     let replies = Array.create (List.length calls) (Error CallError.Cancelled)
                     let segments = partitionBatchCalls table calls
 
                     for segment in segments do
+                        if ct.IsCancellationRequested then
+                            return! cancelAsync (OperationCanceledException())
+
                         match segment with
                         | BatchSegment.ReadSpan items ->
                             let span =
@@ -1299,7 +1464,7 @@ module Server =
 
                             do! runReadSpan ct limit replies span
                         | BatchSegment.Barrier(idx, call, Some entry) ->
-                            let! reply = guardBatchCall ct (batchCallEntry ct host principal call entry)
+                            let! reply = batchCallEntry ct host principal call entry
                             replies.[idx] <- reply
                         | BatchSegment.Barrier(idx, call, None) ->
                             replies.[idx] <-
@@ -1309,6 +1474,9 @@ module Server =
                                         $"no method {call.Method} is registered"
                                     )
                                 )
+
+                    if ct.IsCancellationRequested then
+                        return! cancelAsync (OperationCanceledException())
 
                     match Batch.writeReplies (List.ofArray replies) with
                     | Ok body ->
@@ -1321,8 +1489,14 @@ module Server =
         }
 
     /// The frames of a stream the host's method produces, ending with `end` or with an `error` frame.
-    let private streamOf (run: (string -> Async<bool>) -> Async<Result<unit, CallError>>) : StreamingReply =
+    let private streamOf
+        (host: ServerHost<'Principal, 'Context>)
+        (d: MethodDescriptor)
+        (principal: 'Principal)
+        (run: (string -> Async<bool>) -> Async<Result<unit, CallError>>)
+        : StreamingReply =
         framed (fun send -> async {
+            let! ct = Async.CancellationToken
             let mutable broken = false
 
             let emit (text: string) = async {
@@ -1333,12 +1507,8 @@ module Server =
                     return false
             }
 
-            let! outcome = async {
-                try
-                    return! run emit
-                with _ ->
-                    return Error hostFailed
-            }
+            let! outcome =
+                guardHostAsync ct host d principal (Error hostFailed) (Error CallError.Cancelled) (fun () -> run emit)
 
             let terminal =
                 match outcome with
@@ -1400,6 +1570,8 @@ module Server =
         (request: ServerRequest)
         : Async<ServerAnswer> =
         async {
+            let! ct = Async.CancellationToken
+
             match request.Route, tryJob table request.Route, tryStream table request.Route with
             | Batch.Route, _, _ ->
                 let! reply = batch host table principal request
@@ -1432,7 +1604,9 @@ module Server =
                         match bodyText host request with
                         | Error refusal -> return ServerAnswer.Reply(refusedAt refusal)
                         | Ok text ->
-                            match entry.Read text with
+                            let! readResult = guardDecode ct host d principal entry.Read text
+
+                            match readResult with
                             | Error refused -> return ServerAnswer.Reply(errorReply refused)
                             | Ok job ->
                                 let admission: Admission = {
@@ -1442,32 +1616,57 @@ module Server =
                                     Key = statedKey request.Headers
                                 }
 
-                                try
-                                    let! decided = host.Admit principal admission
+                                let! decidedResult = guardAdmit ct host d principal admission
 
-                                    match decided with
-                                    | AdmissionResult.Refuse refused -> return ServerAnswer.Reply(errorReply refused)
-                                    | AdmissionResult.Replay(RecordedReply.Job recordedJob) ->
-                                        return ServerAnswer.Reply(jobReply d recordedJob)
-                                    | AdmissionResult.Replay(RecordedReply.Error err) ->
-                                        return ServerAnswer.Reply(errorReply (settledError err))
-                                    | AdmissionResult.Replay(RecordedReply.Result _) ->
-                                        return ServerAnswer.Reply(errorReply (mismatchError d))
-                                    | AdmissionResult.Run context ->
-                                        let outcome, reply =
+                                match decidedResult with
+                                | Error err -> return ServerAnswer.Reply(errorReply err)
+                                | Ok(AdmissionResult.Refuse refused) -> return ServerAnswer.Reply(errorReply refused)
+                                | Ok(AdmissionResult.Replay(RecordedReply.Job recordedJob)) ->
+                                    return ServerAnswer.Reply(jobReply d recordedJob)
+                                | Ok(AdmissionResult.Replay(RecordedReply.Error err)) ->
+                                    return ServerAnswer.Reply(errorReply (settledError err))
+                                | Ok(AdmissionResult.Replay(RecordedReply.Result _)) ->
+                                    return ServerAnswer.Reply(errorReply (mismatchError d))
+                                | Ok(AdmissionResult.Run context) ->
+                                    let! startedOutcome = async {
+                                        if ct.IsCancellationRequested then
+                                            return! cancelAsync (OperationCanceledException())
+                                        else
                                             try
-                                                match jobs.Start(principal, d, job.Run context) with
+                                                let runWork = job.Run context
+
+                                                let guardedWork
+                                                    (progress: float -> unit)
+                                                    : Async<Result<string option, CallError>> =
+                                                    guardHostAsync
+                                                        Threading.CancellationToken.None
+                                                        host
+                                                        d
+                                                        principal
+                                                        (Error hostFailed)
+                                                        (Error CallError.Cancelled)
+                                                        (fun () -> runWork progress)
+
+                                                match jobs.Start(principal, d, guardedWork) with
                                                 | Ok started ->
                                                     let recorded, jobStartReply = settledJobReply d started
-                                                    CallOutcome.Replied recorded, jobStartReply
-                                                | Error _ -> CallOutcome.Replied(RecordedReply.Error hostFailed), failed
-                                            with _ ->
-                                                CallOutcome.Replied(RecordedReply.Error hostFailed), failed
+                                                    return CallOutcome.Replied recorded, jobStartReply
+                                                | Error _ ->
+                                                    return CallOutcome.Replied(RecordedReply.Error hostFailed), failed
+                                            with ex ->
+                                                if ct.IsCancellationRequested then
+                                                    return! cancelAsync (toOce ex)
+                                                else
+                                                    reportFault host (MethodDescriptor.name d) principal ex
+                                                    return CallOutcome.Replied(RecordedReply.Error hostFailed), failed
+                                    }
 
-                                        do! host.Complete principal admission outcome
-                                        return ServerAnswer.Reply reply
-                                with _ ->
-                                    return ServerAnswer.Reply failed
+                                    let outcome, reply = startedOutcome
+                                    let! completed = guardComplete ct host d principal admission outcome
+
+                                    match completed with
+                                    | Ok() -> return ServerAnswer.Reply reply
+                                    | Error err -> return ServerAnswer.Reply(errorReply err)
             | _, _, Some entry ->
                 let d = entry.Method
 
@@ -1480,7 +1679,9 @@ module Server =
                         match bodyText host request with
                         | Error refusal -> return ServerAnswer.Reply(refusedAt refusal)
                         | Ok text ->
-                            match entry.Read text with
+                            let! readResult = guardDecode ct host d principal entry.Read text
+
+                            match readResult with
                             | Error refused -> return ServerAnswer.Reply(errorReply refused)
                             | Ok stream ->
                                 let admission: Admission = {
@@ -1490,28 +1691,43 @@ module Server =
                                     Key = statedKey request.Headers
                                 }
 
-                                try
-                                    let! decided = host.Admit principal admission
+                                let! decidedResult = guardAdmit ct host d principal admission
 
-                                    match decided with
-                                    | AdmissionResult.Refuse refused -> return ServerAnswer.Reply(errorReply refused)
-                                    | AdmissionResult.Replay(RecordedReply.Error err) ->
-                                        return ServerAnswer.Reply(errorReply (settledError err))
-                                    | AdmissionResult.Replay(RecordedReply.Result _ | RecordedReply.Job _) ->
-                                        return ServerAnswer.Reply(errorReply (mismatchError d))
-                                    | AdmissionResult.Run context ->
-                                        let outcome, opened =
+                                match decidedResult with
+                                | Error err -> return ServerAnswer.Reply(errorReply err)
+                                | Ok(AdmissionResult.Refuse refused) -> return ServerAnswer.Reply(errorReply refused)
+                                | Ok(AdmissionResult.Replay(RecordedReply.Error err)) ->
+                                    return ServerAnswer.Reply(errorReply (settledError err))
+                                | Ok(AdmissionResult.Replay(RecordedReply.Result _ | RecordedReply.Job _)) ->
+                                    return ServerAnswer.Reply(errorReply (mismatchError d))
+                                | Ok(AdmissionResult.Run context) ->
+                                    let! openedOutcome = async {
+                                        if ct.IsCancellationRequested then
+                                            return! cancelAsync (OperationCanceledException())
+                                        else
                                             try
                                                 let run = stream.Run context
-                                                CallOutcome.StreamOpened, ServerAnswer.Streaming(streamOf run)
-                                            with _ ->
-                                                CallOutcome.Replied(RecordedReply.Error hostFailed),
-                                                ServerAnswer.Reply failed
 
-                                        do! host.Complete principal admission outcome
-                                        return opened
-                                with _ ->
-                                    return ServerAnswer.Reply failed
+                                                return
+                                                    CallOutcome.StreamOpened,
+                                                    ServerAnswer.Streaming(streamOf host d principal run)
+                                            with ex ->
+                                                if ct.IsCancellationRequested then
+                                                    return! cancelAsync (toOce ex)
+                                                else
+                                                    reportFault host (MethodDescriptor.name d) principal ex
+
+                                                    return
+                                                        CallOutcome.Replied(RecordedReply.Error hostFailed),
+                                                        ServerAnswer.Reply failed
+                                    }
+
+                                    let outcome, opened = openedOutcome
+                                    let! completed = guardComplete ct host d principal admission outcome
+
+                                    match completed with
+                                    | Ok() -> return opened
+                                    | Error err -> return ServerAnswer.Reply(errorReply err)
             | _ ->
                 let! reply = serve host table principal request
                 return ServerAnswer.Reply reply

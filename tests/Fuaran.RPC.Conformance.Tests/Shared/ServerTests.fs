@@ -2858,6 +2858,1298 @@ let private sharedCases: Case list = [
             equal expect "recorded error replayed on stream route status 403" 403 r.Status
             equal expect "recorded error replayed on stream route envelope" (Ok recordedPolicyError) (envelope r)
         | ServerAnswer.Streaming _ -> expect "unexpected stream" false
+
+    case
+        "host fault sink receives every host-function exception once across single, binary, batch, job and stream calls"
+    <| fun expect ->
+        let testSync = obj ()
+        let faults = ResizeArray<string * Principal * exn>()
+
+        let recordFault (methodName: string) (principal: Principal) (ex: exn) =
+            lock testSync (fun () -> faults.Add(methodName, principal, ex))
+
+        let drainFaults () =
+            lock testSync (fun () ->
+                let items = List.ofSeq faults
+                faults.Clear()
+                items)
+
+        let expectedSystemFail = CallError.Rejected(Category.System, "the host failed")
+        let syncBoom = System.InvalidOperationException("secret-sync-boom")
+        let asyncBoom = System.InvalidOperationException("secret-async-boom")
+        let encodeBoom = System.InvalidOperationException("secret-encode-boom")
+        let admitBoom = System.InvalidOperationException("secret-admit-boom")
+        let completeBoom = System.InvalidOperationException("secret-complete-boom")
+        let jobWorkBoom = System.InvalidOperationException("secret-job-work-boom")
+        let jobMintBoom = System.InvalidOperationException("secret-mint-boom")
+        let jobScheduleBoom = System.InvalidOperationException("secret-schedule-boom")
+        let streamOpenBoom = System.InvalidOperationException("secret-stream-open-boom")
+        let streamProdBoom = System.InvalidOperationException("secret-stream-prod-boom")
+        let streamEncodeBoom = System.InvalidOperationException("secret-stream-encode-boom")
+
+        let raisingImpl: Inventory.Server<string> = {
+            implementation with
+                count = fun _ () -> raise syncBoom
+                get =
+                    fun _ args ->
+                        match args.Sku with
+                        | "async-boom" -> async { return raise asyncBoom }
+                        | "sync-boom" -> raise syncBoom
+                        | "declined" -> async { return Error(CallError.Declined "plain business decline") }
+                        | "internal-cancel" ->
+                            Async.FromContinuations(fun (_, _, ccont) -> ccont (System.OperationCanceledException()))
+                        | _ -> async { return Ok line }
+                export = fun _ () _ -> async { return raise jobWorkBoom }
+                watch = fun _ _ _ -> async { return raise streamProdBoom }
+        }
+
+        let recordingHost = ServerHost.defaults admit |> ServerHost.withOnFault recordFault
+
+        // 1. Single call (JSON): sync throw, async throw, and non-throwing decline / refusal / decode.
+        let raisingTable =
+            match Server.register (Inventory.entries raisingImpl) with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let syncReply =
+            now (Server.serve recordingHost raisingTable clerk (request "Inventory/count" "{}"))
+
+        equal expect "sync throw status" 500 syncReply.Status
+        equal expect "sync throw envelope" (Ok expectedSystemFail) (envelope syncReply)
+        expect "sync throw leaks no secret" (not (syncReply.Body.Value.Contains "secret-sync-boom"))
+
+        match drainFaults () with
+        | [ m, p, ex ] ->
+            equal expect "sync throw method" "Inventory.count" m
+            equal expect "sync throw principal" clerk p
+            equal expect "sync throw exception" syncBoom.Message ex.Message
+        | other -> expect (sprintf "expected 1 sync fault, got %d" other.Length) false
+
+        let asyncReply =
+            now (Server.serve recordingHost raisingTable clerk (request "Inventory/get" """{"sku":"async-boom"}"""))
+
+        equal expect "async throw status" 500 asyncReply.Status
+        equal expect "async throw envelope" (Ok expectedSystemFail) (envelope asyncReply)
+
+        match drainFaults () with
+        | [ m, p, ex ] ->
+            equal expect "async throw method" "Inventory.get" m
+            equal expect "async throw principal" clerk p
+            equal expect "async throw exception" asyncBoom.Message ex.Message
+        | other -> expect (sprintf "expected 1 async fault, got %d" other.Length) false
+
+        // Non-throwing failures (Declined, Auth refusal, normal Decode refusal, internal ccont cancel) do NOT reach OnFault.
+        let _ =
+            now (Server.serve recordingHost raisingTable clerk (request "Inventory/get" """{"sku":"declined"}"""))
+
+        let _ =
+            now (Server.serve recordingHost raisingTable reader (request "Inventory/put" "{}"))
+
+        let _ =
+            now (Server.serve recordingHost raisingTable clerk (request "Inventory/get" """{"sku":123}"""))
+
+        let internalCancelSingle =
+            now (
+                Server.serve recordingHost raisingTable clerk (request "Inventory/get" """{"sku":"internal-cancel"}""")
+            )
+
+        equal
+            expect
+            "internal ccont cancel on single call answers Cancelled"
+            (Ok CallError.Cancelled)
+            (envelope internalCancelSingle)
+
+        equal expect "non-throwing failures produce zero faults" 0 (drainFaults ()).Length
+
+        // 2. Single call (CBOR binary): throwing handler reports once and answers JSON 500.
+        let cborCountBody =
+            match Request.writeBinary Inventory.Methods.count.Method [] with
+            | Ok b -> b
+            | Error reason -> failwith reason
+
+        let binaryReply =
+            now (
+                Server.serveBinary recordingHost raisingTable clerk {
+                    Method = "POST"
+                    Route = "Inventory/count"
+                    Headers = [ "Content-Type", Encoding.mediaType Encoding.Binary; Negotiation.Header, "2" ]
+                    Body = cborCountBody
+                }
+            )
+
+        equal expect "binary throw status" 500 binaryReply.Status
+
+        equal
+            expect
+            "binary throw JSON envelope"
+            (Some(Ok expectedSystemFail))
+            (binaryReply.Body |> Option.bind Utf8.decode |> Option.map Envelope.read)
+
+        match drainFaults () with
+        | [ m, p, ex ] ->
+            equal expect "binary throw method" "Inventory.count" m
+            equal expect "binary throw principal" clerk p
+            equal expect "binary throw exception" syncBoom.Message ex.Message
+        | other -> expect (sprintf "expected 1 binary fault, got %d" other.Length) false
+
+        // 3. Throwing result encoder (via MethodBinding.Result) reports once.
+        let throwingEncoderBinding: MethodBinding<unit, int> = {
+            Inventory.Methods.count with
+                Result = ResultBinding.Value((fun _ -> raise encodeBoom), (fun _ -> Ok 0))
+        }
+
+        let encodeTable =
+            match
+                Server.register [
+                    DispatchEntry.ofBinding throwingEncoderBinding (fun _ () -> async { return Ok 7 })
+                ]
+            with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let encodeReply =
+            now (Server.serve recordingHost encodeTable clerk (request "Inventory/count" "{}"))
+
+        equal expect "throwing encoder status" 500 encodeReply.Status
+        equal expect "throwing encoder envelope" (Ok expectedSystemFail) (envelope encodeReply)
+
+        match drainFaults () with
+        | [ m, p, ex ] ->
+            equal expect "throwing encoder method" "Inventory.count" m
+            equal expect "throwing encoder principal" clerk p
+            equal expect "throwing encoder exception" encodeBoom.Message ex.Message
+        | other -> expect (sprintf "expected 1 encoder fault, got %d" other.Length) false
+
+        // 4. Throwing Admit and throwing Complete each report once on single calls.
+        let admitCompleteCalled = ref 0
+
+        let throwingAdmitHost =
+            ServerHost.defaults (fun _ _ -> async { return raise admitBoom })
+            |> ServerHost.withComplete (fun _ _ _ -> async {
+                admitCompleteCalled.Value <- admitCompleteCalled.Value + 1
+            })
+            |> ServerHost.withOnFault recordFault
+
+        let admitReply =
+            now (Server.serve throwingAdmitHost table clerk (request "Inventory/count" "{}"))
+
+        equal expect "throwing admit status" 500 admitReply.Status
+        equal expect "throwing admit skips Complete" 0 admitCompleteCalled.Value
+
+        match drainFaults () with
+        | [ m, p, ex ] ->
+            equal expect "throwing admit method" "Inventory.count" m
+            equal expect "throwing admit principal" clerk p
+            equal expect "throwing admit exception" admitBoom.Message ex.Message
+        | other -> expect (sprintf "expected 1 admit fault, got %d" other.Length) false
+
+        let throwingCompleteHost =
+            ServerHost.defaults admit
+            |> ServerHost.withComplete (fun _ _ _ -> async { return raise completeBoom })
+            |> ServerHost.withOnFault recordFault
+
+        let completeReply =
+            now (Server.serve throwingCompleteHost table clerk (request "Inventory/count" "{}"))
+
+        equal expect "throwing complete status" 500 completeReply.Status
+
+        match drainFaults () with
+        | [ m, p, ex ] ->
+            equal expect "throwing complete method" "Inventory.count" m
+            equal expect "throwing complete principal" clerk p
+            equal expect "throwing complete exception" completeBoom.Message ex.Message
+        | other -> expect (sprintf "expected 1 complete fault, got %d" other.Length) false
+
+        // 5. Batch: throwing handler, throwing Admit, throwing Complete each report once while healthy member succeeds.
+        let batchProfiles =
+            match
+                Server.registerProfiles
+                    (Inventory.entries raisingImpl)
+                    (Inventory.jobs raisingImpl)
+                    (Inventory.streams raisingImpl)
+            with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let batchHost =
+            ServerHost.defaults (fun p a ->
+                match a.Arguments with
+                | [ "sku", VStr "admit-boom" ] -> async { return raise admitBoom }
+                | _ -> admit p a)
+            |> ServerHost.withComplete (fun _ a _ -> async {
+                match a.Arguments with
+                | [ "sku", VStr "complete-boom" ] -> return raise completeBoom
+                | _ -> ()
+            })
+            |> ServerHost.withOnFault recordFault
+
+        let batchBytes =
+            match
+                Batch.write [
+                    {
+                        Method = "Inventory.get"
+                        Schema = 2
+                        Arguments = JObj [ "sku", JStr "A-1" ]
+                        Key = None
+                    }
+                    {
+                        Method = "Inventory.get"
+                        Schema = 2
+                        Arguments = JObj [ "sku", JStr "async-boom" ]
+                        Key = None
+                    }
+                    {
+                        Method = "Inventory.get"
+                        Schema = 2
+                        Arguments = JObj [ "sku", JStr "admit-boom" ]
+                        Key = None
+                    }
+                    {
+                        Method = "Inventory.get"
+                        Schema = 2
+                        Arguments = JObj [ "sku", JStr "complete-boom" ]
+                        Key = None
+                    }
+                ]
+            with
+            | Ok text -> Hash.utf8Bytes text
+            | Error reason -> failwith reason
+
+        let dummyJobs = JobStore<Principal>((fun () -> "job-unused"), ignore)
+
+        match
+            now (
+                Server.serveProfiles batchHost dummyJobs batchProfiles clerk {
+                    Method = "POST"
+                    Route = Batch.Route
+                    Headers = [ "Content-Type", "application/json" ]
+                    Body = batchBytes
+                }
+            )
+        with
+        | ServerAnswer.Reply r ->
+            equal expect "batch with faults status 200" 200 r.Status
+
+            match
+                r.Body
+                |> Option.map (Batch.outcomes (List.replicate 4 Inventory.Methods.get.Method))
+            with
+            | Some(Ok [ Ok(Some okBody); f1; f2; f3 ]) ->
+                equal expect "healthy batch member succeeded" lineText okBody
+                equal expect "handler fault slot" (Error expectedSystemFail) f1
+                equal expect "admit fault slot" (Error expectedSystemFail) f2
+                equal expect "complete fault slot" (Error expectedSystemFail) f3
+            | other -> expect (sprintf "unexpected batch fault outcomes: %A" other) false
+        | ServerAnswer.Streaming _ -> expect "unexpected stream" false
+
+        let batchFaultMsgs =
+            drainFaults ()
+            |> List.map (fun (m, p, ex) -> m, p.Name, ex.Message)
+            |> List.sort
+
+        equal
+            expect
+            "each faulted batch member reported exactly once"
+            (List.sort [
+                "Inventory.get", "clerk", asyncBoom.Message
+                "Inventory.get", "clerk", admitBoom.Message
+                "Inventory.get", "clerk", completeBoom.Message
+            ])
+            batchFaultMsgs
+
+        // 6. Job: throwing background work, throwing mint, throwing schedule, throwing Admit and Complete each report once.
+        let runJobs =
+            JobStore<Principal>((fun () -> "job-fault-1"), (fun start -> start ()))
+
+        match
+            now (Server.serveProfiles recordingHost runJobs batchProfiles clerk (request "Inventory/export" "{}"))
+        with
+        | ServerAnswer.Reply r ->
+            equal expect "job started with 202" 202 r.Status
+
+            match runJobs.Find(clerk, "job-fault-1") with
+            | Some j -> equal expect "failed job state" (JobState.Failed expectedSystemFail) j.State
+            | None -> expect "expected job in store" false
+        | ServerAnswer.Streaming _ -> expect "unexpected stream" false
+
+        match drainFaults () with
+        | [ m, p, ex ] ->
+            equal expect "job work fault method" "Inventory.export" m
+            equal expect "job work fault principal" clerk p
+            equal expect "job work fault exception" jobWorkBoom.Message ex.Message
+        | other -> expect (sprintf "expected 1 job work fault, got %d" other.Length) false
+
+        let throwingMintJobs = JobStore<Principal>((fun () -> raise jobMintBoom), ignore)
+
+        match
+            now (
+                Server.serveProfiles
+                    recordingHost
+                    throwingMintJobs
+                    batchProfiles
+                    clerk
+                    (request "Inventory/export" "{}")
+            )
+        with
+        | ServerAnswer.Reply r ->
+            equal expect "throwing mint status 500" 500 r.Status
+            equal expect "throwing mint envelope" (Ok expectedSystemFail) (envelope r)
+        | ServerAnswer.Streaming _ -> expect "unexpected stream" false
+
+        match drainFaults () with
+        | [ m, p, ex ] ->
+            equal expect "throwing mint method" "Inventory.export" m
+            equal expect "throwing mint principal" clerk p
+            equal expect "throwing mint exception" jobMintBoom.Message ex.Message
+        | other -> expect (sprintf "expected 1 mint fault, got %d" other.Length) false
+
+        let throwingScheduleJobs =
+            JobStore<Principal>((fun () -> "job-sched-1"), (fun _ -> raise jobScheduleBoom))
+
+        match
+            now (
+                Server.serveProfiles
+                    recordingHost
+                    throwingScheduleJobs
+                    batchProfiles
+                    clerk
+                    (request "Inventory/export" "{}")
+            )
+        with
+        | ServerAnswer.Reply r -> equal expect "throwing schedule status 500" 500 r.Status
+        | ServerAnswer.Streaming _ -> expect "unexpected stream" false
+
+        match drainFaults () with
+        | [ m, p, ex ] ->
+            equal expect "throwing schedule method" "Inventory.export" m
+            equal expect "throwing schedule principal" clerk p
+            equal expect "throwing schedule exception" jobScheduleBoom.Message ex.Message
+        | other -> expect (sprintf "expected 1 schedule fault, got %d" other.Length) false
+
+        let _ =
+            now (Server.serveProfiles throwingAdmitHost dummyJobs batchProfiles clerk (request "Inventory/export" "{}"))
+
+        equal
+            expect
+            "job admit fault reported once"
+            [ "Inventory.export", admitBoom.Message ]
+            (drainFaults () |> List.map (fun (m, _, ex) -> m, ex.Message))
+
+        let _ =
+            now (
+                Server.serveProfiles
+                    throwingCompleteHost
+                    dummyJobs
+                    batchProfiles
+                    clerk
+                    (request "Inventory/export" "{}")
+            )
+
+        equal
+            expect
+            "job complete fault reported once"
+            [ "Inventory.export", completeBoom.Message ]
+            (drainFaults () |> List.map (fun (m, _, ex) -> m, ex.Message))
+
+        // 7. Stream: throwing producer, throwing item encoder, throwing stream.Run opening, throwing Admit/Complete.
+        let streamReq: ServerRequest = {
+            Method = "POST"
+            Route = "Inventory/watch"
+            Headers = [
+                "Content-Type", "application/json"
+                "Accept", Stream.MediaType
+                Negotiation.Header, "2"
+            ]
+            Body = Hash.utf8Bytes """{"filter":{"$type":"All"}}"""
+        }
+
+        match now (Server.serveProfiles recordingHost dummyJobs batchProfiles clerk streamReq) with
+        | ServerAnswer.Streaming streaming ->
+            let chunks = ResizeArray<byte[]>()
+
+            now (
+                streaming.Body(fun bytes -> async {
+                    chunks.Add bytes
+                    return true
+                })
+            )
+
+            let frames =
+                chunks
+                |> Seq.collect id
+                |> Seq.toArray
+                |> Stream.read Ok
+                |> Result.defaultWith (fun e -> failwithf "%A" e)
+
+            equal expect "throwing stream producer emits Failed frame" [ Frame.Failed expectedSystemFail ] frames
+        | ServerAnswer.Reply r -> expect $"expected streaming answer, got {r.Status}" false
+
+        match drainFaults () with
+        | [ m, p, ex ] ->
+            equal expect "stream producer fault method" "Inventory.watch" m
+            equal expect "stream producer fault principal" clerk p
+            equal expect "stream producer fault exception" streamProdBoom.Message ex.Message
+        | other -> expect (sprintf "expected 1 stream producer fault, got %d" other.Length) false
+
+        let throwingStreamEncoderBinding = {
+            Inventory.Methods.watch with
+                Result = ResultBinding.Value((fun _ -> raise streamEncodeBoom), (fun _ -> Ok line))
+        }
+
+        let streamEncodeTable =
+            match
+                Server.registerProfiles [] [] [
+                    StreamEntry.ofBinding throwingStreamEncoderBinding (fun _ _ emit -> async {
+                        let! _ = emit line
+                        return Ok()
+                    })
+                ]
+            with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        match now (Server.serveProfiles recordingHost dummyJobs streamEncodeTable clerk streamReq) with
+        | ServerAnswer.Streaming streaming ->
+            let chunks = ResizeArray<byte[]>()
+
+            now (
+                streaming.Body(fun bytes -> async {
+                    chunks.Add bytes
+                    return true
+                })
+            )
+
+            let frames =
+                chunks
+                |> Seq.collect id
+                |> Seq.toArray
+                |> Stream.read Ok
+                |> Result.defaultWith (fun e -> failwithf "%A" e)
+
+            equal expect "throwing stream item encoder emits Failed frame" [ Frame.Failed expectedSystemFail ] frames
+        | ServerAnswer.Reply r -> expect $"expected streaming answer, got {r.Status}" false
+
+        match drainFaults () with
+        | [ m, p, ex ] ->
+            equal expect "stream item encoder fault method" "Inventory.watch" m
+            equal expect "stream item encoder fault principal" clerk p
+            equal expect "stream item encoder fault exception" streamEncodeBoom.Message ex.Message
+        | other -> expect (sprintf "expected 1 stream encoder fault, got %d" other.Length) false
+
+        let throwingStreamOpenEntry: StreamEntry<string> = {
+            Method = Inventory.Methods.watch.Method
+            Read =
+                fun _ ->
+                    Ok {
+                        Arguments = []
+                        Run = fun _ -> raise streamOpenBoom
+                    }
+        }
+
+        let streamOpenTable =
+            match Server.registerProfiles [] [] [ throwingStreamOpenEntry ] with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        match now (Server.serveProfiles recordingHost dummyJobs streamOpenTable clerk streamReq) with
+        | ServerAnswer.Reply r ->
+            equal expect "throwing stream.Run opening status 500" 500 r.Status
+            equal expect "throwing stream.Run opening envelope" (Ok expectedSystemFail) (envelope r)
+        | ServerAnswer.Streaming _ -> expect "stream must not open when stream.Run raises" false
+
+        match drainFaults () with
+        | [ m, p, ex ] ->
+            equal expect "stream open fault method" "Inventory.watch" m
+            equal expect "stream open fault principal" clerk p
+            equal expect "stream open fault exception" streamOpenBoom.Message ex.Message
+        | other -> expect (sprintf "expected 1 stream open fault, got %d" other.Length) false
+
+        let _ =
+            now (Server.serveProfiles throwingAdmitHost dummyJobs batchProfiles clerk streamReq)
+
+        equal
+            expect
+            "stream admit fault reported once"
+            [ "Inventory.watch", admitBoom.Message ]
+            (drainFaults () |> List.map (fun (m, _, ex) -> m, ex.Message))
+
+        let _ =
+            now (Server.serveProfiles throwingCompleteHost dummyJobs batchProfiles clerk streamReq)
+
+        equal
+            expect
+            "stream complete fault reported once"
+            [ "Inventory.watch", completeBoom.Message ]
+            (drainFaults () |> List.map (fun (m, _, ex) -> m, ex.Message))
+
+    case
+        "a throwing argument decoder is guarded at all four sites and answers Decode(Arguments, InvalidJson) without leaking exception text"
+    <| fun expect ->
+        let faults = ResizeArray<string * Principal * exn>()
+
+        let drainFaults () =
+            let items = List.ofSeq faults
+            faults.Clear()
+            items
+
+        let admitCalled = ref 0
+        let completeCalled = ref 0
+
+        let watchingHost =
+            ServerHost.defaults (fun p a ->
+                admitCalled.Value <- admitCalled.Value + 1
+                admit p a)
+            |> ServerHost.withComplete (fun _ _ _ -> async { completeCalled.Value <- completeCalled.Value + 1 })
+            |> ServerHost.withOnFault (fun m p ex -> faults.Add(m, p, ex))
+
+        let decoderBoom = System.InvalidOperationException("secret-decoder-boom")
+
+        let throwingCallBinding: MethodBinding<unit, int> = {
+            Inventory.Methods.count with
+                DecodeArguments = fun _ -> raise decoderBoom
+        }
+
+        let throwingCallEntry =
+            DispatchEntry.ofBinding throwingCallBinding (fun _ () -> async { return Ok 7 })
+
+        let healthyGetEntry =
+            DispatchEntry.ofBinding Inventory.Methods.get implementation.get
+
+        let throwingJobEntry: JobEntry<string> = {
+            Method = Inventory.Methods.export.Method
+            Read = fun _ -> raise decoderBoom
+        }
+
+        let throwingStreamEntry: StreamEntry<string> = {
+            Method = Inventory.Methods.watch.Method
+            Read = fun _ -> raise decoderBoom
+        }
+
+        let profiles =
+            match
+                Server.registerProfiles [ throwingCallEntry; healthyGetEntry ] [ throwingJobEntry ] [
+                    throwingStreamEntry
+                ]
+            with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let assertArgumentsDecode (label: string) (err: CallError) =
+            match err with
+            | CallError.Decode(DecodeSubject.Arguments, [ d ]) ->
+                equal expect $"{label}: code is InvalidJson" DecodeCode.InvalidJson d.Code
+                equal expect $"{label}: empty path" [] d.Path
+                expect $"{label}: message leaks no secret" (not (d.Message.Contains "secret-decoder-boom"))
+                expect $"{label}: expected leaks no secret" (not (d.Expected.Contains "secret-decoder-boom"))
+            | other -> expect (sprintf "%s: expected Decode(Arguments, [InvalidJson]), got %A" label other) false
+
+        // Site 1a: Server.serve (JSON)
+        let singleReply =
+            now (Server.serve watchingHost profiles clerk (request "Inventory/count" "{}"))
+
+        equal expect "single JSON throwing decoder status 400" 400 singleReply.Status
+
+        match envelope singleReply with
+        | Ok err -> assertArgumentsDecode "single JSON" err
+        | Error reason -> expect $"single JSON envelope unreadable: {reason}" false
+
+        equal expect "single JSON throwing decoder skipped Admit" 0 admitCalled.Value
+        equal expect "single JSON throwing decoder skipped Complete" 0 completeCalled.Value
+
+        equal
+            expect
+            "single JSON throwing decoder reached sink once"
+            [ "Inventory.count", decoderBoom.Message ]
+            (drainFaults () |> List.map (fun (m, _, ex) -> m, ex.Message))
+
+        // Site 1b: Server.serveBinary (CBOR)
+        let cborCountBody =
+            match Request.writeBinary Inventory.Methods.count.Method [] with
+            | Ok b -> b
+            | Error reason -> failwith reason
+
+        let binaryReply =
+            now (
+                Server.serveBinary watchingHost profiles clerk {
+                    Method = "POST"
+                    Route = "Inventory/count"
+                    Headers = [ "Content-Type", Encoding.mediaType Encoding.Binary; Negotiation.Header, "2" ]
+                    Body = cborCountBody
+                }
+            )
+
+        equal expect "single CBOR throwing decoder status 400" 400 binaryReply.Status
+
+        match binaryReply.Body |> Option.bind Utf8.decode |> Option.map Envelope.read with
+        | Some(Ok err) -> assertArgumentsDecode "single CBOR" err
+        | other -> expect (sprintf "single CBOR envelope unexpected: %A" other) false
+
+        equal
+            expect
+            "single CBOR throwing decoder reached sink once"
+            [ "Inventory.count", decoderBoom.Message ]
+            (drainFaults () |> List.map (fun (m, _, ex) -> m, ex.Message))
+
+        // Site 2: $batch (member slot carries Decode(Arguments, InvalidJson); sibling member still succeeds)
+        let batchBytes =
+            match
+                Batch.write [
+                    {
+                        Method = "Inventory.count"
+                        Schema = 2
+                        Arguments = JObj []
+                        Key = None
+                    }
+                    {
+                        Method = "Inventory.get"
+                        Schema = 2
+                        Arguments = JObj [ "sku", JStr "A-1" ]
+                        Key = None
+                    }
+                ]
+            with
+            | Ok text -> Hash.utf8Bytes text
+            | Error reason -> failwith reason
+
+        let mintCount = ref 0
+
+        let jobs =
+            JobStore<Principal>(
+                (fun () ->
+                    mintCount.Value <- mintCount.Value + 1
+                    $"job-dec-{mintCount.Value}"),
+                ignore
+            )
+
+        match
+            now (
+                Server.serveProfiles watchingHost jobs profiles clerk {
+                    Method = "POST"
+                    Route = Batch.Route
+                    Headers = [ "Content-Type", "application/json" ]
+                    Body = batchBytes
+                }
+            )
+        with
+        | ServerAnswer.Reply r ->
+            equal expect "batch throwing decoder status 200" 200 r.Status
+
+            match
+                r.Body
+                |> Option.map (Batch.outcomes [ Inventory.Methods.count.Method; Inventory.Methods.get.Method ])
+            with
+            | Some(Ok [ Error err; Ok(Some okBody) ]) ->
+                assertArgumentsDecode "batch member" err
+                equal expect "healthy batch sibling still ran" lineText okBody
+            | other -> expect (sprintf "unexpected batch throwing decoder outcomes: %A" other) false
+        | ServerAnswer.Streaming _ -> expect "unexpected stream" false
+
+        equal
+            expect
+            "batch throwing decoder reached sink once"
+            [ "Inventory.count", decoderBoom.Message ]
+            (drainFaults () |> List.map (fun (m, _, ex) -> m, ex.Message))
+
+        // Site 3: job route (Server.serveProfiles)
+        admitCalled.Value <- 0
+        completeCalled.Value <- 0
+
+        match now (Server.serveProfiles watchingHost jobs profiles clerk (request "Inventory/export" "{}")) with
+        | ServerAnswer.Reply r ->
+            equal expect "job throwing decoder status 400" 400 r.Status
+
+            match envelope r with
+            | Ok err -> assertArgumentsDecode "job start" err
+            | Error reason -> expect $"job start envelope unreadable: {reason}" false
+        | ServerAnswer.Streaming _ -> expect "unexpected stream" false
+
+        equal expect "job throwing decoder minted no job" 0 mintCount.Value
+        equal expect "job throwing decoder skipped Admit" 0 admitCalled.Value
+        equal expect "job throwing decoder skipped Complete" 0 completeCalled.Value
+
+        equal
+            expect
+            "job throwing decoder reached sink once"
+            [ "Inventory.export", decoderBoom.Message ]
+            (drainFaults () |> List.map (fun (m, _, ex) -> m, ex.Message))
+
+        // Site 4: stream route (Server.serveProfiles)
+        let streamReq: ServerRequest = {
+            Method = "POST"
+            Route = "Inventory/watch"
+            Headers = [
+                "Content-Type", "application/json"
+                "Accept", Stream.MediaType
+                Negotiation.Header, "2"
+            ]
+            Body = Hash.utf8Bytes """{"filter":{"$type":"All"}}"""
+        }
+
+        match now (Server.serveProfiles watchingHost jobs profiles clerk streamReq) with
+        | ServerAnswer.Reply r ->
+            equal expect "stream throwing decoder status 400" 400 r.Status
+
+            match envelope r with
+            | Ok err -> assertArgumentsDecode "stream open" err
+            | Error reason -> expect $"stream open envelope unreadable: {reason}" false
+        | ServerAnswer.Streaming _ -> expect "stream must not open when decoder throws" false
+
+        equal expect "stream throwing decoder skipped Admit" 0 admitCalled.Value
+        equal expect "stream throwing decoder skipped Complete" 0 completeCalled.Value
+
+        equal
+            expect
+            "stream throwing decoder reached sink once"
+            [ "Inventory.watch", decoderBoom.Message ]
+            (drainFaults () |> List.map (fun (m, _, ex) -> m, ex.Message))
+
+    case "a fault sink that throws is contained and changes no reply across calls, decoders, batches, jobs and streams"
+    <| fun expect ->
+        let sinkHits = ref 0
+
+        let explodingSinkHost =
+            ServerHost.defaults admit
+            |> ServerHost.withOnFault (fun _ _ _ ->
+                sinkHits.Value <- sinkHits.Value + 1
+                failwith "sink-itself-exploded")
+
+        let expectedSystemFail = CallError.Rejected(Category.System, "the host failed")
+
+        let badImpl: Inventory.Server<string> = {
+            implementation with
+                count = fun _ () -> async { return failwith "method-boom" }
+                export = fun _ () _ -> async { return failwith "job-boom" }
+                watch = fun _ _ _ -> async { return failwith "stream-boom" }
+        }
+
+        let badDecoderGet: DispatchEntry<string> = {
+            Method = Inventory.Methods.get.Method
+            Read = fun _ -> failwith "decoder-boom"
+        }
+
+        let entries =
+            Inventory.entries badImpl
+            |> List.map (fun e ->
+                if MethodDescriptor.name e.Method = "Inventory.get" then
+                    badDecoderGet
+                else
+                    e)
+
+        let profiles =
+            match Server.registerProfiles entries (Inventory.jobs badImpl) (Inventory.streams badImpl) with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let singleReply =
+            now (Server.serve explodingSinkHost profiles clerk (request "Inventory/count" "{}"))
+
+        equal expect "throwing sink single status 500" 500 singleReply.Status
+        equal expect "throwing sink single envelope unchanged" (Ok expectedSystemFail) (envelope singleReply)
+        expect "throwing sink leaks no sink text" (not (singleReply.Body.Value.Contains "sink-itself-exploded"))
+
+        let decoderReply =
+            now (Server.serve explodingSinkHost profiles clerk (request "Inventory/get" """{"sku":"A-1"}"""))
+
+        equal expect "throwing sink decoder status 400" 400 decoderReply.Status
+
+        match envelope decoderReply with
+        | Ok(CallError.Decode(DecodeSubject.Arguments, [ d ])) ->
+            equal expect "throwing sink decoder code" DecodeCode.InvalidJson d.Code
+        | other -> expect (sprintf "unexpected decoder reply with throwing sink: %A" other) false
+
+        let batchBytes =
+            match
+                Batch.write [
+                    {
+                        Method = "Inventory.count"
+                        Schema = 2
+                        Arguments = JObj []
+                        Key = None
+                    }
+                    {
+                        Method = "Inventory.find"
+                        Schema = 2
+                        Arguments = JObj [ "filter", JObj [ "$type", JStr "All" ] ]
+                        Key = None
+                    }
+                ]
+            with
+            | Ok text -> Hash.utf8Bytes text
+            | Error reason -> failwith reason
+
+        let jobs = JobStore<Principal>((fun () -> "job-sink-1"), (fun start -> start ()))
+
+        match
+            now (
+                Server.serveProfiles explodingSinkHost jobs profiles clerk {
+                    Method = "POST"
+                    Route = Batch.Route
+                    Headers = [ "Content-Type", "application/json" ]
+                    Body = batchBytes
+                }
+            )
+        with
+        | ServerAnswer.Reply r ->
+            equal expect "throwing sink batch status 200" 200 r.Status
+
+            match
+                r.Body
+                |> Option.map (Batch.outcomes [ Inventory.Methods.count.Method; Inventory.Methods.find.Method ])
+            with
+            | Some(Ok [ Error e; Ok(Some _) ]) -> equal expect "throwing sink batch member error" expectedSystemFail e
+            | other -> expect (sprintf "unexpected batch outcomes with throwing sink: %A" other) false
+        | ServerAnswer.Streaming _ -> expect "unexpected stream" false
+
+        match now (Server.serveProfiles explodingSinkHost jobs profiles clerk (request "Inventory/export" "{}")) with
+        | ServerAnswer.Reply r ->
+            equal expect "throwing sink job started 202" 202 r.Status
+
+            match jobs.Find(clerk, "job-sink-1") with
+            | Some j -> equal expect "throwing sink job moved to Failed" (JobState.Failed expectedSystemFail) j.State
+            | None -> expect "expected job in store" false
+        | ServerAnswer.Streaming _ -> expect "unexpected stream" false
+
+        let streamReq: ServerRequest = {
+            Method = "POST"
+            Route = "Inventory/watch"
+            Headers = [
+                "Content-Type", "application/json"
+                "Accept", Stream.MediaType
+                Negotiation.Header, "2"
+            ]
+            Body = Hash.utf8Bytes """{"filter":{"$type":"All"}}"""
+        }
+
+        match now (Server.serveProfiles explodingSinkHost jobs profiles clerk streamReq) with
+        | ServerAnswer.Streaming streaming ->
+            let chunks = ResizeArray<byte[]>()
+
+            now (
+                streaming.Body(fun bytes -> async {
+                    chunks.Add bytes
+                    return true
+                })
+            )
+
+            let frames =
+                chunks
+                |> Seq.collect id
+                |> Seq.toArray
+                |> Stream.read Ok
+                |> Result.defaultWith (fun e -> failwithf "%A" e)
+
+            equal expect "throwing sink stream emits Failed frame" [ Frame.Failed expectedSystemFail ] frames
+        | ServerAnswer.Reply r -> expect $"expected streaming answer, got {r.Status}" false
+
+        equal expect "exploding sink was actually invoked for every fault" 5 sinkHits.Value
+
+    case
+        "a cancelled request ends as cancelled without calling the fault sink, and a cancelled batch runs no further member"
+    <| fun expect ->
+        let testSync = obj ()
+        let faults = ResizeArray<string * Principal * exn>()
+
+        let recordFault m p ex =
+            lock testSync (fun () -> faults.Add(m, p, ex))
+
+        let runExpectingCancelled (label: string) (ct: System.Threading.CancellationToken) (work: Async<'T>) =
+            let outcome = ref (None: string option)
+
+            Async.StartWithContinuations(
+                work,
+                (fun _ -> lock testSync (fun () -> outcome.Value <- Some "replied")),
+                (fun ex -> lock testSync (fun () -> outcome.Value <- Some $"errored:{ex.Message}")),
+                (fun _ -> lock testSync (fun () -> outcome.Value <- Some "cancelled")),
+                ct
+            )
+
+            equal
+                expect
+                $"{label}: ended as cancelled"
+                "cancelled"
+                (awaitSettled (fun () -> lock testSync (fun () -> outcome.Value)))
+
+        // 1. Single call (JSON & CBOR): handler raises OperationCanceledException when request token is cancelled.
+        let completeCalled = ref 0
+
+        let runSingleCancel (cancelIn: string) =
+            use cts = new System.Threading.CancellationTokenSource()
+            completeCalled.Value <- 0
+
+            let cancelImpl: Inventory.Server<string> = {
+                implementation with
+                    count =
+                        fun _ () -> async {
+                            if cancelIn = "handler" then
+                                cts.Cancel()
+                                return raise (System.OperationCanceledException())
+                            else
+                                return Ok 7
+                        }
+            }
+
+            let cancelEntry: DispatchEntry<string> =
+                if cancelIn = "decoder" then
+                    {
+                        Method = Inventory.Methods.count.Method
+                        Read =
+                            fun _ ->
+                                cts.Cancel()
+                                raise (System.OperationCanceledException())
+                    }
+                else
+                    DispatchEntry.ofBinding Inventory.Methods.count cancelImpl.count
+
+            let cancelTable =
+                match Server.register [ cancelEntry ] with
+                | Ok t -> t
+                | Error e -> failwithf "%A" e
+
+            let cancelHost =
+                ServerHost.defaults (fun p a -> async {
+                    if cancelIn = "admit" then
+                        cts.Cancel()
+                        return raise (System.OperationCanceledException())
+                    else
+                        return! admit p a
+                })
+                |> ServerHost.withComplete (fun _ _ _ -> async {
+                    completeCalled.Value <- completeCalled.Value + 1
+
+                    if cancelIn = "complete" then
+                        cts.Cancel()
+                        return raise (System.OperationCanceledException())
+                })
+                |> ServerHost.withOnFault recordFault
+
+            if cancelIn = "pre" then
+                cts.Cancel()
+
+            runExpectingCancelled
+                $"single cancel ({cancelIn})"
+                cts.Token
+                (Server.serve cancelHost cancelTable clerk (request "Inventory/count" "{}"))
+
+            if cancelIn <> "complete" then
+                equal expect $"single cancel ({cancelIn}) skipped Complete" 0 completeCalled.Value
+
+        for where in [ "pre"; "decoder"; "admit"; "handler"; "complete" ] do
+            runSingleCancel where
+
+        // Binary single call cancellation
+        do
+            use cts = new System.Threading.CancellationTokenSource()
+
+            let cancelImpl: Inventory.Server<string> = {
+                implementation with
+                    count =
+                        fun _ () -> async {
+                            cts.Cancel()
+                            return raise (System.OperationCanceledException())
+                        }
+            }
+
+            let cancelTable =
+                match Server.register (Inventory.entries cancelImpl) with
+                | Ok t -> t
+                | Error e -> failwithf "%A" e
+
+            let cancelHost = ServerHost.defaults admit |> ServerHost.withOnFault recordFault
+
+            let cborCountBody =
+                match Request.writeBinary Inventory.Methods.count.Method [] with
+                | Ok b -> b
+                | Error reason -> failwith reason
+
+            runExpectingCancelled
+                "binary cancel (handler)"
+                cts.Token
+                (Server.serveBinary cancelHost cancelTable clerk {
+                    Method = "POST"
+                    Route = "Inventory/count"
+                    Headers = [ "Content-Type", Encoding.mediaType Encoding.Binary; Negotiation.Header, "2" ]
+                    Body = cborCountBody
+                })
+
+        // 2. Serial batch (BatchConcurrency = 1): cancelling in member 1 (decoder, admit, handler, or complete) runs no later member.
+        let lineJson =
+            JObj [
+                "bins", JArr [ JStr "A1"; JStr "B2" ]
+                "onHand", JInt 3
+                "sku", JStr "A-1"
+                "status", JStr "Available"
+                "unitPrice", JStr "12.5"
+            ]
+
+        let runSerialBatchCancel (cancelIn: string) =
+            use cts = new System.Threading.CancellationTokenSource()
+            let ranLater = ref false
+
+            let impl: Inventory.Server<string> = {
+                implementation with
+                    get =
+                        fun _ args -> async {
+                            if args.Sku = "first" && cancelIn = "handler" then
+                                cts.Cancel()
+                                return raise (System.OperationCanceledException())
+                            elif args.Sku = "second" then
+                                ranLater.Value <- true
+                                return Ok line
+                            else
+                                return Ok line
+                        }
+                    put =
+                        fun _ _ -> async {
+                            ranLater.Value <- true
+                            return Ok()
+                        }
+            }
+
+            let getEntry =
+                if cancelIn = "decoder" then
+                    let orig = DispatchEntry.ofBinding Inventory.Methods.get impl.get
+
+                    {
+                        orig with
+                            Read =
+                                fun text ->
+                                    if text.Contains "\"first\"" then
+                                        cts.Cancel()
+                                        raise (System.OperationCanceledException())
+                                    else
+                                        orig.Read text
+                    }
+                else
+                    DispatchEntry.ofBinding Inventory.Methods.get impl.get
+
+            let profiles =
+                match
+                    Server.registerProfiles [ getEntry; DispatchEntry.ofBinding Inventory.Methods.put impl.put ] [] []
+                with
+                | Ok t -> t
+                | Error e -> failwithf "%A" e
+
+            let batchHost =
+                ServerHost.defaults (fun p a -> async {
+                    if cancelIn = "admit" && a.Arguments = [ "sku", VStr "first" ] then
+                        cts.Cancel()
+                        return raise (System.OperationCanceledException())
+                    else
+                        return! admit p a
+                })
+                |> ServerHost.withBatchConcurrency 1
+                |> ServerHost.withComplete (fun _ a _ -> async {
+                    if cancelIn = "complete" && a.Arguments = [ "sku", VStr "first" ] then
+                        cts.Cancel()
+                        return raise (System.OperationCanceledException())
+                })
+                |> ServerHost.withOnFault recordFault
+
+            let body =
+                match
+                    Batch.write [
+                        {
+                            Method = "Inventory.get"
+                            Schema = 2
+                            Arguments = JObj [ "sku", JStr "first" ]
+                            Key = None
+                        }
+                        {
+                            Method = "Inventory.get"
+                            Schema = 2
+                            Arguments = JObj [ "sku", JStr "second" ]
+                            Key = None
+                        }
+                        {
+                            Method = "Inventory.put"
+                            Schema = 2
+                            Arguments = JObj [ "line", lineJson ]
+                            Key = None
+                        }
+                    ]
+                with
+                | Ok text -> Hash.utf8Bytes text
+                | Error reason -> failwith reason
+
+            let jobs = JobStore<Principal>((fun () -> "unused"), ignore)
+
+            runExpectingCancelled
+                $"serial batch cancel ({cancelIn})"
+                cts.Token
+                (Server.serveProfiles batchHost jobs profiles clerk {
+                    Method = "POST"
+                    Route = Batch.Route
+                    Headers = [ "Content-Type", "application/json" ]
+                    Body = body
+                })
+
+            equal expect $"serial batch cancel ({cancelIn}) ran no later member" false ranLater.Value
+
+        for where in [ "decoder"; "admit"; "handler"; "complete" ] do
+            runSerialBatchCancel where
+
+        // 3. Concurrent ReadSpan (BatchConcurrency = 2) followed by WritesHost barrier and trailing read:
+        //    cancelling read 1 via OCE stops reads 3, 4, the WritesHost barrier, and the trailing read.
+        do
+            use cts = new System.Threading.CancellationTokenSource()
+            let started = ResizeArray<string>()
+
+            let impl: Inventory.Server<string> = {
+                implementation with
+                    get =
+                        fun _ args -> async {
+                            lock testSync (fun () -> started.Add args.Sku)
+
+                            if args.Sku = "R1" then
+                                cts.Cancel()
+                                return raise (System.OperationCanceledException())
+                            else
+                                return Ok line
+                        }
+                    put =
+                        fun _ _ -> async {
+                            lock testSync (fun () -> started.Add "PUT")
+                            return Ok()
+                        }
+            }
+
+            let profiles =
+                match Server.registerProfiles (Inventory.entries impl) [] [] with
+                | Ok t -> t
+                | Error e -> failwithf "%A" e
+
+            let concurrentHost =
+                ServerHost.defaults admit
+                |> ServerHost.withBatchConcurrency 2
+                |> ServerHost.withOnFault recordFault
+
+            let body =
+                match
+                    Batch.write [
+                        {
+                            Method = "Inventory.get"
+                            Schema = 2
+                            Arguments = JObj [ "sku", JStr "R1" ]
+                            Key = None
+                        }
+                        {
+                            Method = "Inventory.get"
+                            Schema = 2
+                            Arguments = JObj [ "sku", JStr "R2" ]
+                            Key = None
+                        }
+                        {
+                            Method = "Inventory.get"
+                            Schema = 2
+                            Arguments = JObj [ "sku", JStr "R3" ]
+                            Key = None
+                        }
+                        {
+                            Method = "Inventory.put"
+                            Schema = 2
+                            Arguments = JObj [ "line", lineJson ]
+                            Key = None
+                        }
+                        {
+                            Method = "Inventory.get"
+                            Schema = 2
+                            Arguments = JObj [ "sku", JStr "R4" ]
+                            Key = None
+                        }
+                    ]
+                with
+                | Ok text -> Hash.utf8Bytes text
+                | Error reason -> failwith reason
+
+            let jobs = JobStore<Principal>((fun () -> "unused"), ignore)
+
+            runExpectingCancelled
+                "concurrent ReadSpan cancel stops remaining reads and WritesHost barrier"
+                cts.Token
+                (Server.serveProfiles concurrentHost jobs profiles clerk {
+                    Method = "POST"
+                    Route = Batch.Route
+                    Headers = [ "Content-Type", "application/json" ]
+                    Body = body
+                })
+
+            let ran = lock testSync (fun () -> List.ofSeq started)
+            equal expect "only R1 ran before concurrent span cancelled" [ "R1" ] ran
+
+        // 4. Job start cancellation (Admit raises OCE when request token is cancelled) and stream producer cancellation.
+        do
+            use jobCts = new System.Threading.CancellationTokenSource()
+
+            let profiles =
+                match
+                    Server.registerProfiles
+                        (Inventory.entries implementation)
+                        (Inventory.jobs implementation)
+                        (Inventory.streams implementation)
+                with
+                | Ok t -> t
+                | Error e -> failwithf "%A" e
+
+            let cancelJobHost =
+                ServerHost.defaults (fun _ _ -> async {
+                    jobCts.Cancel()
+                    return raise (System.OperationCanceledException())
+                })
+                |> ServerHost.withOnFault recordFault
+
+            let jobs = JobStore<Principal>((fun () -> "unused"), ignore)
+
+            runExpectingCancelled
+                "job start cancel in Admit"
+                jobCts.Token
+                (Server.serveProfiles cancelJobHost jobs profiles clerk (request "Inventory/export" "{}"))
+
+        do
+            use streamCts = new System.Threading.CancellationTokenSource()
+            let chunks = ResizeArray<byte[]>()
+
+            let cancelStreamImpl: Inventory.Server<string> = {
+                implementation with
+                    watch =
+                        fun _ _ _ -> async {
+                            streamCts.Cancel()
+                            return raise (System.OperationCanceledException())
+                        }
+            }
+
+            let streamProfiles =
+                match Server.registerProfiles [] [] (Inventory.streams cancelStreamImpl) with
+                | Ok t -> t
+                | Error e -> failwithf "%A" e
+
+            let streamHost = ServerHost.defaults admit |> ServerHost.withOnFault recordFault
+            let jobs = JobStore<Principal>((fun () -> "unused"), ignore)
+
+            let streamReq: ServerRequest = {
+                Method = "POST"
+                Route = "Inventory/watch"
+                Headers = [
+                    "Content-Type", "application/json"
+                    "Accept", Stream.MediaType
+                    Negotiation.Header, "2"
+                ]
+                Body = Hash.utf8Bytes """{"filter":{"$type":"All"}}"""
+            }
+
+            match now (Server.serveProfiles streamHost jobs streamProfiles clerk streamReq) with
+            | ServerAnswer.Streaming streaming ->
+                runExpectingCancelled
+                    "stream producer cancel via OCE"
+                    streamCts.Token
+                    (streaming.Body(fun bytes -> async {
+                        chunks.Add bytes
+                        return true
+                    }))
+
+                equal expect "cancelled stream wrote no Failed frame" 0 chunks.Count
+            | ServerAnswer.Reply r -> expect $"expected streaming answer, got {r.Status}" false
+
+        equal expect "no cancellation path reached OnFault" 0 (lock testSync (fun () -> faults.Count))
 ]
 
 #if FABLE_COMPILER
@@ -3294,6 +4586,215 @@ let private threadedCases: Case list = [
                     expect $"slot {idx + 1} succeeded" (Result.isOk outcomes.[idx])
             | other -> expect (sprintf "unexpected 12-call outcomes: %A" other) false
         | ServerAnswer.Streaming _ -> expect "unexpected streaming reply" false
+
+    case
+        "request cancellation surfacing as TaskCanceledException via Async.AwaitTask ends as cancelled without reaching OnFault"
+    <| fun expect ->
+        let testSync = obj ()
+        let faults = ResizeArray<string * Principal * exn>()
+
+        let recordFault m p ex =
+            lock testSync (fun () -> faults.Add(m, p, ex))
+
+        let faultHost = ServerHost.defaults admit |> ServerHost.withOnFault recordFault
+
+        // 1. Single call awaiting a Task bound to the request's own CancellationToken.
+        let started = new System.Threading.ManualResetEventSlim(false)
+        let writeRan = ref false
+
+        let taskCancelImpl: Inventory.Server<string> = {
+            implementation with
+                get =
+                    fun _ args -> async {
+                        let! ct = Async.CancellationToken
+
+                        if args.Sku = "await-request-ct" then
+                            started.Set()
+                            do! Async.AwaitTask(System.Threading.Tasks.Task.Delay(10_000, ct))
+                            return Ok line
+                        elif args.Sku = "throw-if-cancelled" then
+                            ct.ThrowIfCancellationRequested()
+                            return Ok line
+                        elif args.Sku = "await-local-ct" then
+                            use localCts = new System.Threading.CancellationTokenSource()
+                            localCts.Cancel()
+                            do! Async.AwaitTask(System.Threading.Tasks.Task.FromCanceled localCts.Token)
+                            return Ok line
+                        else
+                            return Ok line
+                    }
+                put =
+                    fun _ _ -> async {
+                        writeRan.Value <- true
+                        return Ok()
+                    }
+                watch =
+                    fun _ _ _ -> async {
+                        let! ct = Async.CancellationToken
+                        started.Set()
+                        do! Async.AwaitTask(System.Threading.Tasks.Task.Delay(10_000, ct))
+                        return Ok()
+                    }
+        }
+
+        let profiles =
+            match Server.registerProfiles (Inventory.entries taskCancelImpl) [] (Inventory.streams taskCancelImpl) with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let jobs = JobStore<Principal>((fun () -> "unused"), ignore)
+
+        // Single call cancelled via Task.Delay(..., ct) -> ends as cancelled, zero faults.
+        do
+            use cts = new System.Threading.CancellationTokenSource()
+            let outcome = ref (None: string option)
+
+            Async.StartWithContinuations(
+                Server.serve faultHost profiles clerk (request "Inventory/get" """{"sku":"await-request-ct"}"""),
+                (fun _ -> lock testSync (fun () -> outcome.Value <- Some "replied")),
+                (fun ex -> lock testSync (fun () -> outcome.Value <- Some $"errored:{ex.Message}")),
+                (fun _ -> lock testSync (fun () -> outcome.Value <- Some "cancelled")),
+                cts.Token
+            )
+
+            expect "single Task.Delay handler entered" (started.Wait 2000)
+            cts.Cancel()
+
+            equal
+                expect
+                "single TaskCanceledException on request ct ended as cancelled"
+                "cancelled"
+                (awaitSettled (fun () -> lock testSync (fun () -> outcome.Value)))
+
+            equal
+                expect
+                "single TaskCanceledException on request ct produced zero faults"
+                0
+                (lock testSync (fun () -> faults.Count))
+
+        // Batch with Task.Delay(..., ct) followed by WritesHost barrier -> ends as cancelled, barrier never runs, zero faults.
+        do
+            started.Reset()
+            writeRan.Value <- false
+            use cts = new System.Threading.CancellationTokenSource()
+            let outcome = ref (None: string option)
+
+            let lineJson =
+                JObj [
+                    "bins", JArr [ JStr "A1"; JStr "B2" ]
+                    "onHand", JInt 3
+                    "sku", JStr "A-1"
+                    "status", JStr "Available"
+                    "unitPrice", JStr "12.5"
+                ]
+
+            let body =
+                match
+                    Batch.write [
+                        {
+                            Method = "Inventory.get"
+                            Schema = 2
+                            Arguments = JObj [ "sku", JStr "await-request-ct" ]
+                            Key = None
+                        }
+                        {
+                            Method = "Inventory.put"
+                            Schema = 2
+                            Arguments = JObj [ "line", lineJson ]
+                            Key = None
+                        }
+                    ]
+                with
+                | Ok text -> Hash.utf8Bytes text
+                | Error reason -> failwith reason
+
+            Async.StartWithContinuations(
+                Server.serveProfiles faultHost jobs profiles clerk {
+                    Method = "POST"
+                    Route = Batch.Route
+                    Headers = [ "Content-Type", "application/json" ]
+                    Body = body
+                },
+                (fun _ -> lock testSync (fun () -> outcome.Value <- Some "replied")),
+                (fun ex -> lock testSync (fun () -> outcome.Value <- Some $"errored:{ex.Message}")),
+                (fun _ -> lock testSync (fun () -> outcome.Value <- Some "cancelled")),
+                cts.Token
+            )
+
+            expect "batch Task.Delay handler entered" (started.Wait 2000)
+            cts.Cancel()
+
+            equal
+                expect
+                "batch TaskCanceledException on request ct ended as cancelled"
+                "cancelled"
+                (awaitSettled (fun () -> lock testSync (fun () -> outcome.Value)))
+
+            equal expect "batch WritesHost barrier never ran after TaskCanceledException" false writeRan.Value
+
+            equal
+                expect
+                "batch TaskCanceledException on request ct produced zero faults"
+                0
+                (lock testSync (fun () -> faults.Count))
+
+        // Stream producer awaiting Task.Delay(..., ct) -> ends as cancelled, writes no Failed frame, zero faults.
+        do
+            started.Reset()
+            use cts = new System.Threading.CancellationTokenSource()
+            let chunks = ResizeArray<byte[]>()
+            let outcome = ref (None: string option)
+
+            let streamReq: ServerRequest = {
+                Method = "POST"
+                Route = "Inventory/watch"
+                Headers = [
+                    "Content-Type", "application/json"
+                    "Accept", Stream.MediaType
+                    Negotiation.Header, "2"
+                ]
+                Body = Hash.utf8Bytes """{"filter":{"$type":"All"}}"""
+            }
+
+            match Async.RunSynchronously(Server.serveProfiles faultHost jobs profiles clerk streamReq) with
+            | ServerAnswer.Streaming streaming ->
+                Async.StartWithContinuations(
+                    streaming.Body(fun bytes -> async {
+                        chunks.Add bytes
+                        return true
+                    }),
+                    (fun () -> lock testSync (fun () -> outcome.Value <- Some "completed")),
+                    (fun ex -> lock testSync (fun () -> outcome.Value <- Some $"errored:{ex.Message}")),
+                    (fun _ -> lock testSync (fun () -> outcome.Value <- Some "cancelled")),
+                    cts.Token
+                )
+
+                expect "stream Task.Delay handler entered" (started.Wait 2000)
+                cts.Cancel()
+
+                equal
+                    expect
+                    "stream TaskCanceledException on request ct ended as cancelled"
+                    "cancelled"
+                    (awaitSettled (fun () -> lock testSync (fun () -> outcome.Value)))
+
+                equal expect "stream wrote no Failed frame" 0 chunks.Count
+
+                equal
+                    expect
+                    "stream TaskCanceledException on request ct produced zero faults"
+                    0
+                    (lock testSync (fun () -> faults.Count))
+            | ServerAnswer.Reply r -> expect $"expected streaming answer, got {r.Status}" false
+
+        // Contrast: a TaskCanceledException from a local token while request ct is NOT cancelled IS a host fault.
+        let localFaultReply =
+            Async.RunSynchronously(
+                Server.serve faultHost profiles clerk (request "Inventory/get" """{"sku":"await-local-ct"}""")
+            )
+
+        equal expect "local TaskCanceledException answers 500" 500 localFaultReply.Status
+        equal expect "local TaskCanceledException reached OnFault once" 1 (lock testSync (fun () -> faults.Count))
 ]
 #endif
 

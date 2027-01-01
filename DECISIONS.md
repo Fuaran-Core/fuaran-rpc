@@ -1452,3 +1452,59 @@ completion hook `Complete: 'Principal -> Admission -> CallOutcome -> Async<unit>
    completed replay record, so a stateful host's replay store governs the retry under its policy for an uncompleted
    attempt (refusing while in flight or under an unknown-outcome hold, or running again once overdue, which is safe when
    the method is idempotent or when the handler's effect and the replay record share one atomic transaction).
+
+## D66 — The server host carries a fault sink, every host-supplied call runs inside the guard, and request cancellation stops execution without faulting; D15, D16, D64 and D65 amended (2027-01-01, fuaran-core#964)
+
+**Decided.** `ServerHost<'Principal, 'Context>` in `Fuaran.RPC.Server` (`src/Fuaran.RPC.Server/Server.fs`) gains a
+synchronous fault sink `OnFault: string -> 'Principal -> exn -> unit`, every host-supplied function runs inside the
+server's guard, and cancellation of the request's own `Async.CancellationToken` ends execution as cancelled rather than
+as a host failure:
+
+1. **The fault sink (`ServerHost.OnFault`, `ServerHost.noFault`, `ServerHost.withOnFault`, amending D15, D16 and D65).**
+   Previously every `with _ ->` guard in `Server.fs` discarded the caught exception while answering
+   `CallError.Rejected(Category.System, "the host failed")`, leaving an operator with no exception to inspect.
+   `ServerHost` now carries `OnFault: string -> 'Principal -> exn -> unit` (defaulting to `ServerHost.noFault` in
+   `ServerHost.defaults` and configured via `ServerHost.withOnFault`). Whenever any host-supplied function — argument
+   decoder (`entry.Read`), `host.Admit`, method handler, result encoder, `job.Run` / `JobStore` `mint` / `schedule` /
+   background job work, `stream.Run` opening or stream producer / item encoder, or `host.Complete` — raises an
+   exception while the request's own `Async.CancellationToken` is not cancelled, the server calls
+   `host.OnFault (MethodDescriptor.name d) principal ex` exactly once. Any exception raised by `OnFault` itself is
+   contained so the sink can never escape or change the reply. The caller's wire answer for a host fault is unchanged:
+   `CallError.Rejected(Category.System, "the host failed")` (HTTP 500, or the member's slot in `$batch`, or
+   `JobState.Failed` on a job, or `Frame.Failed` on a stream), with no exception text in the envelope. Non-throwing
+   failures (`Refuse`, `Declined`, normal `Decode` refusals, and internal `ccont` cancellations) do not reach
+   `OnFault`.
+
+2. **Every host-supplied argument decoder runs inside the guard (amending D16 and D64).**
+   Previously `entry.Read` ran outside any `try` guard in `Server.serve` / `Server.serveBinary`, `Server.serveProfiles`
+   job start, and `Server.serveProfiles` stream opening (so a throwing decoder escaped the server core), and ran inside
+   `batchCallEntry`'s catch-all in `$batch` (so a throwing decoder was answered `Rejected(Category.System, "the host failed")`
+   rather than a decode error). All four call sites now run `entry.Read` through `guardDecode`: a throwing decoder
+   reaches `host.OnFault` once and answers `CallError.Decode(DecodeSubject.Arguments, [ { Code = DecodeCode.InvalidJson; Path = []; ... } ])`
+   (HTTP 400 in JSON, or that member's slot in `$batch`, without leaking exception text and without calling `Admit` or
+   `Complete`). `DecodeCode.InvalidJson` at the empty path is chosen over `DecodeCode.SchemaFault` because Appendix A of
+   the `0.4.0` specification defines `InvalidJson` at the empty path for a document that could not be read at all, while
+   defining `SchemaFault` for a fault in the declaration itself and stating that no rule of version `0.4.0` produces it.
+
+3. **Request cancellation is not a host fault and stops a batch immediately (amending D16 and D64).**
+   In F# `async`, raising `OperationCanceledException` (such as `ct.ThrowIfCancellationRequested()` or awaiting a
+   cancelled `.NET` `Task` via `Async.AwaitTask`, which throws `TaskCanceledException`) routes to the exception
+   continuation (`econt`) rather than the cancellation continuation (`ccont`), so plain `try ... with _ ->` guards
+   previously caught request cancellation and answered HTTP 500 `"the host failed"` (or wrote `Frame.Failed` on a
+   stream, or continued a `$batch`). Every host guard (`guardDecode`, `guardHostAsync`, and the synchronous job/stream
+   start guards) now inspects the request's own `Async.CancellationToken` (`ct.IsCancellationRequested`). When `ct` is
+   cancelled — before, during, or when a host function raises or cancels — the call ends through `ccont` as cancelled,
+   `host.OnFault` is not called, `host.Complete` is not called, a stream writes no `Frame.Failed`, and a `$batch` stops
+   immediately without starting any further member across both concurrent `ReadSpan`s and serial `WritesHost` or
+   unknown-method barriers. When the request's own `ct` is NOT cancelled, an internal `ccont` cancellation stays
+   isolated per call as `CallError.Cancelled` without reaching `OnFault`, whereas an unhandled `TaskCanceledException`
+   from a host's own local token remains a host fault that reaches `OnFault` once and answers `system` (preserving D64).
+
+**Considered.**
+- Passing a structured logger or correlation id through `ServerHost`: rejected — `Fuaran.RPC.Server` carries no
+  logging or telemetry dependencies (D14); `OnFault` is a plain function and a host adapter wires it to its logger.
+- Returning `DecodeCode.SchemaFault` for a throwing decoder: rejected — Appendix A reserves `SchemaFault` for a
+  faulty declaration and assigns `InvalidJson` at the empty path when a document cannot be read at all.
+- Treating any `OperationCanceledException` regardless of `ct.IsCancellationRequested` as request cancellation:
+  rejected — a downstream timeout on a local token inside a handler is a host failure, not caller cancellation, and
+  must still report to `OnFault` and answer `Rejected(Category.System, "the host failed")`.

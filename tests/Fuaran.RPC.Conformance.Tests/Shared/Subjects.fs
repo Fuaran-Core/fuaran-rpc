@@ -178,6 +178,7 @@ let private admitAll: ServerHost<unit, unit> = {
     BatchConcurrency = ServerHost.DefaultBatchConcurrency
     Admit = fun () _ -> async { return AdmissionResult.Run() }
     Complete = ServerHost.noComplete
+    OnFault = ServerHost.noFault
 }
 
 /// Every reply of the binding carries `Cache-Control: no-store` (section 5.4), and one with a body says it is JSON.
@@ -208,6 +209,7 @@ let private readBy
                     return AdmissionResult.Refuse(CallError.Refused(RefusalReason.Policy, "the harness runs nothing"))
                 }
         Complete = ServerHost.noComplete
+        OnFault = ServerHost.noFault
     }
 
     let table =
@@ -686,6 +688,7 @@ let profileServer (document: ContractDocument) : ProfileSubject =
                             AdmissionResult.Refuse(CallError.Refused(RefusalReason.Policy, "the harness runs nothing"))
                     }
             Complete = ServerHost.noComplete
+            OnFault = ServerHost.noFault
         }
 
         let answer =
@@ -776,6 +779,7 @@ let profileServer (document: ContractDocument) : ProfileSubject =
                         BatchConcurrency = 1
                         Admit = fun () _ -> async { return AdmissionResult.Run() }
                         Complete = ServerHost.noComplete
+                        OnFault = ServerHost.noFault
                     }
 
                     match

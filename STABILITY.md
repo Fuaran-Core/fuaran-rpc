@@ -90,12 +90,29 @@ large-payload CBOR encoding, canonical float re-encoding, `"__proto__"` record d
 a query started while an answer is held within its cache lifetime sends no request (adding `Performer.RefreshQuery` and
 `Performer.refreshQuery` for the opt-in), and `Fuaran.RPC.Server` changes `ServerHost.Admit` to return
 `AdmissionResult<'Context>` (`Run`, `Refuse`, or `Replay` of a `RecordedReply`), adds `ServerHost.Complete` (taking
-`CallOutcome`), `ServerHost.noComplete`, and `ServerHost.withComplete`, adds `ServerHost.BatchConcurrency` (and the
-`ServerHost` module) to overlap contiguous read-only `$batch` calls across `WritesHost` barriers, renders
-`Server.errorReply` in a single pass, and changes `JobStore.Start`,
+`CallOutcome`), `ServerHost.noComplete`, and `ServerHost.withComplete`, adds `ServerHost.OnFault` (`ServerHost.noFault`,
+`ServerHost.withOnFault`), guards every host-supplied argument decoder (`Decode(Arguments, InvalidJson)`) and host call,
+and stops cancelled calls, batches, and streams as cancelled without invoking `OnFault`, adds
+`ServerHost.BatchConcurrency` (and the `ServerHost` module) to overlap contiguous read-only `$batch` calls across
+`WritesHost` barriers, renders `Server.errorReply` in a single pass, and changes `JobStore.Start`,
 `Server.registerProfiles`, and `RegistrationFault` while making `JobStore` thread-safe and cleaning up disconnected or
-forgotten `$watch` waiters (DECISIONS D60, D61, D62, D63, D64, D65). No specification pin or corpus-pinned wire text
-moves.
+forgotten `$watch` waiters (DECISIONS D60, D61, D62, D63, D64, D65, D66). No specification pin or corpus-pinned wire
+text moves.
+
+- **`Fuaran.RPC.Server` — `ServerHost.OnFault` fault sink, guarded decoders and host calls, and request cancellation**
+  (`fuaran-core#964`, DECISIONS D66, amending D15, D16, D64 and D65). Breaking on 0.x (`ServerHost` gains
+  `OnFault: string -> 'Principal -> exn -> unit`; additive `ServerHost.noFault` and `ServerHost.withOnFault`, with
+  `ServerHost.defaults` setting `OnFault = noFault`). Every host-supplied function — argument decoder (`entry.Read`),
+  `Admit`, method handler, result encoder, `job.Run` / `JobStore` `mint` / `schedule` / job work, `stream.Run` /
+  stream producer / item encoder, and `Complete` — now runs inside the server's guard. Any exception raised while the
+  request's own `Async.CancellationToken` is not cancelled reaches `OnFault` once with `(methodName, principal, ex)`
+  (exceptions thrown by `OnFault` itself are contained and never alter the reply). A throwing argument decoder at any
+  of the four entry sites (`serve`/`serveBinary`, `$batch`, `job` start, `stream` open) now answers
+  `CallError.Decode(DecodeSubject.Arguments, [ { Code = DecodeCode.InvalidJson; Path = []; ... } ])` (HTTP 400 in JSON,
+  or that member's slot in `$batch`, with no exception text leaked). When the request's own `Async.CancellationToken` is
+  cancelled, calls, batches, job starts, and stream bodies end as cancelled (`ccont`) even when host code raises
+  `OperationCanceledException` / `TaskCanceledException`, without calling `OnFault` or `Complete` and without running
+  any further `$batch` member across concurrent `ReadSpan`s or serial `WritesHost` / unresolved barriers.
 
 - **`Fuaran.RPC.Server` — three-way `AdmissionResult<'Context>`, `RecordedReply`, `CallOutcome`, and `ServerHost.Complete`**
   (`fuaran-core#963`, DECISIONS D65, amending D15, D16, D34 and D64). Breaking on 0.x (`ServerHost.Admit` changes from
@@ -220,9 +237,9 @@ using `Client.create` need no change). On a server, update `ServerHost.Admit` fu
 `AdmissionResult.Run context` in place of `Ok context` and `AdmissionResult.Refuse error` in place of `Error error` (or
 `AdmissionResult.Replay reply` to answer a `RecordedReply` without running the method), and on any direct `ServerHost`
 record literal add `BatchConcurrency = ServerHost.DefaultBatchConcurrency` (`8`, or `1` when read handlers or admission
-must run strictly one at a time within a batch) and `Complete = ServerHost.noComplete` (or build the host with
-`ServerHost.defaults admit` and attach a completion hook via `ServerHost.withComplete complete`). On a
-server that implements a contract
+must run strictly one at a time within a batch), `Complete = ServerHost.noComplete`, and `OnFault = ServerHost.noFault`
+(or build the host with `ServerHost.defaults admit` and attach hooks via `ServerHost.withComplete complete` and
+`ServerHost.withOnFault onFault`). On a server that implements a contract
 declaring a `job` method, add the `(float -> unit)` progress reporter parameter to each `job` field of
 `<Contract>.Server<'Context>` (calling it with values in `[0.0, 1.0]` to report progress, or ignoring it with `_`),
 pass `<Contract>.jobs server` as the second argument to
