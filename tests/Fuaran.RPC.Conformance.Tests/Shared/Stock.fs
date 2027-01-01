@@ -82,11 +82,12 @@ let admit (principal: Principal) (admission: Admission) : Async<AdmissionResult<
             )
 }
 
-/// The host's seam, filled: no body over 4096 bytes, default batch concurrency, no completion record, no fault sink,
-/// and the admission above.
+/// The host's seam, filled: no body over 4096 bytes, default batch concurrency, immediate job scheduling, no
+/// completion record, no fault sink, and the admission above.
 let host: ServerHost<Principal, string> = {
     MaxBodyBytes = BodyLimit.Bytes 4096
     BatchConcurrency = ServerHost.DefaultBatchConcurrency
+    ScheduleJob = ServerHost.scheduleNow
     Admit = admit
     Complete = ServerHost.noComplete
     OnFault = ServerHost.noFault

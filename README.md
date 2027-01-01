@@ -152,7 +152,8 @@ the method). A route the table does not hold is refused by name. What the core d
 through `ServerHost`: the largest body it reads (`MaxBodyBytes: BodyLimit`, explicitly stated as either
 `BodyLimit.Bytes n` or `BodyLimit.Unbounded` with no default filling it), the maximum concurrency of contiguous
 read-only calls in a `$batch` request (`BatchConcurrency`, defaulting to `8` in `ServerHost.defaults`; `1` runs every
-batch call strictly serially),
+batch call strictly serially), how a started job's computation is scheduled (`ScheduleJob: (unit -> unit) -> unit`,
+defaulting to `ServerHost.scheduleNow` in `ServerHost.defaults` and set with `ServerHost.withScheduleJob`),
 the admission of each call or job watch (`Admit`, handed `Admission` with `Method`, `Kind`:
 `AdmissionKind.Call { Version; Arguments; Key }` for a call, `$batch` member, job start, or stream opening, or
 `AdmissionKind.Watch handle` for a `$watch`, and `Traceparent: string option` read from the request's `traceparent`
@@ -200,20 +201,23 @@ read-only (`Pure` and `ReadsHost`) calls concurrently up to `host.BatchConcurren
 unregistered) calls as strict serial barriers, and assembles every call's reply in exact request order as `Server.serve`
 answers each (continuing to serve `alone` methods per specification section 11.8); a stream's frames are written as the
 host's function hands its results over;
-a job is started under a `JobStore` the host supplies with a source of handles and a scheduler (and optionally an
-injected `clock: unit -> TimeSpan`, finished-job `holdDuration: TimeSpan`, and `maxFinished: int`; the two-argument
-constructor defaults to an elapsed clock, `JobStore.DefaultFinishedHold` = 15 minutes, and
-`JobStore.DefaultMaxFinished` = 1024), handed a progress
-reporter `(float -> unit)` built for that job alone (with `JobStore.Progress` and `JobStore.Complete` for work that runs
-out of process), and answered 202 with its handle, and `$watch` streams its state once admitted. Finished jobs past
-either `holdDuration` or `maxFinished` are evicted oldest-first while queued and running jobs are never evicted, and a
-`$watch` on an evicted handle answers `notFound` as an unknown handle does. Cancelling a watch's
-workflow removes its waiter at once while the job runs on, and `JobStore.Forget` drops the handle and wakes any active
-watch (ending a watched non-terminal job with an `error` frame, `notFound`). The store keeps a job's owner, and a watch
-by another principal is answered `rejected`, category `notFound`, as one of a handle the store does not hold, without
-calling `Admit` so a leaked handle reveals nothing. Every watch of a held job passes `host.Admit` with the job's
+a job's record is kept behind a four-act `JobStore<'Principal>` port the host supplies (`Start`, conditional `Move`
+from an expected `JobSnapshot` answering `Result<JobSnapshot, JobMoveRefusal>`, `Read` answering `JobRecord<'Principal>`,
+and `Wait` advancing past a seen `JobSnapshot`; the server constructs no store of its own), while the server core runs
+the job's computation under `host.ScheduleJob` with a progress reporter `(float -> unit)` built for that job alone (out-of-band
+movers read and conditionally move the record through `JobStore.Read` and `JobStore.Move`, and two movers cannot both
+end one job), answers 202 with its handle, and streams `$watch` once admitted. `JobMemory<'Principal>` (with
+`JobMemory.store`, `JobMemory.storeWith`, `JobMemory.DefaultFinishedHold` = 15 minutes,
+`JobMemory.DefaultMaxFinished` = 1024, and `JobMemory.Forget`) is the single-process in-memory witness: finished jobs
+past either `holdDuration` or `maxFinished` are evicted oldest-first on an injected or elapsed clock while queued and
+running jobs are never evicted, and a `$watch` on an evicted handle answers `notFound` as an unknown handle does.
+Cancelling a watch's workflow removes its waiter at once while the job runs on, and `JobMemory.Forget` drops the handle
+and wakes any active watch (ending a watched non-terminal job with an `error` frame, `notFound`). The port stores each
+job's `Owner` and the server compares it against the caller, so a watch by another principal is answered `rejected`,
+category `notFound`, as one of a handle the store does not hold, without calling `Admit` so a leaked handle reveals
+nothing. Every watch of a held job passes `host.Admit` with the job's
 `MethodDescriptor` and `AdmissionKind.Watch handle` (inside the fault/cancellation guard, with no `RecordedReply`
-replayed and no `Complete` call) before any job state is read. The host's
+replayed and no `Complete` call) before any job state is streamed. The host's
 admission is handed each call's idempotency key and may return `AdmissionResult.Replay` with a `RecordedReply` (`Result`
 for a call, `Job` for a job start's handle and opening state, or `Error` for an error envelope) so a retried keyed call,
 batch member, or job start runs once and answers byte-identical wire output, while `ServerHost.Complete` receives every
@@ -221,11 +225,12 @@ admitted call's `CallOutcome` before the reply leaves (recording a stream's open
 no stream frames handed to the hook); whether to keep keys is the host's to decide. `Server.serve` and
 `Server.register` keep their signatures.
 
-`ServerTable`, `Server.serve`, `Server.serveBinary`, `Server.serveProfiles` and `JobStore` are safe to call from any
-number of threads (and pay no lock cost under single-threaded Fable): `JobStore` runs `mint` and `clock` under its lock, and runs
-`schedule`, the job's work and woken watch continuations outside every lock. A host's `mint` and `clock` must therefore not block
-waiting on another thread to enter the store, and `ServerHost.Admit`, `ServerHost.Complete` and the methods' handlers
-must synchronise any shared host state of their own.
+`ServerTable`, `Server.serve`, `Server.serveBinary`, `Server.serveProfiles` and `JobMemory` are safe to call from any
+number of threads (and pay no lock cost under single-threaded Fable): `JobMemory` runs `mint` and `clock` under its
+lock, and `host.ScheduleJob`, the job's work and woken watch continuations run outside every lock. A host's `mint` and
+`clock` must therefore not block waiting on another thread to enter `JobMemory`, and `ServerHost.Admit`,
+`ServerHost.Complete`, custom `JobStore` witnesses and the methods' handlers must synchronise any shared host state of
+their own.
 
 Both packages run on .NET and under Fable.
 

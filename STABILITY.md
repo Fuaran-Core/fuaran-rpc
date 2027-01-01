@@ -23,11 +23,11 @@ takes a new version of the tool.
 
 The public surface of `Fuaran.RPC.Client` is the records `Client` and `BatchItem`, the type `StreamStop` and the module
 `Client`. The public surface of `Fuaran.RPC.Server` is the records
-`ServerRequest`, `ServerReply`, `BinaryServerReply`, `Admission` and `StreamingReply`, `ServerHost` (the type and the
-module), the unions
-`RecordedReply`, `AdmissionResult`, `CallOutcome`, `RegistrationFault` and `ServerAnswer`, the types `ServerTable`
-(whose representation is private) and `JobStore`, and
-the module `Server`. What either
+`ServerRequest`, `ServerReply`, `BinaryServerReply`, `CallAdmission`, `Admission`, `StreamingReply`, `JobSnapshot`,
+`JobRecord` (the type and the module) and `JobStore`, `ServerHost` (the type and the module), the unions
+`BodyLimit`, `AdmissionKind`, `RecordedReply`, `AdmissionResult`, `CallOutcome`, `RegistrationFault`, `ServerAnswer`
+and `JobMoveRefusal`, the types `ServerTable` (whose representation is private) and `JobMemory` (the type and the
+module), and the module `Server`. What either
 sends or answers on the wire is surface too, under the rule for readers and writers below.
 
 The public surface of `Fuaran.RPC.MVU` is the type `Session` (whose representation is private) and the modules
@@ -47,15 +47,16 @@ the type `PlanStore` (whose representation is internal) and the abbreviation `Rp
 surface too: stored policy documents and signed approval grants bind to them.
 
 - **A new case of a closed union** (`CallError`, `RefusalReason`, `DecodeSubject`, `Category`, `Author`,
-  `DocumentFault`, `ResultBinding`, `CborItem`, `Encoding`, `Frame`, `JobState`, `RecordedReply`, `AdmissionResult`,
-  `CallOutcome`, `RegistrationFault`, `ServerAnswer`,
+  `DocumentFault`, `ResultBinding`, `CborItem`, `Encoding`, `Frame`, `JobState`, `BodyLimit`, `AdmissionKind`,
+  `RecordedReply`, `AdmissionResult`, `CallOutcome`, `RegistrationFault`, `ServerAnswer`, `JobMoveRefusal`,
   `PerformerReport`, `AnswerTrust`,
   `CompensationValue`, `ValueExpr`, `PlanStep`, `PlanAction`, `ProjectionFault`, `PlanValidationFault`,
   `PlanUndoPosture`, `PlanGateVerdict`, `PlanRefusal`, `StepFailure`, `PlanOutcome`) breaks every exhaustive match over
   it, and **a new field of a record** (`ContractDocument`, `MethodDescriptor`, `MethodBinding`, `Call`, `ReadCall`,
   `DispatchEntry`, `MethodRegistration`, `BinaryCodec`, `BatchCall`, `Job`, `ReadStream`, `StreamEntry`, `ReadJob`,
   `JobEntry`, `Client`, `BatchItem`,
-  `ServerRequest`, `ServerReply`, `BinaryServerReply`, `Admission`, `ServerHost`, `StreamingReply`, `BatchElement`,
+  `ServerRequest`, `ServerReply`, `BinaryServerReply`, `CallAdmission`, `Admission`, `ServerHost`, `StreamingReply`,
+  `JobSnapshot`, `JobRecord`, `JobStore`, `BatchElement`,
   `BatchSender`, `PerformerOptions`, `CompensationSpec`, `MethodAnnotation`, `ProjectionConfig`, `RpcInvocation`,
   `RpcPlan`, `MethodEntry`, `RpcEffect`, `RpcOp`, `PlanNode`, `ContractVocabulary`, `PlanFootprint`, `PlanBudget`,
   `GrantVerifierContext`, `PlanExecutionContext`, `CompensationReceipt`, `SettledPlan`, `FaultedPlan`) breaks every
@@ -98,11 +99,27 @@ changes `ServerHost.Admit` to return
 `ServerHost.withOnFault`) and `Server.statedTraceparent`, guards every host-supplied argument decoder (`Decode(Arguments, InvalidJson)`) and host call,
 and stops cancelled calls, batches, and streams as cancelled without invoking `OnFault`, adds
 `ServerHost.BatchConcurrency` (and the `ServerHost` module) to overlap contiguous read-only `$batch` calls across
-`WritesHost` barriers, renders `Server.errorReply` in a single pass, and changes `JobStore.Start`,
-`Server.registerProfiles`, and `RegistrationFault` while making `JobStore` thread-safe, cleaning up disconnected or
-forgotten `$watch` waiters, and bounding finished jobs in `JobStore` by hold duration and maximum count on an injected
-clock (DECISIONS D60, D61, D62, D63, D64, D65, D66, D67, D68, D69). No specification pin or corpus-pinned wire
+`WritesHost` barriers, renders `Server.errorReply` in a single pass, replaces the concrete `JobStore` class with the
+four-act `JobStore<'Principal>` record port (`JobSnapshot`, `JobRecord`, `JobMoveRefusal`) and its bounded thread-safe
+in-memory witness `JobMemory<'Principal>` (`Jobs.fs`) while moving job computation scheduling onto
+`ServerHost.ScheduleJob` (`ServerHost.scheduleNow`, `ServerHost.withScheduleJob`) and caller ownership comparison into
+`Server.serveProfiles`, and updates `Server.registerProfiles` and `RegistrationFault`
+(DECISIONS D60, D61, D62, D63, D64, D65, D66, D67, D68, D69, D70). No specification pin or corpus-pinned wire
 text moves.
+
+- **`Fuaran.RPC.Server` — four-act `JobStore<'Principal>` port, `JobMemory<'Principal>` witness, and `ServerHost.ScheduleJob`**
+  (`fuaran-core#995`, DECISIONS D70, amending D15, D35, D60 and D68). Breaking on 0.x: `JobStore<'Principal>` moves to
+  `src/Fuaran.RPC.Server/Jobs.fs` (packed under `fable/Jobs.fs`) and changes from a concrete class holding computation
+  and a `Dictionary` to a four-act record port (`Start`, conditional `Move` over `JobSnapshot` answering
+  `Result<JobSnapshot, JobMoveRefusal>`, `Read` answering `JobRecord<'Principal> option` without comparing `'Principal`,
+  and `Wait` advancing past a seen `JobSnapshot` with `CancellationToken` waiter cleanup). `JobMemory<'Principal>` (and
+  `JobMemory.store`, `JobMemory.storeWith`, `JobMemory.DefaultFinishedHold` = 15 minutes,
+  `JobMemory.DefaultMaxFinished` = `1024`, and `memory.Forget`) provides the thread-safe, retention-bounded in-memory
+  witness. `ServerHost<'Principal, 'Context>` gains `ScheduleJob: (unit -> unit) -> unit` (`ServerHost.scheduleNow` in
+  `ServerHost.defaults`, `ServerHost.withScheduleJob`), and `Server.serveProfiles` takes the host-filled
+  `JobStore<'Principal>` port without constructing a store of its own, runs job work and serialised progress updates in
+  the server core (leaving any terminal state another mover landed first intact), and compares `record.Owner = principal`
+  on `$watch`.
 
 - **`Fuaran.RPC`, `Fuaran.RPC.Server`, and `Fuaran.RPC.Client` — W3C `traceparent` reader, server propagation to `Admission`, `Complete`, and `OnFault`, and `Client.withTraceparent`**
   (`fuaran-core#987`, DECISIONS D69, amending D15, D16, D65, D66 and D67). Additive in `Fuaran.RPC` (`Trace` module in
@@ -289,15 +306,20 @@ is read (hosts that inspect only `admission.Method` need no change there; any te
 record literal adds `Traceparent = None` or `Some tp`), and on any direct `ServerHost`
 record literal add `BatchConcurrency = ServerHost.DefaultBatchConcurrency` (`8`, or `1` when read handlers or admission
 must run strictly one at a time within a batch), `Complete = ServerHost.noComplete`, and `OnFault = ServerHost.noFault`
-(or build the host with `ServerHost.defaults maxBodyBytes admit` and attach hooks via `ServerHost.withComplete complete`
-and `ServerHost.withOnFault (fun methodName principal traceparent ex -> ...)` — updating any custom `OnFault` handler
-to take `traceparent: string option` before `exn`). On a server that implements a contract
+(or build the host with `ServerHost.defaults maxBodyBytes admit` and attach hooks via `ServerHost.withScheduleJob schedule`, `ServerHost.withComplete complete`
+and `ServerHost.withOnFault (fun methodName principal traceparent ex -> ...)` — adding
+`ScheduleJob = ServerHost.scheduleNow` on any direct `ServerHost` record literal and updating any custom `OnFault`
+handler to take `traceparent: string option` before `exn`). On a server that implements a contract
 declaring a `job` method, add the `(float -> unit)` progress reporter parameter to each `job` field of
 `<Contract>.Server<'Context>` (calling it with values in `[0.0, 1.0]` to report progress, or ignoring it with `_`),
 pass `<Contract>.jobs server` as the second argument to
 `Server.registerProfiles (entries server) (jobs server) (streams server)` instead of concatenating it onto `entries`,
-update any direct `JobStore.Start` caller to take `(float -> unit)`, and add `RegistrationFault.NotAJob` to exhaustive
-matches over `RegistrationFault`.
+add `RegistrationFault.NotAJob` to exhaustive matches over `RegistrationFault`, and supply a `JobStore<'Principal>` port
+to `Server.serveProfiles` (for single-process memory storage, replace `JobStore<'Principal>(mint, schedule)` with
+`JobMemory.store mint` — or `JobMemory<'Principal>(mint)` / `JobMemory<'Principal>(mint, clock, holdDuration, maxFinished)`
+when `memory.Forget` or custom retention bounds are used — and pass any custom scheduler via
+`ServerHost.withScheduleJob schedule`; replace direct `JobStore.Find`, `Progress`, and `Complete` calls with
+`jobs.Read` and conditional `jobs.Move`).
 
 ## 0.3.0
 

@@ -486,8 +486,7 @@ let cases (host: Host) : Case list = [
             | Ok table -> table
             | Error faults -> failwith (sprintf "the generated entries do not register: %A" faults)
 
-        let jobs =
-            JobStore<Principal>((fun () -> "jQ7xL2r9mWvBn4KtZp0sYd"), (fun start -> start ()))
+        let jobs = JobMemory.store<Principal> (fun () -> "jQ7xL2r9mWvBn4KtZp0sYd")
 
         let answer (request: ServerRequest) =
             Server.serveProfiles Stock.host jobs profiles clerk request
@@ -805,13 +804,12 @@ let cases (host: Host) : Case list = [
 
         let minted = ref 0
 
-        let jobs =
-            JobStore<Principal>(
-                (fun () ->
-                    minted.Value <- minted.Value + 1
-                    $"job-e2e-{minted.Value}"),
-                (fun start -> start ())
-            )
+        let memory =
+            JobMemory<Principal>(fun () ->
+                minted.Value <- minted.Value + 1
+                $"job-e2e-{minted.Value}")
+
+        let jobs = memory.Store
 
         let answer (request: ServerRequest) =
             Server.serveProfiles Stock.host jobs profiles clerk request
@@ -1068,7 +1066,7 @@ let cases (host: Host) : Case list = [
 
         awaitSettled (fun () -> if states3.Count >= 1 then Some() else None)
         equal expect "rewatch sees job 3 still running at 0.4" [ JobState.Running(Some 0.4) ] (List.ofSeq states3)
-        jobs.Forget j3.Handle
+        memory.Forget j3.Handle
 
         equal
             expect
@@ -1169,7 +1167,7 @@ let cases (host: Host) : Case list = [
             | Ok t -> t
             | Error e -> failwithf "%A" e
 
-        let jobs = JobStore<Principal>((fun () -> "unused"), ignore)
+        let jobs = JobMemory.store<Principal> (fun () -> "unused")
 
         let clientFor (serverHost: ServerHost<Principal, string>) =
             let transport =
@@ -1520,12 +1518,9 @@ let cases (host: Host) : Case list = [
             | Error e -> failwithf "%A" e
 
         let jobs =
-            JobStore<Principal>(
-                (fun () ->
-                    mintRuns.Value <- mintRuns.Value + 1
-                    $"e2e-job-{mintRuns.Value}"),
-                (fun start -> start ())
-            )
+            JobMemory.store<Principal> (fun () ->
+                mintRuns.Value <- mintRuns.Value + 1
+                $"e2e-job-{mintRuns.Value}")
 
         let records =
             System.Collections.Generic.Dictionary<string * string, string * string * RecordedReply>()
@@ -1792,13 +1787,12 @@ let cases (host: Host) : Case list = [
             | Error e -> failwithf "%A" e
 
         let jobs =
-            JobStore<Principal>(
-                (let mutable n = 0 in
+            JobMemory.store<Principal> (
+                let mutable n = 0 in
 
-                 fun () ->
-                     n <- n + 1
-                     $"e2e-tp-job-{n}"),
-                fun work -> work ()
+                fun () ->
+                    n <- n + 1
+                    $"e2e-tp-job-{n}"
             )
 
         let tracingHost =

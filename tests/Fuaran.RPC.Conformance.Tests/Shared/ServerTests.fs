@@ -52,6 +52,87 @@ let private noAuthority (d: MethodDescriptor) : MethodDescriptor = {
         Method = { d.Method with Authority = [] }
 }
 
+let private findJobFor (jobs: JobStore<'Principal>) (owner: 'Principal) (handle: string) : Job<string option> option =
+    match now (jobs.Read handle) with
+    | Ok(Some record) when record.Owner = owner -> Some(JobRecord.toJob record)
+    | _ -> None
+
+let private progressJob (jobs: JobStore<'Principal>) (handle: string) (progress: float) : unit =
+    match now (jobs.Read handle) with
+    | Ok(Some record) ->
+        let _ = now (jobs.Move handle record.Snapshot (JobState.Running(Some progress)))
+        ()
+    | _ -> ()
+
+let private completeJob
+    (jobs: JobStore<'Principal>)
+    (handle: string)
+    (outcome: Result<string option, CallError>)
+    : unit =
+    let terminal =
+        match outcome with
+        | Ok result -> JobState.Succeeded result
+        | Error err -> JobState.Failed err
+
+    match now (jobs.Read handle) with
+    | Ok(Some record) ->
+        let _ = now (jobs.Move handle record.Snapshot terminal)
+        ()
+    | _ -> ()
+
+let private startJobOnPort
+    (schedule: (unit -> unit) -> unit)
+    (jobs: JobStore<'Principal>)
+    (owner: 'Principal)
+    (d: MethodDescriptor)
+    (work: (float -> unit) -> Async<Result<string option, CallError>>)
+    : Result<Job<string option>, string> =
+    match now (jobs.Start owner (MethodDescriptor.name d)) with
+    | Error reason -> Error reason
+    | Ok started ->
+        let current = ref started.Snapshot
+
+        let report (p: float) =
+            if p >= 0.0 && p <= 1.0 then
+                let p = if p = 0.0 then 0.0 else p
+                let next = JobState.Running(Some p)
+
+                match current.Value.State with
+                | JobState.Running _ when next <> current.Value.State ->
+                    match now (jobs.Move started.Handle current.Value next) with
+                    | Ok moved -> current.Value <- moved
+                    | Error _ -> ()
+                | _ -> ()
+
+        schedule (fun () ->
+            Async.StartImmediate(
+                async {
+                    let! entered = jobs.Move started.Handle current.Value (JobState.Running None)
+
+                    match entered with
+                    | Error _ -> ()
+                    | Ok runningSnap ->
+                        current.Value <- runningSnap
+                        let! outcome = work report
+
+                        let terminal =
+                            match outcome with
+                            | Ok result -> JobState.Succeeded result
+                            | Error err -> JobState.Failed err
+
+                        let! finished = jobs.Move started.Handle current.Value terminal
+
+                        match finished with
+                        | Ok doneSnap -> current.Value <- doneSnap
+                        | Error _ -> ()
+                }
+            ))
+
+        Ok {
+            Handle = started.Handle
+            State = current.Value.State
+        }
+
 #if FABLE_COMPILER
 let private awaitSettled (read: unit -> 'T option) : 'T =
     match read () with
@@ -497,12 +578,9 @@ let private sharedCases: Case list = [
         let scheduled = ResizeArray<unit -> unit>()
 
         let jobs =
-            JobStore<Principal>(
-                (fun () ->
-                    next.Value <- next.Value + 1
-                    $"job-{next.Value}"),
-                scheduled.Add
-            )
+            JobMemory.store<Principal> (fun () ->
+                next.Value <- next.Value + 1
+                $"job-{next.Value}")
 
         let control1 = ref ((ignore: float -> unit), (ignore: unit -> unit))
         let control2 = ref ((ignore: float -> unit), (ignore: unit -> unit))
@@ -511,7 +589,37 @@ let private sharedCases: Case list = [
             Async.FromContinuations(fun (resume, _, _) ->
                 slot.Value <- (report, fun () -> resume (Ok(Some "\"AQID\""))))
 
-        match jobs.Start(clerk, d, work control1), jobs.Start(clerk, d, work control2) with
+        let slots = [| control1; control2 |]
+        let slotIdx = ref 0
+
+        let entry: JobEntry<string> = {
+            Method = d
+            Read =
+                fun _ ->
+                    Ok {
+                        Arguments = []
+                        Run =
+                            fun _ report ->
+                                let idx = slotIdx.Value
+                                slotIdx.Value <- idx + 1
+                                work slots.[idx] report
+                    }
+        }
+
+        let profiles =
+            match Server.registerProfiles [] [ entry ] [] with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let scheduledHost = host |> ServerHost.withScheduleJob scheduled.Add
+
+        let startViaServer () =
+            match now (Server.serveProfiles scheduledHost jobs profiles clerk (request "Inventory/export" "{}")) with
+            | ServerAnswer.Reply r when r.Status = Job.Accepted ->
+                Job.read d (defaultArg r.Body "") |> Result.mapError (sprintf "%A")
+            | other -> Error(sprintf "unexpected start answer: %A" other)
+
+        match startViaServer (), startViaServer () with
         | Ok j1, Ok j2 ->
             scheduled.[0] ()
             scheduled.[1] ()
@@ -528,7 +636,7 @@ let private sharedCases: Case list = [
                 expect
                 "out-of-range progress ignored"
                 (Some(JobState.Running None))
-                (jobs.Find(clerk, j1.Handle) |> Option.map _.State)
+                (findJobFor jobs clerk j1.Handle |> Option.map _.State)
 
             report1 0.25
             report2 0.75
@@ -537,20 +645,20 @@ let private sharedCases: Case list = [
                 expect
                 "first job keeps its own progress"
                 (Some(JobState.Running(Some 0.25)))
-                (jobs.Find(clerk, j1.Handle) |> Option.map _.State)
+                (findJobFor jobs clerk j1.Handle |> Option.map _.State)
 
             equal
                 expect
                 "second job keeps its own progress"
                 (Some(JobState.Running(Some 0.75)))
-                (jobs.Find(clerk, j2.Handle) |> Option.map _.State)
+                (findJobFor jobs clerk j2.Handle |> Option.map _.State)
 
             report1 0.5
             finish1 ()
 
             let settledFirst =
                 awaitSettled (fun () ->
-                    match jobs.Find(clerk, j1.Handle) with
+                    match findJobFor jobs clerk j1.Handle with
                     | Some({ State = JobState.Succeeded _ } as j) -> Some j.State
                     | _ -> None)
 
@@ -567,13 +675,13 @@ let private sharedCases: Case list = [
                 expect
                 "completed job still holds terminal state after late progress"
                 (Some(JobState.Succeeded(Some "\"AQID\"")))
-                (jobs.Find(clerk, j1.Handle) |> Option.map _.State)
+                (findJobFor jobs clerk j1.Handle |> Option.map _.State)
 
             equal
                 expect
                 "second job unaffected by first completing"
                 (Some(JobState.Running(Some 0.75)))
-                (jobs.Find(clerk, j2.Handle) |> Option.map _.State)
+                (findJobFor jobs clerk j2.Handle |> Option.map _.State)
 
             finish2 ()
         | other -> expect (sprintf "jobs did not start: %A" other) false
@@ -581,7 +689,8 @@ let private sharedCases: Case list = [
     case "cancelling an in-flight watch removes its waiter while the job remains parked"
     <| fun expect ->
         let d = Inventory.Methods.export.Method
-        let jobs = JobStore<Principal>((fun () -> "job-cancel-1"), ignore)
+        let jobs = JobMemory.store<Principal> (fun () -> "job-cancel-1")
+        let parkedHost = host |> ServerHost.withScheduleJob ignore
 
         let entry: JobEntry<string> = {
             Method = d
@@ -599,7 +708,7 @@ let private sharedCases: Case list = [
             | Error e -> failwithf "%A" e
 
         let _ =
-            now (Server.serveProfiles host jobs profiles clerk (request "Inventory/export" "{}"))
+            now (Server.serveProfiles parkedHost jobs profiles clerk (request "Inventory/export" "{}"))
 
         let watchReq: ServerRequest = {
             Method = "POST"
@@ -608,7 +717,7 @@ let private sharedCases: Case list = [
             Body = Hash.utf8Bytes """{"handle":"job-cancel-1"}"""
         }
 
-        match now (Server.serveProfiles host jobs profiles clerk watchReq) with
+        match now (Server.serveProfiles parkedHost jobs profiles clerk watchReq) with
         | ServerAnswer.Streaming reply ->
             use cts = new System.Threading.CancellationTokenSource()
             let cancelled = ref false
@@ -634,18 +743,20 @@ let private sharedCases: Case list = [
                 expect
                 "job remains parked in queued"
                 (Some JobState.Queued)
-                (jobs.Find(clerk, "job-cancel-1") |> Option.map _.State)
+                (findJobFor jobs clerk "job-cancel-1" |> Option.map _.State)
 
             assertCancelledWatchReclaimed expect jobs profiles watchReq
 
-            jobs.Complete("job-cancel-1", Ok(Some "\"AQID\""))
+            completeJob jobs "job-cancel-1" (Ok(Some "\"AQID\""))
             equal expect "cancelled watch receives no further frame when job completes" 1 framesWritten.Value
         | ServerAnswer.Reply r -> expect $"expected streaming watch, got {r.Status}" false
 
     case "forgetting a job wakes an active watch cleanly instead of hanging it"
     <| fun expect ->
         let d = Inventory.Methods.export.Method
-        let jobs = JobStore<Principal>((fun () -> "job-forget-1"), ignore)
+        let memory = JobMemory<Principal>(fun () -> "job-forget-1")
+        let jobs = memory.Store
+        let parkedHost = host |> ServerHost.withScheduleJob ignore
 
         let entry: JobEntry<string> = {
             Method = d
@@ -663,7 +774,7 @@ let private sharedCases: Case list = [
             | Error e -> failwithf "%A" e
 
         let _ =
-            now (Server.serveProfiles host jobs profiles clerk (request "Inventory/export" "{}"))
+            now (Server.serveProfiles parkedHost jobs profiles clerk (request "Inventory/export" "{}"))
 
         let watchReq: ServerRequest = {
             Method = "POST"
@@ -672,7 +783,7 @@ let private sharedCases: Case list = [
             Body = Hash.utf8Bytes """{"handle":"job-forget-1"}"""
         }
 
-        match now (Server.serveProfiles host jobs profiles clerk watchReq) with
+        match now (Server.serveProfiles parkedHost jobs profiles clerk watchReq) with
         | ServerAnswer.Streaming reply ->
             let finished = ref false
             let chunks = ResizeArray<byte[]>()
@@ -688,10 +799,10 @@ let private sharedCases: Case list = [
             )
 
             equal expect "watch is parked waiting after first state" false finished.Value
-            jobs.Forget "job-forget-1"
+            memory.Forget "job-forget-1"
             awaitSettled (fun () -> if finished.Value then Some() else None)
             equal expect "watch woke and ended when job was forgotten" true finished.Value
-            equal expect "forgotten handle is no longer found" None (jobs.Find(clerk, "job-forget-1"))
+            equal expect "forgotten handle is no longer found" None (findJobFor jobs clerk "job-forget-1")
 
             let frames = Stream.read (Job.ofJson d) (Array.concat chunks)
 
@@ -789,7 +900,7 @@ let private sharedCases: Case list = [
             | Ok t -> t
             | Error e -> failwithf "%A" e
 
-        let jobs = JobStore<Principal>((fun () -> "unused"), ignore)
+        let jobs = JobMemory.store<Principal> (fun () -> "unused")
 
         let sixReadsBody =
             match
@@ -1180,7 +1291,7 @@ let private sharedCases: Case list = [
             | Ok t -> t
             | Error e -> failwithf "%A" e
 
-        let jobs = JobStore<Principal>((fun () -> "unused"), ignore)
+        let jobs = JobMemory.store<Principal> (fun () -> "unused")
 
         let lineJson =
             JObj [
@@ -1523,7 +1634,7 @@ let private sharedCases: Case list = [
             | Ok t -> t
             | Error e -> failwithf "%A" e
 
-        let jobs = JobStore<Principal>((fun () -> "unused"), ignore)
+        let jobs = JobMemory.store<Principal> (fun () -> "unused")
 
         let throwingAdmitHost: ServerHost<Principal, string> = {
             host with
@@ -1797,7 +1908,7 @@ let private sharedCases: Case list = [
             | Ok t -> t
             | Error e -> failwithf "%A" e
 
-        let jobs = JobStore<Principal>((fun () -> "unused"), ignore)
+        let jobs = JobMemory.store<Principal> (fun () -> "unused")
 
         let batchBody =
             match
@@ -2099,7 +2210,7 @@ let private sharedCases: Case list = [
             | Ok t -> t
             | Error e -> failwithf "%A" e
 
-        let jobs = JobStore<Principal>((fun () -> "unused"), ignore)
+        let jobs = JobMemory.store<Principal> (fun () -> "unused")
 
         let records =
             System.Collections.Generic.Dictionary<string * string, string * string * RecordedReply>()
@@ -2430,12 +2541,9 @@ let private sharedCases: Case list = [
             | Error e -> failwithf "%A" e
 
         let jobs =
-            JobStore<Principal>(
-                (fun () ->
-                    mintCount.Value <- mintCount.Value + 1
-                    $"job-h-{mintCount.Value}"),
-                scheduled.Add
-            )
+            JobMemory.store<Principal> (fun () ->
+                mintCount.Value <- mintCount.Value + 1
+                $"job-h-{mintCount.Value}")
 
         let records =
             System.Collections.Generic.Dictionary<string * string, string * string * RecordedReply>()
@@ -2477,6 +2585,7 @@ let private sharedCases: Case list = [
                                         )
                                     )
             })
+            |> ServerHost.withScheduleJob scheduled.Add
             |> ServerHost.withComplete (fun principal admission outcome -> async {
                 match admission.Kind with
                 | AdmissionKind.Watch _ -> ()
@@ -2687,7 +2796,7 @@ let private sharedCases: Case list = [
             | Ok t -> t
             | Error e -> failwithf "%A" e
 
-        let jobs = JobStore<Principal>((fun () -> "job-fail-hook-1"), ignore)
+        let jobs = JobMemory.store<Principal> (fun () -> "job-fail-hook-1")
 
         let batchBytes =
             match
@@ -2813,6 +2922,7 @@ let private sharedCases: Case list = [
 
         let jobFailHost =
             ServerHost.defaults BodyLimit.Unbounded admit
+            |> ServerHost.withScheduleJob ignore
             |> ServerHost.withComplete (fun _ _ _ -> async { failwith "secret-hook-failure" })
 
         match now (Server.serveProfiles jobFailHost jobs profiles clerk (request "Inventory/export" "{}")) with
@@ -3159,7 +3269,7 @@ let private sharedCases: Case list = [
             | Ok text -> Hash.utf8Bytes text
             | Error reason -> failwith reason
 
-        let dummyJobs = JobStore<Principal>((fun () -> "job-unused"), ignore)
+        let dummyJobs = JobMemory.store<Principal> (fun () -> "job-unused")
 
         match
             now (
@@ -3202,8 +3312,7 @@ let private sharedCases: Case list = [
             batchFaultMsgs
 
         // 6. Job: throwing background work, throwing mint, throwing schedule, throwing Admit and Complete each report once.
-        let runJobs =
-            JobStore<Principal>((fun () -> "job-fault-1"), (fun start -> start ()))
+        let runJobs = JobMemory.store<Principal> (fun () -> "job-fault-1")
 
         match
             now (Server.serveProfiles recordingHost runJobs batchProfiles clerk (request "Inventory/export" "{}"))
@@ -3211,7 +3320,7 @@ let private sharedCases: Case list = [
         | ServerAnswer.Reply r ->
             equal expect "job started with 202" 202 r.Status
 
-            match runJobs.Find(clerk, "job-fault-1") with
+            match findJobFor runJobs clerk "job-fault-1" with
             | Some j -> equal expect "failed job state" (JobState.Failed expectedSystemFail) j.State
             | None -> expect "expected job in store" false
         | ServerAnswer.Streaming _ -> expect "unexpected stream" false
@@ -3223,7 +3332,7 @@ let private sharedCases: Case list = [
             equal expect "job work fault exception" jobWorkBoom.Message ex.Message
         | other -> expect (sprintf "expected 1 job work fault, got %d" other.Length) false
 
-        let throwingMintJobs = JobStore<Principal>((fun () -> raise jobMintBoom), ignore)
+        let throwingMintJobs = JobMemory.store<Principal> (fun () -> raise jobMintBoom)
 
         match
             now (
@@ -3247,13 +3356,15 @@ let private sharedCases: Case list = [
             equal expect "throwing mint exception" jobMintBoom.Message ex.Message
         | other -> expect (sprintf "expected 1 mint fault, got %d" other.Length) false
 
-        let throwingScheduleJobs =
-            JobStore<Principal>((fun () -> "job-sched-1"), (fun _ -> raise jobScheduleBoom))
+        let throwingScheduleJobs = JobMemory.store<Principal> (fun () -> "job-sched-1")
+
+        let throwingScheduleHost =
+            recordingHost |> ServerHost.withScheduleJob (fun _ -> raise jobScheduleBoom)
 
         match
             now (
                 Server.serveProfiles
-                    recordingHost
+                    throwingScheduleHost
                     throwingScheduleJobs
                     batchProfiles
                     clerk
@@ -3282,7 +3393,7 @@ let private sharedCases: Case list = [
         let _ =
             now (
                 Server.serveProfiles
-                    throwingCompleteHost
+                    (throwingCompleteHost |> ServerHost.withScheduleJob ignore)
                     dummyJobs
                     batchProfiles
                     clerk
@@ -3558,12 +3669,9 @@ let private sharedCases: Case list = [
         let mintCount = ref 0
 
         let jobs =
-            JobStore<Principal>(
-                (fun () ->
-                    mintCount.Value <- mintCount.Value + 1
-                    $"job-dec-{mintCount.Value}"),
-                ignore
-            )
+            JobMemory.store<Principal> (fun () ->
+                mintCount.Value <- mintCount.Value + 1
+                $"job-dec-{mintCount.Value}")
 
         match
             now (
@@ -3721,7 +3829,7 @@ let private sharedCases: Case list = [
             | Ok text -> Hash.utf8Bytes text
             | Error reason -> failwith reason
 
-        let jobs = JobStore<Principal>((fun () -> "job-sink-1"), (fun start -> start ()))
+        let jobs = JobMemory.store<Principal> (fun () -> "job-sink-1")
 
         match
             now (
@@ -3748,7 +3856,7 @@ let private sharedCases: Case list = [
         | ServerAnswer.Reply r ->
             equal expect "throwing sink job started 202" 202 r.Status
 
-            match jobs.Find(clerk, "job-sink-1") with
+            match findJobFor jobs clerk "job-sink-1" with
             | Some j -> equal expect "throwing sink job moved to Failed" (JobState.Failed expectedSystemFail) j.State
             | None -> expect "expected job in store" false
         | ServerAnswer.Streaming _ -> expect "unexpected stream" false
@@ -4019,7 +4127,7 @@ let private sharedCases: Case list = [
                 | Ok text -> Hash.utf8Bytes text
                 | Error reason -> failwith reason
 
-            let jobs = JobStore<Principal>((fun () -> "unused"), ignore)
+            let jobs = JobMemory.store<Principal> (fun () -> "unused")
 
             runExpectingCancelled
                 $"serial batch cancel ({cancelIn})"
@@ -4109,7 +4217,7 @@ let private sharedCases: Case list = [
                 | Ok text -> Hash.utf8Bytes text
                 | Error reason -> failwith reason
 
-            let jobs = JobStore<Principal>((fun () -> "unused"), ignore)
+            let jobs = JobMemory.store<Principal> (fun () -> "unused")
 
             runExpectingCancelled
                 "concurrent ReadSpan cancel stops remaining reads and WritesHost barrier"
@@ -4145,7 +4253,7 @@ let private sharedCases: Case list = [
                 })
                 |> ServerHost.withOnFault recordFault
 
-            let jobs = JobStore<Principal>((fun () -> "unused"), ignore)
+            let jobs = JobMemory.store<Principal> (fun () -> "unused")
 
             runExpectingCancelled
                 "job start cancel in Admit"
@@ -4174,7 +4282,7 @@ let private sharedCases: Case list = [
                 ServerHost.defaults BodyLimit.Unbounded admit
                 |> ServerHost.withOnFault recordFault
 
-            let jobs = JobStore<Principal>((fun () -> "unused"), ignore)
+            let jobs = JobMemory.store<Principal> (fun () -> "unused")
 
             let streamReq: ServerRequest = {
                 Method = "POST"
@@ -4215,7 +4323,8 @@ let private sharedCases: Case list = [
             | Ok t -> t
             | Error e -> failwithf "%A" e
 
-        let jobs = JobStore<Principal>((fun () -> "job-admit-1"), fun start -> start ())
+        let memory = JobMemory<Principal>(fun () -> "job-admit-1")
+        let jobs = memory.Store
         let seenAdmissions = ResizeArray<Principal * Admission>()
         let completions = ResizeArray<Admission>()
         let faults = ResizeArray<string * Principal * exn>()
@@ -4416,7 +4525,7 @@ let private sharedCases: Case list = [
         // 8. A job forgotten while Admit is awaiting answers 404 NotFound once Admit returns Run.
         nextWatchDecision <-
             Some(fun _ _ -> async {
-                jobs.Forget "job-admit-1"
+                memory.Forget "job-admit-1"
                 return AdmissionResult.Run "clerk"
             })
 
@@ -4471,7 +4580,7 @@ let private sharedCases: Case list = [
             | Ok t -> t
             | Error e -> failwithf "%A" e
 
-        let jobs = JobStore<Principal>((fun () -> "unused"), ignore)
+        let jobs = JobMemory.store<Principal> (fun () -> "unused")
 
         let bigWatchReq: ServerRequest = {
             Method = "POST"
@@ -4495,13 +4604,7 @@ let private sharedCases: Case list = [
             $"job-ttl-{seqNo}"
 
         let jobs =
-            JobStore<Principal>(
-                mint,
-                (fun start -> start ()),
-                (fun () -> clockNow),
-                System.TimeSpan.FromSeconds 30.0,
-                16
-            )
+            JobMemory.storeWith<Principal> mint (fun () -> clockNow) (System.TimeSpan.FromSeconds 30.0) 16
 
         let admitCalls = ref 0
 
@@ -4517,24 +4620,25 @@ let private sharedCases: Case list = [
             | Error e -> failwithf "%A" e
 
         // Start a job that finishes immediately at t = 0, and another that finishes with a failure at t = 10s.
-        let r1 = jobs.Start(clerk, d, fun _ -> async.Return(Ok(Some "\"AQID\"")))
+        let r1 =
+            startJobOnPort ServerHost.scheduleNow jobs clerk d (fun _ -> async.Return(Ok(Some "\"AQID\"")))
 
         clockNow <- System.TimeSpan.FromSeconds 10.0
 
         let r2 =
-            jobs.Start(clerk, d, fun _ -> async.Return(Error(CallError.Declined "nope")))
+            startJobOnPort ServerHost.scheduleNow jobs clerk d (fun _ -> async.Return(Error(CallError.Declined "nope")))
 
         match r1, r2 with
         | Ok j1, Ok j2 ->
             // At t = 29.999s, j1 is still within its 30s hold time.
             clockNow <- System.TimeSpan.FromMilliseconds 29999.0
-            expect "j1 still held just before hold duration" (jobs.Find(clerk, j1.Handle).IsSome)
-            expect "j2 still held" (jobs.Find(clerk, j2.Handle).IsSome)
+            expect "j1 still held just before hold duration" ((findJobFor jobs clerk j1.Handle).IsSome)
+            expect "j2 still held" ((findJobFor jobs clerk j2.Handle).IsSome)
 
             // At t = 30.0s, j1 has reached its hold duration and is evicted; j2 (finished at 10s) remains.
             clockNow <- System.TimeSpan.FromSeconds 30.0
-            equal expect "j1 gone at hold duration" None (jobs.Find(clerk, j1.Handle))
-            expect "j2 still held at t=30s" (jobs.Find(clerk, j2.Handle).IsSome)
+            equal expect "j1 gone at hold duration" None (findJobFor jobs clerk j1.Handle)
+            expect "j2 still held at t=30s" ((findJobFor jobs clerk j2.Handle).IsSome)
 
             // Watching the evicted job answers 404 NotFound without calling host.Admit.
             let watchReq (handle: string) : ServerRequest = {
@@ -4559,7 +4663,7 @@ let private sharedCases: Case list = [
 
             // At t = 40.0s, failed job j2 is also evicted.
             clockNow <- System.TimeSpan.FromSeconds 40.0
-            equal expect "failed job j2 gone after its hold duration" None (jobs.Find(clerk, j2.Handle))
+            equal expect "failed job j2 gone after its hold duration" None (findJobFor jobs clerk j2.Handle)
         | other -> expect (sprintf "jobs did not start: %A" other) false
 
     case "finished job count bound holds under a burst and Forget frees a slot"
@@ -4572,8 +4676,10 @@ let private sharedCases: Case list = [
             seqNo <- seqNo + 1
             $"job-cap-{seqNo}"
 
-        let jobs =
-            JobStore<Principal>(mint, (fun start -> start ()), (fun () -> clockNow), System.TimeSpan.FromHours 1.0, 3)
+        let memory =
+            JobMemory<Principal>(mint, (fun () -> clockNow), System.TimeSpan.FromHours 1.0, 3)
+
+        let jobs = memory.Store
 
         let profiles =
             match Server.registerProfiles [] (Inventory.jobs implementation) [] with
@@ -4583,16 +4689,16 @@ let private sharedCases: Case list = [
         let handles = ResizeArray<string>()
 
         for _ in 1..20 do
-            match jobs.Start(clerk, d, fun _ -> async.Return(Ok(Some "\"AQID\""))) with
+            match startJobOnPort ServerHost.scheduleNow jobs clerk d (fun _ -> async.Return(Ok(Some "\"AQID\""))) with
             | Ok j -> handles.Add j.Handle
             | Error e -> expect $"start failed: {e}" false
 
         // Oldest 17 finished jobs must be evicted; newest 3 must remain.
         for i in 0..16 do
-            equal expect $"evicted burst job {handles.[i]}" None (jobs.Find(clerk, handles.[i]))
+            equal expect $"evicted burst job {handles.[i]}" None (findJobFor jobs clerk handles.[i])
 
         for i in 17..19 do
-            expect $"retained burst job {handles.[i]}" (jobs.Find(clerk, handles.[i]).IsSome)
+            expect $"retained burst job {handles.[i]}" ((findJobFor jobs clerk handles.[i]).IsSome)
 
         // Watching a count-evicted job answers 404 NotFound.
         let watchOld: ServerRequest = {
@@ -4612,14 +4718,14 @@ let private sharedCases: Case list = [
         | ServerAnswer.Streaming _ -> expect "watch on count-evicted job must not stream" false
 
         // Forgetting one of the 3 retained finished jobs frees its slot so starting one more keeps all 3 live ones.
-        jobs.Forget handles.[18]
-        equal expect "forgotten job is gone" None (jobs.Find(clerk, handles.[18]))
+        memory.Forget handles.[18]
+        equal expect "forgotten job is gone" None (findJobFor jobs clerk handles.[18])
 
-        match jobs.Start(clerk, d, fun _ -> async.Return(Ok(Some "\"AQID\""))) with
+        match startJobOnPort ServerHost.scheduleNow jobs clerk d (fun _ -> async.Return(Ok(Some "\"AQID\""))) with
         | Ok j21 ->
-            expect "oldest remaining survives when Forget freed a slot" (jobs.Find(clerk, handles.[17]).IsSome)
-            expect "newest before Forget survives" (jobs.Find(clerk, handles.[19]).IsSome)
-            expect "newly finished job is held" (jobs.Find(clerk, j21.Handle).IsSome)
+            expect "oldest remaining survives when Forget freed a slot" ((findJobFor jobs clerk handles.[17]).IsSome)
+            expect "newest before Forget survives" ((findJobFor jobs clerk handles.[19]).IsSome)
+            expect "newly finished job is held" ((findJobFor jobs clerk j21.Handle).IsSome)
         | Error e -> expect $"start failed: {e}" false
 
     case "queued and running jobs survive both hold time and finished-count bursts"
@@ -4635,30 +4741,20 @@ let private sharedCases: Case list = [
         let pending = ResizeArray<unit -> unit>()
 
         let jobs =
-            JobStore<Principal>(
-                mint,
-                (fun start -> pending.Add start),
-                (fun () -> clockNow),
-                System.TimeSpan.FromSeconds 10.0,
-                2
-            )
+            JobMemory.storeWith<Principal> mint (fun () -> clockNow) (System.TimeSpan.FromSeconds 10.0) 2
 
         let finishRunning = ref ignore
 
         let queuedJob =
-            match jobs.Start(clerk, d, fun _ -> Async.FromContinuations(fun _ -> ())) with
+            match startJobOnPort pending.Add jobs clerk d (fun _ -> Async.FromContinuations(fun _ -> ())) with
             | Ok j -> j
             | Error e -> failwith e
 
         let runningJob =
             match
-                jobs.Start(
-                    clerk,
-                    d,
-                    fun _ ->
-                        Async.FromContinuations(fun (resume, _, _) ->
-                            finishRunning.Value <- fun () -> resume (Ok(Some "\"AQID\"")))
-                )
+                startJobOnPort pending.Add jobs clerk d (fun _ ->
+                    Async.FromContinuations(fun (resume, _, _) ->
+                        finishRunning.Value <- fun () -> resume (Ok(Some "\"AQID\""))))
             with
             | Ok j -> j
             | Error e -> failwith e
@@ -4670,19 +4766,19 @@ let private sharedCases: Case list = [
             expect
             "queuedJob is Queued"
             (Some JobState.Queued)
-            (jobs.Find(clerk, queuedJob.Handle) |> Option.map _.State)
+            (findJobFor jobs clerk queuedJob.Handle |> Option.map _.State)
 
         equal
             expect
             "runningJob is Running"
             (Some(JobState.Running None))
-            (jobs.Find(clerk, runningJob.Handle) |> Option.map _.State)
+            (findJobFor jobs clerk runningJob.Handle |> Option.map _.State)
 
         // Advance clock far past holdDuration and run a burst of finished jobs exceeding maxFinished.
         clockNow <- System.TimeSpan.FromHours 2.0
 
         for _ in 1..10 do
-            match jobs.Start(clerk, d, fun _ -> async.Return(Ok(Some "\"AQID\""))) with
+            match startJobOnPort pending.Add jobs clerk d (fun _ -> async.Return(Ok(Some "\"AQID\""))) with
             | Ok j ->
                 pending.[pending.Count - 1] ()
                 let _ = j
@@ -4695,38 +4791,38 @@ let private sharedCases: Case list = [
             expect
             "queued job survives time and count eviction"
             (Some JobState.Queued)
-            (jobs.Find(clerk, queuedJob.Handle) |> Option.map _.State)
+            (findJobFor jobs clerk queuedJob.Handle |> Option.map _.State)
 
         equal
             expect
             "running job survives time and count eviction"
             (Some(JobState.Running None))
-            (jobs.Find(clerk, runningJob.Handle) |> Option.map _.State)
+            (findJobFor jobs clerk runningJob.Handle |> Option.map _.State)
 
         // Now finish the running job at t = 3h: its hold time starts from finish time (3h), not start time (0).
         finishRunning.Value()
 
         let settledRunning =
             awaitSettled (fun () ->
-                match jobs.Find(clerk, runningJob.Handle) with
+                match findJobFor jobs clerk runningJob.Handle with
                 | Some({ State = JobState.Succeeded _ } as j) -> Some j.State
                 | _ -> None)
 
         equal expect "running job finished at 3h" (JobState.Succeeded(Some "\"AQID\"")) settledRunning
-        expect "running job is held right after finishing at 3h" (jobs.Find(clerk, runningJob.Handle).IsSome)
+        expect "running job is held right after finishing at 3h" ((findJobFor jobs clerk runningJob.Handle).IsSome)
 
         clockNow <- System.TimeSpan.FromHours 3.0 + System.TimeSpan.FromSeconds 9.0
-        expect "finished running job still held 9s after finish" (jobs.Find(clerk, runningJob.Handle).IsSome)
+        expect "finished running job still held 9s after finish" ((findJobFor jobs clerk runningJob.Handle).IsSome)
 
         clockNow <- System.TimeSpan.FromHours 3.0 + System.TimeSpan.FromSeconds 10.0
-        equal expect "finished running job evicted 10s after finish" None (jobs.Find(clerk, runningJob.Handle))
+        equal expect "finished running job evicted 10s after finish" None (findJobFor jobs clerk runningJob.Handle)
 
         // Queued job still survives even after runningJob was evicted.
         equal
             expect
             "queued job still survives"
             (Some JobState.Queued)
-            (jobs.Find(clerk, queuedJob.Handle) |> Option.map _.State)
+            (findJobFor jobs clerk queuedJob.Handle |> Option.map _.State)
 
     case "active watch still receives terminal state and end when maxFinished is zero"
     <| fun expect ->
@@ -4734,13 +4830,13 @@ let private sharedCases: Case list = [
         let mutable clockNow = System.TimeSpan.Zero
 
         let jobs =
-            JobStore<Principal>(
-                (fun () -> "job-zero-cap-1"),
-                ignore,
-                (fun () -> clockNow),
-                System.TimeSpan.FromSeconds 30.0,
+            JobMemory.storeWith<Principal>
+                (fun () -> "job-zero-cap-1")
+                (fun () -> clockNow)
+                (System.TimeSpan.FromSeconds 30.0)
                 0
-            )
+
+        let parkedHost = host |> ServerHost.withScheduleJob ignore
 
         let entry: JobEntry<string> = {
             Method = d
@@ -4758,7 +4854,7 @@ let private sharedCases: Case list = [
             | Error e -> failwithf "%A" e
 
         let _ =
-            now (Server.serveProfiles host jobs profiles clerk (request "Inventory/export" "{}"))
+            now (Server.serveProfiles parkedHost jobs profiles clerk (request "Inventory/export" "{}"))
 
         let watchReq: ServerRequest = {
             Method = "POST"
@@ -4767,7 +4863,7 @@ let private sharedCases: Case list = [
             Body = Hash.utf8Bytes """{"handle":"job-zero-cap-1"}"""
         }
 
-        match now (Server.serveProfiles host jobs profiles clerk watchReq) with
+        match now (Server.serveProfiles parkedHost jobs profiles clerk watchReq) with
         | ServerAnswer.Streaming reply ->
             let finished = ref false
             let chunks = ResizeArray<byte[]>()
@@ -4782,10 +4878,15 @@ let private sharedCases: Case list = [
                 ignore
             )
 
-            jobs.Complete("job-zero-cap-1", Ok(Some "\"AQID\""))
+            completeJob jobs "job-zero-cap-1" (Ok(Some "\"AQID\""))
             awaitSettled (fun () -> if finished.Value then Some() else None)
             equal expect "active watch completed cleanly" true finished.Value
-            equal expect "finished job immediately evicted at maxFinished=0" None (jobs.Find(clerk, "job-zero-cap-1"))
+
+            equal
+                expect
+                "finished job immediately evicted at maxFinished=0"
+                None
+                (findJobFor jobs clerk "job-zero-cap-1")
 
             let frames = Stream.read (Job.ofJson d) (Array.concat chunks)
 
@@ -5213,13 +5314,12 @@ let private sharedCases: Case list = [
         let batchHost = recordingHost |> ServerHost.withBatchConcurrency 2
 
         let jobs =
-            JobStore<Principal>(
-                (let mutable n = 0 in
+            JobMemory.store<Principal> (
+                let mutable n = 0 in
 
-                 fun () ->
-                     n <- n + 1
-                     $"job-tp-{n}"),
-                fun work -> work ()
+                fun () ->
+                    n <- n + 1
+                    $"job-tp-{n}"
             )
 
         match now (Server.serveProfiles batchHost jobs profiles clerk batchReq) with
@@ -5262,18 +5362,18 @@ let private sharedCases: Case list = [
         let pendingWork = ResizeArray<unit -> unit>()
 
         let deferredJobs =
-            JobStore<Principal>(
-                (let mutable n = 0 in
+            JobMemory.store<Principal> (
+                let mutable n = 0 in
 
-                 fun () ->
-                     n <- n + 1
-                     $"job-def-{n}"),
-                pendingWork.Add
+                fun () ->
+                    n <- n + 1
+                    $"job-def-{n}"
             )
 
+        let deferredHost = recordingHost |> ServerHost.withScheduleJob pendingWork.Add
         let jobStartReq = request "Inventory/export" "{}" |> withHeader Trace.Header tpJob
 
-        match now (Server.serveProfiles recordingHost deferredJobs profiles clerk jobStartReq) with
+        match now (Server.serveProfiles deferredHost deferredJobs profiles clerk jobStartReq) with
         | ServerAnswer.Reply r -> equal expect "job start status" 202 r.Status
         | ServerAnswer.Streaming _ -> expect "expected job start Reply" false
 
@@ -5585,7 +5685,7 @@ let private sharedCases: Case list = [
             | Error reason -> failwith reason
 
         assertSameAcrossVariants "batch reply" (fun extra ->
-            let jobs = JobStore<Principal>((fun () -> "unused"), ignore)
+            let jobs = JobMemory.store<Principal> (fun () -> "unused")
 
             match
                 now (
@@ -5602,16 +5702,17 @@ let private sharedCases: Case list = [
 
         // 10. Job start reply (202)
         assertSameAcrossVariants "job start 202" (fun extra ->
-            let jobs = JobStore<Principal>((fun () -> "job-fixed-id"), ignore)
+            let jobs = JobMemory.store<Principal> (fun () -> "job-fixed-id")
+            let parkedHost = host |> ServerHost.withScheduleJob ignore
             let r = request "Inventory/export" "{}"
 
-            match now (Server.serveProfiles host jobs profiles clerk { r with Headers = r.Headers @ extra }) with
+            match now (Server.serveProfiles parkedHost jobs profiles clerk { r with Headers = r.Headers @ extra }) with
             | ServerAnswer.Reply rep -> replyBytes rep
             | ServerAnswer.Streaming _ -> failwith "expected job Reply")
 
         // 11. Stream reply frames
         assertSameAcrossVariants "stream frames" (fun extra ->
-            let jobs = JobStore<Principal>((fun () -> "unused"), ignore)
+            let jobs = JobMemory.store<Principal> (fun () -> "unused")
 
             match
                 now (
@@ -5634,7 +5735,7 @@ let private sharedCases: Case list = [
 
         // 12. Watch reply frames
         assertSameAcrossVariants "watch frames" (fun extra ->
-            let jobs = JobStore<Principal>((fun () -> "job-watch-fixed"), fun work -> work ())
+            let jobs = JobMemory.store<Principal> (fun () -> "job-watch-fixed")
 
             let _ =
                 now (Server.serveProfiles host jobs profiles clerk (request "Inventory/export" "{}"))
@@ -5651,6 +5752,388 @@ let private sharedCases: Case list = [
             with
             | ServerAnswer.Streaming s -> streamBytes s
             | ServerAnswer.Reply r -> failwith $"expected watch Streaming, got {r.Status}")
+
+    case "JobStore conditional move is refused when another move landed first or after a terminal state"
+    <| fun expect ->
+        let memory = JobMemory<Principal>(fun () -> "job-cond-1")
+        let jobs = memory.Store
+
+        match now (jobs.Start clerk "Inventory.export") with
+        | Error reason -> expect $"start failed: {reason}" false
+        | Ok started ->
+            let s0 = started.Snapshot
+            equal expect "initial state is Queued" JobState.Queued s0.State
+            equal expect "initial owner recorded" clerk started.Owner
+            equal expect "initial method recorded" "Inventory.export" started.Method
+
+            // Invalid transitions are refused without advancing the record.
+            match now (jobs.Move started.Handle s0 JobState.Queued) with
+            | Error(JobMoveRefusal.InvalidTransition _) -> ()
+            | other -> expect (sprintf "expected InvalidTransition to Queued, got %A" other) false
+
+            for badProgress in [ -0.1; 1.1; System.Double.NaN ] do
+                match now (jobs.Move started.Handle s0 (JobState.Running(Some badProgress))) with
+                | Error(JobMoveRefusal.InvalidTransition _) -> ()
+                | other -> expect (sprintf "expected InvalidTransition for progress %f, got %A" badProgress other) false
+
+            // Unknown handle answers NotFound.
+            equal
+                expect
+                "move on unknown handle answers NotFound"
+                (Error JobMoveRefusal.NotFound)
+                (now (jobs.Move "no-such-job" s0 (JobState.Running None)))
+
+            // First valid move from s0 (Queued -> Running None) lands.
+            match now (jobs.Move started.Handle s0 (JobState.Running None)) with
+            | Error refusal -> expect (sprintf "expected first move to land, got %A" refusal) false
+            | Ok s1 ->
+                expect "s1 version advanced past s0" (s1.Version > s0.Version)
+                equal expect "s1 state is Running None" (JobState.Running None) s1.State
+
+                // Stale moves still naming s0 are refused with Conflict, leaving s1 intact.
+                equal
+                    expect
+                    "stale progress move from s0 is refused"
+                    (Error JobMoveRefusal.Conflict)
+                    (now (jobs.Move started.Handle s0 (JobState.Running(Some 0.5))))
+
+                equal
+                    expect
+                    "stale terminal move from s0 is refused"
+                    (Error JobMoveRefusal.Conflict)
+                    (now (jobs.Move started.Handle s0 (JobState.Failed CallError.Cancelled)))
+
+                equal
+                    expect
+                    "read confirms s1 stands untouched after stale moves"
+                    (Ok(
+                        Some {
+                            Handle = started.Handle
+                            Owner = clerk
+                            Method = "Inventory.export"
+                            Snapshot = s1
+                        }
+                    ))
+                    (now (jobs.Read started.Handle))
+
+                // Moving to the identical state is refused as InvalidTransition.
+                match now (jobs.Move started.Handle s1 (JobState.Running None)) with
+                | Error(JobMoveRefusal.InvalidTransition _) -> ()
+                | other -> expect (sprintf "expected InvalidTransition for same state, got %A" other) false
+
+                // Advance s1 -> s2 (Running 0.5), then verify s1 is now stale.
+                match now (jobs.Move started.Handle s1 (JobState.Running(Some 0.5))) with
+                | Error refusal -> expect (sprintf "expected progress move to land, got %A" refusal) false
+                | Ok s2 ->
+                    equal
+                        expect
+                        "stale move from s1 after s2 landed is refused"
+                        (Error JobMoveRefusal.Conflict)
+                        (now (jobs.Move started.Handle s1 (JobState.Succeeded(Some "\"AQID\""))))
+
+                    // Advance s2 -> s3 (terminal Succeeded).
+                    match now (jobs.Move started.Handle s2 (JobState.Succeeded(Some "\"AQID\""))) with
+                    | Error refusal -> expect (sprintf "expected terminal move to land, got %A" refusal) false
+                    | Ok s3 ->
+                        // Even naming the current terminal snapshot s3, any further move is refused with Conflict.
+                        equal
+                            expect
+                            "move out of terminal state is refused even at current snapshot"
+                            (Error JobMoveRefusal.Conflict)
+                            (now (jobs.Move started.Handle s3 (JobState.Failed CallError.Cancelled)))
+
+                        // Once forgotten, Move answers NotFound.
+                        memory.Forget started.Handle
+
+                        equal
+                            expect
+                            "move on forgotten handle answers NotFound"
+                            (Error JobMoveRefusal.NotFound)
+                            (now (jobs.Move started.Handle s3 (JobState.Failed CallError.Cancelled)))
+
+    case
+        "two movers on one job: the first lands and the second is refused, including when a running job finishes after another mover ended it"
+    <| fun expect ->
+        // 1. Two independent movers read the same running snapshot and both try to end the job.
+        let mutable n = 0
+
+        let jobs =
+            JobMemory.store<Principal> (fun () ->
+                n <- n + 1
+                $"job-race-det-{n}")
+
+        match now (jobs.Start clerk "Inventory.export") with
+        | Error reason -> expect $"start failed: {reason}" false
+        | Ok started ->
+            match now (jobs.Move started.Handle started.Snapshot (JobState.Running(Some 0.5))) with
+            | Error refusal -> expect (sprintf "move to running failed: %A" refusal) false
+            | Ok _ ->
+                let moverARead =
+                    match now (jobs.Read started.Handle) with
+                    | Ok(Some r) -> r
+                    | other -> failwith (sprintf "mover A read failed: %A" other)
+
+                let moverBRead =
+                    match now (jobs.Read started.Handle) with
+                    | Ok(Some r) -> r
+                    | other -> failwith (sprintf "mover B read failed: %A" other)
+
+                equal expect "both movers observed the same snapshot" moverARead.Snapshot moverBRead.Snapshot
+
+                let firstOutcome =
+                    now (jobs.Move started.Handle moverARead.Snapshot (JobState.Succeeded(Some "\"AQID\"")))
+
+                let secondOutcome =
+                    now (jobs.Move started.Handle moverBRead.Snapshot (JobState.Failed CallError.Cancelled))
+
+                match firstOutcome with
+                | Ok sEnd ->
+                    equal expect "first mover landed Succeeded" (JobState.Succeeded(Some "\"AQID\"")) sEnd.State
+                | Error refusal -> expect (sprintf "first mover unexpectedly refused: %A" refusal) false
+
+                equal expect "second mover refused with Conflict" (Error JobMoveRefusal.Conflict) secondOutcome
+
+                equal
+                    expect
+                    "stored terminal state is first mover's Succeeded"
+                    (Some(JobState.Succeeded(Some "\"AQID\"")))
+                    (findJobFor jobs clerk started.Handle |> Option.map _.State)
+
+        // 2. Server's running job computation vs external mover ending the job as abandoned (Failed Cancelled) first.
+        let d = Inventory.Methods.export.Method
+        let resumeHandler = ref (ignore: Result<string option, CallError> -> unit)
+
+        let entry: JobEntry<string> = {
+            Method = d
+            Read =
+                fun _ ->
+                    Ok {
+                        Arguments = []
+                        Run =
+                            fun _ report ->
+                                Async.FromContinuations(fun (resume, _, _) ->
+                                    report 0.25
+                                    resumeHandler.Value <- resume)
+                    }
+        }
+
+        let profiles =
+            match Server.registerProfiles [] [ entry ] [] with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        match now (Server.serveProfiles host jobs profiles clerk (request "Inventory/export" "{}")) with
+        | ServerAnswer.Streaming _ -> expect "job start must not stream" false
+        | ServerAnswer.Reply r ->
+            equal expect "job started 202" 202 r.Status
+
+            let handle =
+                match Job.read d (defaultArg r.Body "") with
+                | Ok j -> j.Handle
+                | Error e -> failwith (sprintf "job start body unreadable: %A" e)
+
+            // Another mover reads the running job and ends it with CallError.Cancelled before the handler returns.
+            match now (jobs.Read handle) with
+            | Ok(Some runningRecord) ->
+                equal
+                    expect
+                    "running record has progress 0.25"
+                    (JobState.Running(Some 0.25))
+                    runningRecord.Snapshot.State
+
+                match now (jobs.Move handle runningRecord.Snapshot (JobState.Failed CallError.Cancelled)) with
+                | Ok _ -> ()
+                | Error refusal -> expect (sprintf "external mover failed: %A" refusal) false
+            | other -> expect (sprintf "expected running record, got %A" other) false
+
+            // Now the slow handler finishes with Succeeded: its terminal move is refused and never overwrites Cancelled.
+            resumeHandler.Value(Ok(Some "\"AQID\""))
+
+            equal
+                expect
+                "external mover's Cancelled ending stands after slow handler finishes"
+                (Some(JobState.Failed CallError.Cancelled))
+                (findJobFor jobs clerk handle |> Option.map _.State)
+
+    case "Server.serveProfiles runs over a host-filled custom JobStore port and compares Owner in the server"
+    <| fun expect ->
+        let d = Inventory.Methods.export.Method
+        let acts = ResizeArray<string>()
+        let records = System.Collections.Generic.Dictionary<string, JobRecord<Principal>>()
+
+        let waiters =
+            System.Collections.Generic.Dictionary<string, ResizeArray<JobSnapshot option -> unit>>()
+
+        let customPort: JobStore<Principal> = {
+            Start =
+                fun owner methodName -> async {
+                    acts.Add $"start:{owner.Name}:{methodName}"
+
+                    let rec0: JobRecord<Principal> = {
+                        Handle = "custom-port-1"
+                        Owner = owner
+                        Method = methodName
+                        Snapshot = {
+                            Version = 1
+                            Token = "h1"
+                            State = JobState.Queued
+                        }
+                    }
+
+                    records.[rec0.Handle] <- rec0
+                    return Ok rec0
+                }
+            Move =
+                fun handle expected next -> async {
+                    acts.Add $"move:{handle}:{expected.Version}:{expected.Token}"
+
+                    match records.TryGetValue handle with
+                    | false, _ -> return Error JobMoveRefusal.NotFound
+                    | true, current ->
+                        if Job.isTerminal current.Snapshot.State || current.Snapshot <> expected then
+                            return Error JobMoveRefusal.Conflict
+                        else
+                            let nextSnap: JobSnapshot = {
+                                Version = expected.Version + 1
+                                Token = $"h{expected.Version + 1}"
+                                State = next
+                            }
+
+                            records.[handle] <- { current with Snapshot = nextSnap }
+
+                            match waiters.TryGetValue handle with
+                            | true, list ->
+                                let copy = list.ToArray()
+                                list.Clear()
+
+                                for wake in copy do
+                                    wake (Some nextSnap)
+                            | false, _ -> ()
+
+                            return Ok nextSnap
+                }
+            Read =
+                fun handle -> async {
+                    acts.Add $"read:{handle}"
+
+                    return
+                        match records.TryGetValue handle with
+                        | true, record -> Ok(Some record)
+                        | false, _ -> Ok None
+                }
+            Wait =
+                fun handle seen ->
+                    Async.FromContinuations(fun (resume, _, _) ->
+                        acts.Add $"wait:{handle}:{seen.Version}:{seen.Token}"
+
+                        match records.TryGetValue handle with
+                        | false, _ -> resume (Ok None)
+                        | true, current when current.Snapshot <> seen -> resume (Ok(Some current.Snapshot))
+                        | true, _ ->
+                            let list =
+                                match waiters.TryGetValue handle with
+                                | true, existing -> existing
+                                | false, _ ->
+                                    let created = ResizeArray()
+                                    waiters.[handle] <- created
+                                    created
+
+                            list.Add(fun next -> resume (Ok next)))
+        }
+
+        let finishWork = ref (ignore: unit -> unit)
+        let admitCalls = ref 0
+
+        let customHost =
+            ServerHost.defaults (BodyLimit.Bytes 4096) (fun principal admission -> async {
+                admitCalls.Value <- admitCalls.Value + 1
+                return! admit principal admission
+            })
+
+        let entry: JobEntry<string> = {
+            Method = d
+            Read =
+                fun _ ->
+                    Ok {
+                        Arguments = []
+                        Run =
+                            fun _ report ->
+                                Async.FromContinuations(fun (resume, _, _) ->
+                                    report 0.5
+                                    finishWork.Value <- fun () -> resume (Ok(Some "\"AQID\"")))
+                    }
+        }
+
+        let profiles =
+            match Server.registerProfiles [] [ entry ] [] with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        match now (Server.serveProfiles customHost customPort profiles clerk (request "Inventory/export" "{}")) with
+        | ServerAnswer.Streaming _ -> expect "job start must not stream" false
+        | ServerAnswer.Reply r -> equal expect "custom port job start status 202" 202 r.Status
+
+        let watchReq: ServerRequest = {
+            Method = "POST"
+            Route = Job.WatchRoute
+            Headers = [ "Content-Type", "application/json"; "Accept", Stream.MediaType ]
+            Body = Hash.utf8Bytes """{"handle":"custom-port-1"}"""
+        }
+
+        // Foreign principal watching clerk's job calls customPort.Read (which returns Owner = clerk without filtering),
+        // and the server itself rejects with 404 NotFound without calling Admit.
+        let admitsBeforeForeign = admitCalls.Value
+        let actsBeforeForeign = acts.Count
+
+        match now (Server.serveProfiles customHost customPort profiles reader watchReq) with
+        | ServerAnswer.Reply r ->
+            equal expect "foreign watch status 404" 404 r.Status
+
+            equal
+                expect
+                "foreign watch envelope is NotFound"
+                (Ok(CallError.Rejected(Category.NotFound, "no job is held under this handle")))
+                (envelope r)
+
+            equal expect "foreign watch did not call Admit" admitsBeforeForeign admitCalls.Value
+            equal expect "foreign watch called Read once on custom port" (actsBeforeForeign + 1) acts.Count
+        | ServerAnswer.Streaming _ -> expect "foreign watch must not stream" false
+
+        // Owner watching receives running 0.5, then Succeeded + End once work finishes.
+        match now (Server.serveProfiles customHost customPort profiles clerk watchReq) with
+        | ServerAnswer.Reply r -> expect $"expected owner watch Streaming, got {r.Status}" false
+        | ServerAnswer.Streaming reply ->
+            let chunks = ResizeArray<byte[]>()
+            let doneWatch = ref false
+
+            Async.StartWithContinuations(
+                reply.Body(fun bytes -> async {
+                    chunks.Add bytes
+                    return true
+                }),
+                (fun () -> doneWatch.Value <- true),
+                ignore,
+                ignore
+            )
+
+            finishWork.Value()
+            awaitSettled (fun () -> if doneWatch.Value then Some() else None)
+
+            equal
+                expect
+                "custom port watch frames"
+                (Ok [
+                    Frame.Item {
+                        Handle = "custom-port-1"
+                        State = JobState.Running(Some 0.5)
+                    }
+                    Frame.Item {
+                        Handle = "custom-port-1"
+                        State = JobState.Succeeded(Some "\"AQID\"")
+                    }
+                    Frame.End
+                ])
+                (Stream.read (Job.ofJson d) (Array.concat chunks))
 ]
 
 #if FABLE_COMPILER
@@ -5661,9 +6144,9 @@ let private threadedCases: Case list = [
     <| fun expect ->
         let d = Inventory.Methods.export.Method
         let beginWork = ref ignore
-
-        let jobs =
-            JobStore<Principal>((fun () -> "job-lockfree-1"), (fun s -> beginWork.Value <- s))
+        let memory = JobMemory<Principal>(fun () -> "job-lockfree-1")
+        let jobs = memory.Store
+        let gatedHost = host |> ServerHost.withScheduleJob (fun s -> beginWork.Value <- s)
 
         let entry: JobEntry<string> = {
             Method = d
@@ -5681,7 +6164,7 @@ let private threadedCases: Case list = [
             | Error e -> failwithf "%A" e
 
         let _ =
-            now (Server.serveProfiles host jobs profiles clerk (request "Inventory/export" "{}"))
+            now (Server.serveProfiles gatedHost jobs profiles clerk (request "Inventory/export" "{}"))
 
         let watchReq: ServerRequest = {
             Method = "POST"
@@ -5690,7 +6173,7 @@ let private threadedCases: Case list = [
             Body = Hash.utf8Bytes """{"handle":"job-lockfree-1"}"""
         }
 
-        match now (Server.serveProfiles host jobs profiles clerk watchReq) with
+        match now (Server.serveProfiles gatedHost jobs profiles clerk watchReq) with
         | ServerAnswer.Streaming reply ->
             let reenteredFromOtherThread = ref 0
             let finished = ref false
@@ -5701,7 +6184,7 @@ let private threadedCases: Case list = [
                     // lock still held during resume would deadlock here.
                     let probe =
                         System.Threading.Tasks.Task.Run(fun () ->
-                            let _ = jobs.Find(clerk, "job-lockfree-1")
+                            let _ = findJobFor jobs clerk "job-lockfree-1"
                             System.Threading.Interlocked.Increment reenteredFromOtherThread |> ignore)
 
                     let ok = probe.Wait(System.TimeSpan.FromSeconds 2.0)
@@ -5716,9 +6199,9 @@ let private threadedCases: Case list = [
             awaitSettled (fun () -> if reenteredFromOtherThread.Value >= 1 then Some() else None)
             beginWork.Value()
             awaitSettled (fun () -> if reenteredFromOtherThread.Value >= 2 then Some() else None)
-            jobs.Progress("job-lockfree-1", 0.5)
+            progressJob jobs "job-lockfree-1" 0.5
             awaitSettled (fun () -> if reenteredFromOtherThread.Value >= 3 then Some() else None)
-            jobs.Forget "job-lockfree-1"
+            memory.Forget "job-lockfree-1"
             awaitSettled (fun () -> if finished.Value then Some() else None)
 
             expect "callback ran on initial, running, progress and forget frames" (reenteredFromOtherThread.Value >= 4)
@@ -5742,7 +6225,8 @@ let private threadedCases: Case list = [
             if lostOrHung = 0 then
                 let handle = $"job-race-{i}"
                 let beginWork = ref ignore
-                let jobs = JobStore<Principal>((fun () -> handle), (fun s -> beginWork.Value <- s))
+                let jobs = JobMemory.store<Principal> (fun () -> handle)
+                let gatedHost = host |> ServerHost.withScheduleJob (fun s -> beginWork.Value <- s)
 
                 let entry: JobEntry<string> = {
                     Method = d
@@ -5768,7 +6252,7 @@ let private threadedCases: Case list = [
                     | Error e -> failwithf "%A" e
 
                 let _ =
-                    now (Server.serveProfiles host jobs profiles clerk (request "Inventory/export" "{}"))
+                    now (Server.serveProfiles gatedHost jobs profiles clerk (request "Inventory/export" "{}"))
 
                 let watchReq: ServerRequest = {
                     Method = "POST"
@@ -5777,7 +6261,7 @@ let private threadedCases: Case list = [
                     Body = Hash.utf8Bytes $"""{{"handle":"{handle}"}}"""
                 }
 
-                match now (Server.serveProfiles host jobs profiles clerk watchReq) with
+                match now (Server.serveProfiles gatedHost jobs profiles clerk watchReq) with
                 | ServerAnswer.Streaming reply ->
                     use gate = new System.Threading.ManualResetEventSlim(false)
                     let chunks = ResizeArray<byte[]>()
@@ -5838,13 +6322,13 @@ let private threadedCases: Case list = [
         let d = Inventory.Methods.export.Method
         let next = ref 0
 
-        let jobs =
-            JobStore<Principal>(
-                (fun () ->
-                    next.Value <- next.Value + 1
-                    $"job-mt-{next.Value}"),
-                ignore
-            )
+        let memory =
+            JobMemory<Principal>(fun () ->
+                next.Value <- next.Value + 1
+                $"job-mt-{next.Value}")
+
+        let jobs = memory.Store
+        let parkedHost = host |> ServerHost.withScheduleJob ignore
 
         let entry: JobEntry<string> = {
             Method = d
@@ -5870,10 +6354,10 @@ let private threadedCases: Case list = [
                 gate.Wait()
 
                 for i in 1..2000 do
-                    match jobs.Start(clerk, d, fun _ -> async { return Ok(Some "\"AQID\"") }) with
+                    match now (jobs.Start clerk (MethodDescriptor.name d)) with
                     | Ok job ->
                         if i % 2 = 0 then
-                            jobs.Forget job.Handle
+                            memory.Forget job.Handle
                             forgotten.Add job.Handle
                         else
                             kept.Add job.Handle
@@ -5885,7 +6369,7 @@ let private threadedCases: Case list = [
 
                 for i in 1..2000 do
                     let probeHandle = $"job-mt-{i}"
-                    let _ = jobs.Find(clerk, probeHandle)
+                    let _ = findJobFor jobs clerk probeHandle
 
                     let watchReq: ServerRequest = {
                         Method = "POST"
@@ -5894,12 +6378,12 @@ let private threadedCases: Case list = [
                         Body = Hash.utf8Bytes $"""{{"handle":"{probeHandle}"}}"""
                     }
 
-                    let _ = now (Server.serveProfiles host jobs profiles clerk watchReq)
+                    let _ = now (Server.serveProfiles parkedHost jobs profiles clerk watchReq)
 
-                    match jobs.Start(clerk, d, fun _ -> async { return Ok(Some "\"AQID\"") }) with
+                    match now (jobs.Start clerk (MethodDescriptor.name d)) with
                     | Ok job ->
                         if i % 3 = 0 then
-                            jobs.Forget job.Handle
+                            memory.Forget job.Handle
                             forgotten.Add job.Handle
                         else
                             kept.Add job.Handle
@@ -5915,10 +6399,10 @@ let private threadedCases: Case list = [
         watcherAndWriter.GetAwaiter().GetResult()
 
         for h in kept do
-            expect $"retained handle {h} is present" (Option.isSome (jobs.Find(clerk, h)))
+            expect $"retained handle {h} is present" (Option.isSome (findJobFor jobs clerk h))
 
         for h in forgotten do
-            expect $"forgotten handle {h} is absent" (Option.isNone (jobs.Find(clerk, h)))
+            expect $"forgotten handle {h} is absent" (Option.isNone (findJobFor jobs clerk h))
 
     case
         "multi-threaded ReadsHost batch calls overlap on the .NET ThreadPool up to BatchConcurrency and bound peak concurrency"
@@ -5981,7 +6465,7 @@ let private threadedCases: Case list = [
             | Ok t -> t
             | Error e -> failwithf "%A" e
 
-        let jobs = JobStore<Principal>((fun () -> "unused"), ignore)
+        let jobs = JobMemory.store<Principal> (fun () -> "unused")
 
         let sixBody =
             match
@@ -6145,7 +6629,7 @@ let private threadedCases: Case list = [
             | Ok t -> t
             | Error e -> failwithf "%A" e
 
-        let jobs = JobStore<Principal>((fun () -> "unused"), ignore)
+        let jobs = JobMemory.store<Principal> (fun () -> "unused")
 
         // Single call cancelled via Task.Delay(..., ct) -> ends as cancelled, zero faults.
         do
@@ -6339,27 +6823,24 @@ let private threadedCases: Case list = [
             let n = System.Threading.Interlocked.Increment(&seqNo)
             $"job-mt-evict-{n}"
 
+        let schedulePool (start: unit -> unit) =
+            System.Threading.Tasks.Task.Run(fun () -> start ()) |> ignore
+
         let jobs =
-            JobStore<Principal>(
-                mint,
-                (fun start -> System.Threading.Tasks.Task.Run(fun () -> start ()) |> ignore),
-                (fun () -> System.TimeSpan.FromMilliseconds(float (System.Threading.Volatile.Read(&ticksMs)))),
-                System.TimeSpan.FromSeconds 60.0,
+            JobMemory.storeWith<Principal>
+                mint
+                (fun () -> System.TimeSpan.FromMilliseconds(float (System.Threading.Volatile.Read(&ticksMs))))
+                (System.TimeSpan.FromSeconds 60.0)
                 5
-            )
 
         let finishLive = new System.Threading.ManualResetEventSlim(false)
 
         let liveJob =
             match
-                jobs.Start(
-                    clerk,
-                    d,
-                    fun _ -> async {
-                        finishLive.Wait()
-                        return Ok(Some "\"AQID\"")
-                    }
-                )
+                startJobOnPort schedulePool jobs clerk d (fun _ -> async {
+                    finishLive.Wait()
+                    return Ok(Some "\"AQID\"")
+                })
             with
             | Ok j -> j
             | Error e -> failwith e
@@ -6370,11 +6851,13 @@ let private threadedCases: Case list = [
             Array.init 8 (fun _ ->
                 System.Threading.Tasks.Task.Run(fun () ->
                     for _ in 1..25 do
-                        match jobs.Start(clerk, d, fun _ -> async.Return(Ok(Some "\"AQID\""))) with
+                        match
+                            startJobOnPort schedulePool jobs clerk d (fun _ -> async.Return(Ok(Some "\"AQID\"")))
+                        with
                         | Ok j -> burstHandles.Add j.Handle
                         | Error e -> failwith e
 
-                        let _ = jobs.Find(clerk, liveJob.Handle)
+                        let _ = findJobFor jobs clerk liveJob.Handle
                         ()))
 
         let doneOk =
@@ -6385,27 +6868,101 @@ let private threadedCases: Case list = [
         // Wait until all 200 burst jobs have reached terminal state (at most 5 remain held).
         awaitSettled (fun () ->
             let remaining =
-                burstHandles |> Seq.filter (fun h -> jobs.Find(clerk, h).IsSome) |> Seq.length
+                burstHandles
+                |> Seq.filter (fun h -> (findJobFor jobs clerk h).IsSome)
+                |> Seq.length
 
             if remaining <= 5 then Some() else None)
 
         let remainingFinished =
-            burstHandles |> Seq.filter (fun h -> jobs.Find(clerk, h).IsSome) |> Seq.length
+            burstHandles
+            |> Seq.filter (fun h -> (findJobFor jobs clerk h).IsSome)
+            |> Seq.length
 
         expect $"at most 5 finished jobs remain after 200-job burst (got {remainingFinished})" (remainingFinished <= 5)
-        expect "running job survived concurrent burst" (jobs.Find(clerk, liveJob.Handle).IsSome)
+        expect "running job survived concurrent burst" ((findJobFor jobs clerk liveJob.Handle).IsSome)
 
         // Advance clock past holdDuration: all finished jobs expire, running job still survives.
         System.Threading.Interlocked.Add(&ticksMs, 120_000L) |> ignore
 
         let remainingAfterTtl =
-            burstHandles |> Seq.filter (fun h -> jobs.Find(clerk, h).IsSome) |> Seq.length
+            burstHandles
+            |> Seq.filter (fun h -> (findJobFor jobs clerk h).IsSome)
+            |> Seq.length
 
         equal expect "all finished jobs evicted past holdDuration" 0 remainingAfterTtl
-        expect "running job still survives past holdDuration" (jobs.Find(clerk, liveJob.Handle).IsSome)
+        expect "running job still survives past holdDuration" ((findJobFor jobs clerk liveJob.Handle).IsSome)
 
         finishLive.Set()
         finishLive.Dispose()
+
+    case "concurrent movers racing on one job across threads: exactly one lands and the other is refused"
+    <| fun expect ->
+        let mutable seqNo = 0
+
+        let jobs =
+            JobMemory.store<Principal> (fun () ->
+                let n = System.Threading.Interlocked.Increment(&seqNo)
+                $"job-mt-mover-{n}")
+
+        let mutable failures = 0
+
+        for i in 1..500 do
+            if failures = 0 then
+                let started =
+                    match now (jobs.Start clerk "Inventory.export") with
+                    | Ok r -> r
+                    | Error e -> failwith e
+
+                let runningSnap =
+                    match now (jobs.Move started.Handle started.Snapshot (JobState.Running None)) with
+                    | Ok s -> s
+                    | Error e -> failwith (sprintf "%A" e)
+
+                use gate = new System.Threading.ManualResetEventSlim(false)
+                let winA = JobState.Succeeded(Some "\"AQID\"")
+                let winB = JobState.Failed CallError.Cancelled
+
+                let moverA =
+                    System.Threading.Tasks.Task.Run(fun () ->
+                        gate.Wait()
+                        Async.RunSynchronously(jobs.Move started.Handle runningSnap winA))
+
+                let moverB =
+                    System.Threading.Tasks.Task.Run(fun () ->
+                        gate.Wait()
+                        Async.RunSynchronously(jobs.Move started.Handle runningSnap winB))
+
+                gate.Set()
+
+                let completed =
+                    System.Threading.Tasks.Task.WaitAll([| moverA :> System.Threading.Tasks.Task; moverB |], 3000)
+
+                if not completed then
+                    failures <- i
+                    expect $"iteration {i} timed out" false
+                else
+                    match moverA.Result, moverB.Result with
+                    | Ok s, Error JobMoveRefusal.Conflict ->
+                        let held = findJobFor jobs clerk started.Handle |> Option.map _.State
+
+                        if s.State <> winA || held <> Some winA then
+                            failures <- i
+                            expect (sprintf "iteration %d: mover A won with %A, held %A" i s.State held) false
+                    | Error JobMoveRefusal.Conflict, Ok s ->
+                        let held = findJobFor jobs clerk started.Handle |> Option.map _.State
+
+                        if s.State <> winB || held <> Some winB then
+                            failures <- i
+                            expect (sprintf "iteration %d: mover B won with %A, held %A" i s.State held) false
+                    | resA, resB ->
+                        failures <- i
+
+                        expect
+                            (sprintf "iteration %d: expected one Ok and one Conflict, got %A and %A" i resA resB)
+                            false
+
+        equal expect "every concurrent two-mover race settled with one winner and one Conflict" 0 failures
 ]
 #endif
 

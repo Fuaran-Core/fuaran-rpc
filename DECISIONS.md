@@ -1659,3 +1659,65 @@ and `Fuaran.RPC.Client` adds `Client.withTraceparent`:
   `Client.withTraceparent` would emit two `traceparent` fields, which the server reader must discard as absent.
 - Echoing `traceparent` in replies or parsing `tracestate`: out of scope — replies remain byte-identical and
   `tracestate` is not part of this contract.
+
+## D70 — `JobStore` becomes a four-act port and `JobMemory` its in-memory witness, while computation and caller ownership stay in the server; D15, D35, D60 and D68 amended (2027-01-01, fuaran-core#995)
+
+**Decided.** What the server keeps about a job moves behind a four-act record port `JobStore<'Principal>` in
+`src/Fuaran.RPC.Server/Jobs.fs` (packed under `fable/Jobs.fs` beside `Server.fs`), with `JobMemory<'Principal>` as its
+in-memory witness, while job computation scheduling and caller ownership comparison live in `Fuaran.RPC.Server`
+(`src/Fuaran.RPC.Server/Server.fs`):
+
+1. **The four-act port (`JobSnapshot`, `JobRecord<'Principal>`, `JobMoveRefusal`, `JobStore<'Principal>`).**
+   - `JobSnapshot` records a job's state at one point in its history: `Version: int`, `Token: string` (`""` in memory,
+     or a stream head hash in a hash-chained store), and `State: JobState<string option>`.
+   - `JobRecord<'Principal>` carries `Handle: string`, `Owner: 'Principal`, `Method: string` (`<contract>.<method>`,
+     specification section 3.9), and `Snapshot: JobSnapshot` (`JobRecord.toJob` projects `{ Handle; State }`). Neither
+     `JobRecord<'Principal>` nor `JobStore<'Principal>` constrains `'Principal` by equality.
+   - `JobStore<'Principal>` is a record of four asynchronous acts and holds no computation:
+     - `Start: 'Principal -> string -> Async<Result<JobRecord<'Principal>, string>>` creates a job record in
+       `JobState.Queued` for `owner` and `methodName`, answering its initial `JobRecord`.
+     - `Move: string -> JobSnapshot -> JobState<string option> -> Async<Result<JobSnapshot, JobMoveRefusal>>`
+       atomically moves `handle` from `expected` to `next`, answering `Ok` with the new `JobSnapshot` only when the
+       record still stands at `expected` and is non-terminal, and refusing with `JobMoveRefusal.Conflict` when another
+       mover landed first or the job is already terminal (`NotFound` when unknown, forgotten, or evicted;
+       `InvalidTransition` for moving to `Queued`, moving to the identical state, or out-of-range progress;
+       `Unavailable` when storage cannot complete the act).
+     - `Read: string -> Async<Result<JobRecord<'Principal> option, string>>` reads the current `JobRecord` under
+       `handle` (`Ok None` when absent) without comparing the caller.
+     - `Wait: string -> JobSnapshot -> Async<Result<JobSnapshot option, string>>` answers `Ok (Some next)` once the
+       record has moved past `seen`, or `Ok None` when the job is no longer held with no newer state, observing
+       `Async.CancellationToken` to release parked waiter state promptly while leaving the job untouched.
+
+2. **The in-memory witness (`JobMemory<'Principal>` and `JobMemory` module, amending D60 and D68).**
+   `JobMemory<'Principal>` (`new(mint, clock, holdDuration, maxFinished)` and `new(mint)` defaulting to an elapsed
+   `DateTime.UtcNow` clock, `JobMemory.DefaultFinishedHold = 15 minutes`, and `JobMemory.DefaultMaxFinished = 1024`,
+   with `JobMemory.store<'Principal>` and `JobMemory.storeWith<'Principal>`) exposes `.Store: JobStore<'Principal>` and
+   `.Forget(handle: string): unit`. It preserves D60's non-nesting lock discipline, outside-lock waiter continuation
+   resume, and `CancellationToken` waiter cleanup, and D68's oldest-first lazy eviction of finished (`Job.isTerminal`)
+   jobs past `holdDuration` or `maxFinished` while never evicting queued or running jobs.
+
+3. **Execution and caller ownership in the server core (`ServerHost.ScheduleJob`, `Server.serveProfiles`, amending D15 and D35).**
+   - `ServerHost<'Principal, 'Context>` gains `ScheduleJob: (unit -> unit) -> unit` (`ServerHost.scheduleNow` in
+     `ServerHost.defaults`, configurable via `ServerHost.withScheduleJob`), so the server core runs a started job's
+     computation on the instance that started it, constructs no store of its own, and serialises per-job progress moves
+     before issuing the job's terminal `Move` (leaving any terminal state another mover landed first untouched). If
+     `ScheduleJob` throws after `Start` succeeded, the server best-effort marks the unreturned record failed, reports
+     once to `OnFault`, and answers `500`.
+   - `Server.serveProfiles<'Principal, 'Context when 'Principal: equality>` takes `jobs: JobStore<'Principal>` from the
+     host and compares `record.Owner = principal` on `$watch` before and after `host.Admit`, answering `404`
+     `Rejected(Category.NotFound, ...)` without calling `Admit` when the handle is unknown or owned by another
+     principal (specification sections 13.2 and 13.5). Every `JobStore` act runs inside the server's cancellation and
+     fault guard.
+
+**Considered.**
+- Keeping `schedule` and running `work` inside `JobStore`: rejected — a job's computation lives in one process while its
+  record can live in storage shared across processes or restarts, so the port holds records and waiters alone.
+- Comparing `'Principal` inside `JobStore.Read`: rejected — storing `Owner` in `JobRecord<'Principal>` and comparing it
+  in `Server.serveProfiles` enforces section 13.2 once for every witness and removes the `'Principal: equality`
+  constraint from `JobStore` and `JobMemory`.
+- Guarding `Move` by `JobState` alone without `Version` and `Token`: rejected — progress values can repeat and a
+  stream-backed witness guards appends by stream sequence and head hash, which `JobSnapshot` carries directly so a move
+  needs no preliminary read.
+- Constructing a default `JobMemory` inside `Server` or `ServerHost.defaults`: rejected — a core-only server needs no
+  job store, and a profile server must receive the store its host chose rather than silently falling back to process
+  memory.

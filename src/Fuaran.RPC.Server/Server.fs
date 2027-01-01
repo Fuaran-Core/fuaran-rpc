@@ -4,7 +4,6 @@
 namespace Fuaran.RPC
 
 open System
-open System.Collections.Generic
 open Fuaran.Core
 
 
@@ -136,6 +135,9 @@ type ServerHost<'Principal, 'Context> = {
     /// (section 11.3). Values `<= 1` clamp to `1` (strictly serial execution); `WritesHost` and unresolved calls
     /// always act as serial barriers.
     BatchConcurrency: int
+    /// Handed a started job's computation beginning `(unit -> unit)` and calls it when the host lets the job begin
+    /// (`ServerHost.scheduleNow` begins each job at once).
+    ScheduleJob: (unit -> unit) -> unit
     /// Admit a call or watch the server core has read (section 5.6, check 8; section 13.5 for `$watch`), before the
     /// method runs or the job's state is read: enforce the authority the method declares, the host's policy, any
     /// approval the call needs, the host's replay record (for `AdmissionKind.Call` only) and the method's rate limit.
@@ -173,8 +175,11 @@ module ServerHost =
     /// A fault sink that discards reported faults.
     let noFault (_: string) (_: 'Principal) (_: string option) (_: exn) : unit = ()
 
+    /// A job scheduler that begins each started job's computation at once on the calling workflow.
+    let scheduleNow (beginWork: unit -> unit) : unit = beginWork ()
+
     /// Build a `ServerHost` with the stated `maxBodyBytes` limit, `BatchConcurrency = DefaultBatchConcurrency` (`8`),
-    /// `Complete = noComplete`, `OnFault = noFault`, and the admission given.
+    /// `ScheduleJob = scheduleNow`, `Complete = noComplete`, `OnFault = noFault`, and the admission given.
     let defaults
         (maxBodyBytes: BodyLimit)
         (admit: 'Principal -> Admission -> Async<AdmissionResult<'Context>>)
@@ -182,6 +187,7 @@ module ServerHost =
         {
             MaxBodyBytes = maxBodyBytes
             BatchConcurrency = DefaultBatchConcurrency
+            ScheduleJob = scheduleNow
             Admit = admit
             Complete = noComplete
             OnFault = noFault
@@ -206,6 +212,13 @@ module ServerHost =
             host with
                 BatchConcurrency = batchConcurrency
         }
+
+    /// Set `ScheduleJob` on a `ServerHost`.
+    let withScheduleJob
+        (scheduleJob: (unit -> unit) -> unit)
+        (host: ServerHost<'Principal, 'Context>)
+        : ServerHost<'Principal, 'Context> =
+        { host with ScheduleJob = scheduleJob }
 
     /// Set `Complete` on a `ServerHost`.
     let withComplete
@@ -264,11 +277,6 @@ type ServerAnswer =
     | Streaming of reply: StreamingReply
 
 [<RequireQualifiedAccess>]
-type private WaitStep =
-    | Immediate of (int * JobState<string option>) option
-    | Parked of id: int
-
-[<RequireQualifiedAccess>]
 type private BatchSegment<'Context> =
     | ReadSpan of items: (int * BatchCall * DispatchEntry<'Context>)[]
     | Barrier of index: int * call: BatchCall * entry: DispatchEntry<'Context> option
@@ -278,428 +286,6 @@ type private SpanClaim =
     | Run of index: int
     | Stop
     | Cancel
-
-/// One job a store holds: its owner, its method and its state, and who waits for the state to change.
-[<Sealed>]
-type internal HeldJob<'Principal>(owner: 'Principal, d: MethodDescriptor, handle: string) =
-    let sync = obj ()
-    let waiting = ResizeArray<int * (unit -> unit)>()
-    let mutable nextWaiter = 0
-    let mutable version = 0
-    let mutable state: JobState<string option> = JobState.Queued
-    let mutable forgotten = false
-
-    let removeWaiter (id: int) : unit =
-        let mutable i = 0
-
-        while i < waiting.Count do
-            if fst waiting.[i] = id then
-                waiting.RemoveAt i
-            else
-                i <- i + 1
-
-    let drainWaiters () : (unit -> unit)[] =
-        let woken = Array.init waiting.Count (fun i -> snd waiting.[i])
-        waiting.Clear()
-        woken
-
-    member _.Owner = owner
-    member _.Method = d
-    member _.Handle = handle
-
-    member _.Current() : int * JobState<string option> = lock sync (fun () -> version, state)
-
-    member _.Job: Job<string option> =
-        let current = lock sync (fun () -> state)
-        { Handle = handle; State = current }
-
-    /// Move the job to a new state, unless it has reached a terminal one, and wake whoever waits outside the lock.
-    /// Answers `true` when this call moved the job into a terminal state.
-    member _.Move(next: JobState<string option>) : bool =
-        let becameTerminal, woken =
-            lock sync (fun () ->
-                if Job.isTerminal state || next = state then
-                    false, [||]
-                else
-                    version <- version + 1
-                    state <- next
-                    Job.isTerminal next, drainWaiters ())
-
-        for wake in woken do
-            wake ()
-
-        becameTerminal
-
-    /// Report how much of a running job is done, from 0 to 1, and wake whoever waits outside the lock.
-    member _.Progress(progress: float) : unit =
-        if progress >= 0.0 && progress <= 1.0 then
-            let p = if progress = 0.0 then 0.0 else progress
-            let next = JobState.Running(Some p)
-
-            let woken =
-                lock sync (fun () ->
-                    match state with
-                    | JobState.Running _ when not forgotten && next <> state ->
-                        version <- version + 1
-                        state <- next
-                        drainWaiters ()
-                    | _ -> [||])
-
-            for wake in woken do
-                wake ()
-
-    /// Mark the job forgotten and wake whoever waits outside the lock.
-    member _.Forget() : unit =
-        let woken =
-            lock sync (fun () ->
-                if forgotten then
-                    [||]
-                else
-                    forgotten <- true
-                    drainWaiters ())
-
-        for wake in woken do
-            wake ()
-
-    /// The job's state once its version is past `seenVersion`, or `None` once the store has forgotten the job with no
-    /// newer state; at once when either already holds.
-    member _.After(seenVersion: int) : Async<(int * JobState<string option>) option> = async {
-        let! ct = Async.CancellationToken
-
-        return!
-            Async.FromContinuations(fun (resume, _, ccont) ->
-                if ct.IsCancellationRequested then
-                    ccont (OperationCanceledException())
-                else
-                    let mutable settled = false
-                    let mutable registration: IDisposable option = None
-
-                    let step =
-                        lock sync (fun () ->
-                            if version > seenVersion then
-                                settled <- true
-                                WaitStep.Immediate(Some(version, state))
-                            elif forgotten then
-                                settled <- true
-                                WaitStep.Immediate None
-                            else
-                                nextWaiter <- nextWaiter + 1
-                                let id = nextWaiter
-
-                                let wake () =
-                                    let outcome =
-                                        lock sync (fun () ->
-                                            if settled then
-                                                None
-                                            else
-                                                settled <- true
-                                                let reg = registration
-                                                registration <- None
-
-                                                let next =
-                                                    if version > seenVersion then Some(version, state) else None
-
-                                                Some(next, reg))
-
-                                    match outcome with
-                                    | None -> ()
-                                    | Some(next, reg) ->
-                                        match reg with
-                                        | Some r -> r.Dispose()
-                                        | None -> ()
-
-                                        resume next
-
-                                waiting.Add(id, wake)
-                                WaitStep.Parked id)
-
-                    match step with
-                    | WaitStep.Immediate answer -> resume answer
-                    | WaitStep.Parked id ->
-                        let onCancel () =
-                            let cancelled =
-                                lock sync (fun () ->
-                                    if settled then
-                                        None
-                                    else
-                                        settled <- true
-                                        removeWaiter id
-                                        let reg = registration
-                                        registration <- None
-                                        Some reg)
-
-                            match cancelled with
-                            | None -> ()
-                            | Some reg ->
-                                match reg with
-                                | Some r -> r.Dispose()
-                                | None -> ()
-
-                                ccont (OperationCanceledException())
-
-                        let reg = ct.Register(Action onCancel) :> IDisposable
-
-                        let disposeNow =
-                            lock sync (fun () ->
-                                if settled then
-                                    true
-                                else
-                                    registration <- Some reg
-                                    false)
-
-                        if disposeNow then
-                            reg.Dispose()
-                        elif ct.IsCancellationRequested then
-                            onCancel ())
-    }
-
-[<Sealed>]
-type private FinishedNode<'Principal>(handle: string, held: HeldJob<'Principal>, finishedAt: TimeSpan) =
-    member _.Handle = handle
-    member _.Held = held
-    member _.FinishedAt = finishedAt
-    member val Prev: FinishedNode<'Principal> option = None with get, set
-    member val Next: FinishedNode<'Principal> option = None with get, set
-
-/// Defaults for `JobStore`.
-[<RequireQualifiedAccess>]
-module JobStore =
-
-    /// How long a finished job is held by default when constructed without explicit retention bounds (15 minutes).
-    let DefaultFinishedHold: TimeSpan = TimeSpan.FromMinutes 15.0
-
-    /// The maximum number of finished jobs held by default when constructed without explicit retention bounds.
-    [<Literal>]
-    let DefaultMaxFinished: int = 1024
-
-/// The jobs a server holds (specification section 13), by handle, each for the caller that started it. `mint` is the
-/// host's source of handles: each must be a handle (section 13.2) that cannot be guessed from the others, which one
-/// holding 128 bits drawn at random meets. `schedule` is handed a queued job's beginning and calls it when the host
-/// lets the job begin: `fun begin -> begin ()` begins each job at once. Finished jobs are held on `clock` for up to
-/// `holdDuration` and at most `maxFinished` finished jobs at once; past either bound the oldest finished jobs are let
-/// go, while queued and running jobs are never let go. `Forget` lets any job go immediately. Safe to call from any
-/// number of threads: `mint` and `clock` run under the store's lock, and `schedule`, the job's work and woken watch
-/// continuations run outside it.
-[<Sealed>]
-type JobStore<'Principal when 'Principal: equality>
-    (
-        mint: unit -> string,
-        schedule: (unit -> unit) -> unit,
-        clock: unit -> TimeSpan,
-        holdDuration: TimeSpan,
-        maxFinished: int
-    ) =
-    let holdDuration =
-        if holdDuration < TimeSpan.Zero then
-            TimeSpan.Zero
-        else
-            holdDuration
-
-    let maxFinished = if maxFinished < 0 then 0 else maxFinished
-    let sync = obj ()
-    let jobs = Dictionary<string, HeldJob<'Principal>>()
-    let finishedByHandle = Dictionary<string, FinishedNode<'Principal>>()
-    let mutable finishedHead: FinishedNode<'Principal> option = None
-    let mutable finishedTail: FinishedNode<'Principal> option = None
-    let mutable finishedCount = 0
-
-    let unlinkFinished (node: FinishedNode<'Principal>) : unit =
-        match node.Prev with
-        | Some prev -> prev.Next <- node.Next
-        | None -> finishedHead <- node.Next
-
-        match node.Next with
-        | Some next -> next.Prev <- node.Prev
-        | None -> finishedTail <- node.Prev
-
-        node.Prev <- None
-        node.Next <- None
-        finishedByHandle.Remove node.Handle |> ignore
-        finishedCount <- finishedCount - 1
-
-    let enqueueFinished (handle: string) (held: HeldJob<'Principal>) (finishedAt: TimeSpan) : unit =
-        let node = FinishedNode<'Principal>(handle, held, finishedAt)
-        node.Prev <- finishedTail
-
-        match finishedTail with
-        | Some tail -> tail.Next <- Some node
-        | None -> finishedHead <- Some node
-
-        finishedTail <- Some node
-        finishedByHandle.[handle] <- node
-        finishedCount <- finishedCount + 1
-
-    let evictLocked (now: TimeSpan) : HeldJob<'Principal> list =
-        let mutable evicted = []
-        let mutable keepGoing = true
-
-        while keepGoing do
-            match finishedHead with
-            | Some oldest when now - oldest.FinishedAt >= holdDuration || finishedCount > maxFinished ->
-                unlinkFinished oldest
-                jobs.Remove oldest.Handle |> ignore
-                evicted <- oldest.Held :: evicted
-            | _ -> keepGoing <- false
-
-        evicted
-
-    let releaseAll (evicted: HeldJob<'Principal> list) : unit =
-        for held in evicted do
-            held.Forget()
-
-    let finishJob (held: HeldJob<'Principal>) (outcome: Result<string option, CallError>) : unit =
-        let terminal =
-            match outcome with
-            | Ok result -> JobState.Succeeded result
-            | Error e -> JobState.Failed e
-
-        if held.Move terminal then
-            let evicted =
-                lock sync (fun () ->
-                    let now = clock ()
-
-                    match jobs.TryGetValue held.Handle with
-                    | true, current when
-                        obj.ReferenceEquals(current, held)
-                        && not (finishedByHandle.ContainsKey held.Handle)
-                        ->
-                        enqueueFinished held.Handle held now
-                    | _ -> ()
-
-                    evictLocked now)
-
-            releaseAll evicted
-
-    /// A job store using an elapsed clock from construction, holding finished jobs for up to
-    /// `JobStore.DefaultFinishedHold` (15 minutes) and at most `JobStore.DefaultMaxFinished` (1024) finished jobs.
-    new(mint: unit -> string, schedule: (unit -> unit) -> unit) =
-        let started = DateTime.UtcNow
-
-        JobStore<'Principal>(
-            mint,
-            schedule,
-            (fun () -> DateTime.UtcNow - started),
-            JobStore.DefaultFinishedHold,
-            JobStore.DefaultMaxFinished
-        )
-
-    /// Start a job for `owner`: hold it under a new handle, queued; when `schedule` begins it, move it to `running`
-    /// and run `work` with a reporter of that job's progress from 0 to 1, then move it to its end. Answers the job as
-    /// it stands once it has been scheduled, or why it could not be started.
-    member _.Start
-        (owner: 'Principal, d: MethodDescriptor, work: (float -> unit) -> Async<Result<string option, CallError>>)
-        : Result<Job<string option>, string> =
-        let evicted, created =
-            lock sync (fun () ->
-                let evicted = evictLocked (clock ())
-                let handle = mint ()
-
-                if not (Job.isHandle handle) then
-                    evicted, Error $"the host minted '{handle}', which is not a handle"
-                elif jobs.ContainsKey handle then
-                    evicted, Error "the host minted a handle it already holds"
-                else
-                    let held = HeldJob<'Principal>(owner, d, handle)
-                    jobs.[handle] <- held
-                    evicted, Ok held)
-
-        releaseAll evicted
-
-        match created with
-        | Error reason -> Error reason
-        | Ok held ->
-            schedule (fun () ->
-                Async.StartImmediate(
-                    async {
-                        held.Move(JobState.Running None) |> ignore
-
-                        let! outcome = async {
-                            try
-                                return! work held.Progress
-                            with _ ->
-                                return Error(CallError.Rejected(Category.System, "the host failed"))
-                        }
-
-                        finishJob held outcome
-                    }
-                ))
-
-            Ok held.Job
-
-    /// Say how much of a running job is done, from 0 to 1. A job that is not running is left as it is.
-    member _.Progress(handle: string, progress: float) : unit =
-        let found =
-            lock sync (fun () ->
-                match jobs.TryGetValue handle with
-                | true, held -> Some held
-                | _ -> None)
-
-        match found with
-        | Some held -> held.Progress progress
-        | None -> ()
-
-    /// End a job that has not ended, with the outcome its work reached: for a host whose work runs elsewhere and
-    /// reports here. A job that has ended keeps its end, and the outcome its own work answers later is ignored.
-    member _.Complete(handle: string, outcome: Result<string option, CallError>) : unit =
-        let found =
-            lock sync (fun () ->
-                match jobs.TryGetValue handle with
-                | true, held -> Some held
-                | _ -> None)
-
-        match found with
-        | Some held -> finishJob held outcome
-        | None -> ()
-
-    /// The job held under a handle, for its owner; `None` for a handle the store does not hold and for another
-    /// caller's, which are not told apart (section 13.2).
-    member _.Find(owner: 'Principal, handle: string) : Job<string option> option =
-        let evicted, found =
-            lock sync (fun () ->
-                let evicted = evictLocked (clock ())
-
-                let found =
-                    match jobs.TryGetValue handle with
-                    | true, held when held.Owner = owner -> Some held
-                    | _ -> None
-
-                evicted, found)
-
-        releaseAll evicted
-        found |> Option.map _.Job
-
-    /// Let a job go: its handle is then answered `notFound`, and any active watch waiting on it wakes and ends.
-    member _.Forget(handle: string) : unit =
-        let removed =
-            lock sync (fun () ->
-                match finishedByHandle.TryGetValue handle with
-                | true, node -> unlinkFinished node
-                | _ -> ()
-
-                match jobs.TryGetValue handle with
-                | true, held ->
-                    jobs.Remove handle |> ignore
-                    Some held
-                | _ -> None)
-
-        match removed with
-        | Some held -> held.Forget()
-        | None -> ()
-
-    member internal _.Held(owner: 'Principal, handle: string) : HeldJob<'Principal> option =
-        let evicted, found =
-            lock sync (fun () ->
-                let evicted = evictLocked (clock ())
-
-                let found =
-                    match jobs.TryGetValue handle with
-                    | true, held when held.Owner = owner -> Some held
-                    | _ -> None
-
-                evicted, found)
-
-        releaseAll evicted
-        found
 
 /// The server core.
 [<RequireQualifiedAccess>]
@@ -1744,13 +1330,232 @@ module Server =
             return ()
         })
 
+    let private guardStoreCall
+        (ct: Threading.CancellationToken)
+        (host: ServerHost<'Principal, 'Context>)
+        (faultMethod: string)
+        (principal: 'Principal)
+        (traceparent: string option)
+        (onFault: 'T)
+        (act: unit -> Async<'T>)
+        : Async<'T> =
+        async {
+            if ct.IsCancellationRequested then
+                return! cancelAsync (OperationCanceledException())
+            else
+                try
+                    let! answer = act ()
+
+                    if ct.IsCancellationRequested then
+                        return! cancelAsync (OperationCanceledException())
+                    else
+                        return answer
+                with ex ->
+                    if ct.IsCancellationRequested then
+                        return! cancelAsync (toOce ex)
+                    else
+                        reportFault host faultMethod principal traceparent ex
+                        return onFault
+        }
+
+    let private tryJobMethod (table: ServerTable<'Context>) (methodName: string) : MethodDescriptor option =
+        let route =
+            if methodName.Contains("/") then
+                methodName
+            else
+                methodName.Replace('.', '/')
+
+        tryJob table route |> Option.map _.Method
+
+    let private notFoundJobReply: ServerReply =
+        errorReply (CallError.Rejected(Category.NotFound, "no job is held under this handle"))
+
+    /// Run a started job's computation under `host.ScheduleJob`, moving its record in `jobs` through `Running` and its
+    /// terminal state while serialising per-job progress updates and preserving any terminal state another mover landed
+    /// first.
+    let private scheduleJobWork
+        (host: ServerHost<'Principal, 'Context>)
+        (jobs: JobStore<'Principal>)
+        (d: MethodDescriptor)
+        (principal: 'Principal)
+        (traceparent: string option)
+        (started: JobRecord<'Principal>)
+        (guardedWork: (float -> unit) -> Async<Result<string option, CallError>>)
+        : Job<string option> =
+        let methodName = MethodDescriptor.name d
+        let handle = started.Handle
+        let runnerSync = obj ()
+        let mutable currentSnap = started.Snapshot
+        let mutable isRunning = false
+        let mutable moveInFlight = false
+        let mutable pendingProgress: JobState<string option> option = None
+        let mutable idleWaiter: (unit -> unit) option = None
+
+        let safeMove
+            (expected: JobSnapshot)
+            (next: JobState<string option>)
+            : Async<Result<JobSnapshot, JobMoveRefusal>> =
+            async {
+                try
+                    return! jobs.Move handle expected next
+                with ex ->
+                    reportFault host methodName principal traceparent ex
+                    return Error(JobMoveRefusal.Unavailable "the host failed")
+            }
+
+        let safeRead () : Async<Result<JobRecord<'Principal> option, string>> = async {
+            try
+                return! jobs.Read handle
+            with ex ->
+                reportFault host methodName principal traceparent ex
+                return Error "the host failed"
+        }
+
+        let rec pumpProgress (expected: JobSnapshot) (next: JobState<string option>) : Async<unit> = async {
+            let! moved = safeMove expected next
+
+            let nextStep, wakeIdle =
+                lock runnerSync (fun () ->
+                    match moved with
+                    | Ok snap -> currentSnap <- snap
+                    | Error JobMoveRefusal.NotFound ->
+                        isRunning <- false
+                        pendingProgress <- None
+                    | Error _ -> ()
+
+                    match pendingProgress with
+                    | Some desired when isRunning && desired <> currentSnap.State ->
+                        pendingProgress <- None
+                        Some(currentSnap, desired), None
+                    | _ ->
+                        pendingProgress <- None
+                        moveInFlight <- false
+                        let waiter = idleWaiter
+                        idleWaiter <- None
+                        None, waiter)
+
+            match wakeIdle with
+            | Some wake -> wake ()
+            | None -> ()
+
+            match nextStep with
+            | Some(exp, nxt) -> return! pumpProgress exp nxt
+            | None -> return ()
+        }
+
+        let reportProgress (progress: float) : unit =
+            if progress >= 0.0 && progress <= 1.0 then
+                let p = if progress = 0.0 then 0.0 else progress
+                let desired = JobState.Running(Some p)
+
+                let immediate =
+                    lock runnerSync (fun () ->
+                        if not isRunning then
+                            None
+                        elif moveInFlight then
+                            pendingProgress <- Some desired
+                            None
+                        elif desired = currentSnap.State then
+                            None
+                        else
+                            moveInFlight <- true
+                            Some(currentSnap, desired))
+
+                match immediate with
+                | Some(exp, nxt) -> Async.StartImmediate(pumpProgress exp nxt)
+                | None -> ()
+
+        let rec finishTerminal
+            (attemptsLeft: int)
+            (expected: JobSnapshot)
+            (terminal: JobState<string option>)
+            : Async<unit> =
+            async {
+                let! moved = safeMove expected terminal
+
+                match moved with
+                | Ok snap -> lock runnerSync (fun () -> currentSnap <- snap)
+                | Error JobMoveRefusal.Conflict when attemptsLeft > 0 ->
+                    match! safeRead () with
+                    | Ok(Some actual) when not (Job.isTerminal actual.Snapshot.State) ->
+                        return! finishTerminal (attemptsLeft - 1) actual.Snapshot terminal
+                    | Ok(Some actual) -> lock runnerSync (fun () -> currentSnap <- actual.Snapshot)
+                    | Ok None
+                    | Error _ -> ()
+                | Error _ -> ()
+            }
+
+        let beginWork () : unit =
+            Async.StartImmediate(
+                async {
+                    let initialExpected = lock runnerSync (fun () -> currentSnap)
+                    let! entered = safeMove initialExpected (JobState.Running None)
+
+                    let canRun =
+                        match entered with
+                        | Ok snap ->
+                            lock runnerSync (fun () ->
+                                currentSnap <- snap
+                                isRunning <- true)
+
+                            true
+                        | Error _ -> false
+
+                    if canRun then
+                        let! outcome = guardedWork reportProgress
+
+                        do!
+                            Async.FromContinuations(fun (resume, _, _) ->
+                                let doneNow =
+                                    lock runnerSync (fun () ->
+                                        isRunning <- false
+                                        pendingProgress <- None
+
+                                        if moveInFlight then
+                                            idleWaiter <- Some resume
+                                            false
+                                        else
+                                            true)
+
+                                if doneNow then
+                                    resume ())
+
+                        let terminal =
+                            match outcome with
+                            | Ok result -> JobState.Succeeded result
+                            | Error e -> JobState.Failed e
+
+                        let expectedAtFinish = lock runnerSync (fun () -> currentSnap)
+                        do! finishTerminal 4 expectedAtFinish terminal
+                }
+            )
+
+        host.ScheduleJob beginWork
+        let replyState = lock runnerSync (fun () -> currentSnap.State)
+        { Handle = handle; State = replyState }
+
     /// The frames of a watch (section 13.5): the job as it stands, each change, the terminal state, then `end`; or an
     /// `error` frame (`notFound`) if the store forgets a non-terminal job while it is watched.
-    let private watchOf (held: HeldJob<'Principal>) : StreamingReply =
+    let private watchOf
+        (host: ServerHost<'Principal, 'Context>)
+        (jobs: JobStore<'Principal>)
+        (d: MethodDescriptor)
+        (principal: 'Principal)
+        (traceparent: string option)
+        (handle: string)
+        (initial: JobSnapshot)
+        : StreamingReply =
+        let methodName = MethodDescriptor.name d
+
         framed (fun send ->
-            let rec follow (seenVersion: int) (state: JobState<string option>) = async {
+            let rec follow (ct: Threading.CancellationToken) (snapshot: JobSnapshot) = async {
                 let item =
-                    match Job.toJson held.Method { Handle = held.Handle; State = state } with
+                    match
+                        Job.toJson d {
+                            Handle = handle
+                            State = snapshot.State
+                        }
+                    with
                     | Ok value -> Frame.Item value
                     | Error _ ->
                         Frame.Failed(CallError.Rejected(Category.System, "the job's state could not be written"))
@@ -1760,24 +1565,31 @@ module Server =
                 match item with
                 | Frame.Failed _ -> return ()
                 | _ when not open' -> return ()
-                | _ when Job.isTerminal state ->
+                | _ when Job.isTerminal snapshot.State ->
                     let! _ = send Frame.End
                     return ()
                 | _ ->
-                    match! held.After seenVersion with
-                    | Some(nextVersion, nextState) -> return! follow nextVersion nextState
-                    | None ->
+                    let! waited =
+                        guardStoreCall ct host methodName principal traceparent (Error "the host failed") (fun () ->
+                            jobs.Wait handle snapshot)
+
+                    match waited with
+                    | Ok(Some nextSnapshot) -> return! follow ct nextSnapshot
+                    | Ok None ->
                         let! _ =
                             send (
                                 Frame.Failed(CallError.Rejected(Category.NotFound, "no job is held under this handle"))
                             )
 
                         return ()
+                    | Error _ ->
+                        let! _ = send (Frame.Failed hostFailed)
+                        return ()
             }
 
             async {
-                let version, state = held.Current()
-                return! follow version state
+                let! ct = Async.CancellationToken
+                return! follow ct initial
             })
 
     /// Serve one request as a server of the further profiles (sections 11 to 13), each JSON only: every call
@@ -1786,7 +1598,7 @@ module Server =
     /// differences each profile states: a batch states its versions per call and is answered call by call, in
     /// order; a stream and a watch are answered with frames once every check has passed; a job is started in
     /// `jobs` for the principal and answered 202.
-    let serveProfiles
+    let serveProfiles<'Principal, 'Context when 'Principal: equality>
         (host: ServerHost<'Principal, 'Context>)
         (jobs: JobStore<'Principal>)
         (table: ServerTable<'Context>)
@@ -1807,51 +1619,68 @@ module Server =
                     match bodyText host request |> Result.bind Job.readHandle with
                     | Error refusal -> return ServerAnswer.Reply(refusedAt refusal)
                     | Ok handle ->
-                        match jobs.Held(principal, handle) with
-                        | None ->
-                            return
-                                ServerAnswer.Reply(
-                                    errorReply (
-                                        CallError.Rejected(Category.NotFound, "no job is held under this handle")
-                                    )
-                                )
-                        | Some held ->
-                            let d = held.Method
+                        let traceparent = statedTraceparent request.Headers
 
-                            let admission: Admission = {
-                                Method = d
-                                Kind = AdmissionKind.Watch handle
-                                Traceparent = statedTraceparent request.Headers
-                            }
+                        let! initialRead =
+                            guardStoreCall
+                                ct
+                                host
+                                Job.WatchRoute
+                                principal
+                                traceparent
+                                (Error "the host failed")
+                                (fun () -> jobs.Read handle)
 
-                            let! decidedResult = guardAdmit ct host d principal admission
+                        match initialRead with
+                        | Error _ -> return ServerAnswer.Reply failed
+                        | Ok None -> return ServerAnswer.Reply notFoundJobReply
+                        | Ok(Some record) when record.Owner <> principal -> return ServerAnswer.Reply notFoundJobReply
+                        | Ok(Some record) ->
+                            match tryJobMethod table record.Method with
+                            | None -> return ServerAnswer.Reply failed
+                            | Some d ->
+                                let admission: Admission = {
+                                    Method = d
+                                    Kind = AdmissionKind.Watch handle
+                                    Traceparent = traceparent
+                                }
 
-                            match decidedResult with
-                            | Error err -> return ServerAnswer.Reply(errorReply err)
-                            | Ok(AdmissionResult.Refuse refused) -> return ServerAnswer.Reply(errorReply refused)
-                            | Ok(AdmissionResult.Replay _) ->
-                                return
-                                    ServerAnswer.Reply(
-                                        errorReply (
-                                            CallError.Rejected(
-                                                Category.System,
-                                                $"the host answered a recorded reply for a watch of {MethodDescriptor.name d}"
-                                            )
-                                        )
-                                    )
-                            | Ok(AdmissionResult.Run _) ->
-                                match jobs.Held(principal, handle) with
-                                | None ->
+                                let! decidedResult = guardAdmit ct host d principal admission
+
+                                match decidedResult with
+                                | Error err -> return ServerAnswer.Reply(errorReply err)
+                                | Ok(AdmissionResult.Refuse refused) -> return ServerAnswer.Reply(errorReply refused)
+                                | Ok(AdmissionResult.Replay _) ->
                                     return
                                         ServerAnswer.Reply(
                                             errorReply (
                                                 CallError.Rejected(
-                                                    Category.NotFound,
-                                                    "no job is held under this handle"
+                                                    Category.System,
+                                                    $"the host answered a recorded reply for a watch of {MethodDescriptor.name d}"
                                                 )
                                             )
                                         )
-                                | Some current -> return ServerAnswer.Streaming(watchOf current)
+                                | Ok(AdmissionResult.Run _) ->
+                                    let! confirmedRead =
+                                        guardStoreCall
+                                            ct
+                                            host
+                                            (MethodDescriptor.name d)
+                                            principal
+                                            traceparent
+                                            (Error "the host failed")
+                                            (fun () -> jobs.Read handle)
+
+                                    match confirmedRead with
+                                    | Error _ -> return ServerAnswer.Reply failed
+                                    | Ok None -> return ServerAnswer.Reply notFoundJobReply
+                                    | Ok(Some current) when current.Owner <> principal ->
+                                        return ServerAnswer.Reply notFoundJobReply
+                                    | Ok(Some current) ->
+                                        return
+                                            ServerAnswer.Streaming(
+                                                watchOf host jobs d principal traceparent handle current.Snapshot
+                                            )
             | _, Some entry, _ ->
                 let d = entry.Method
 
@@ -1893,6 +1722,8 @@ module Server =
                                 | Ok(AdmissionResult.Replay(RecordedReply.Result _)) ->
                                     return ServerAnswer.Reply(errorReply (mismatchError d))
                                 | Ok(AdmissionResult.Run context) ->
+                                    let methodName = MethodDescriptor.name d
+
                                     let! startedOutcome = async {
                                         if ct.IsCancellationRequested then
                                             return! cancelAsync (OperationCanceledException())
@@ -1913,17 +1744,65 @@ module Server =
                                                         (Error CallError.Cancelled)
                                                         (fun () -> runWork progress)
 
-                                                match jobs.Start(principal, d, guardedWork) with
-                                                | Ok started ->
-                                                    let recorded, jobStartReply = settledJobReply d started
-                                                    return CallOutcome.Replied recorded, jobStartReply
+                                                let! startResult =
+                                                    guardStoreCall
+                                                        ct
+                                                        host
+                                                        methodName
+                                                        principal
+                                                        traceparent
+                                                        (Error "the host failed")
+                                                        (fun () -> jobs.Start principal methodName)
+
+                                                match startResult with
                                                 | Error _ ->
                                                     return CallOutcome.Replied(RecordedReply.Error hostFailed), failed
+                                                | Ok started ->
+                                                    try
+                                                        let running =
+                                                            scheduleJobWork
+                                                                host
+                                                                jobs
+                                                                d
+                                                                principal
+                                                                traceparent
+                                                                started
+                                                                guardedWork
+
+                                                        let recorded, jobStartReply = settledJobReply d running
+                                                        return CallOutcome.Replied recorded, jobStartReply
+                                                    with ex ->
+                                                        try
+                                                            Async.StartImmediate(
+                                                                async {
+                                                                    try
+                                                                        let! _ =
+                                                                            jobs.Move
+                                                                                started.Handle
+                                                                                started.Snapshot
+                                                                                (JobState.Failed hostFailed)
+
+                                                                        return ()
+                                                                    with _ ->
+                                                                        return ()
+                                                                }
+                                                            )
+                                                        with _ ->
+                                                            ()
+
+                                                        if ct.IsCancellationRequested then
+                                                            return! cancelAsync (toOce ex)
+                                                        else
+                                                            reportFault host methodName principal traceparent ex
+
+                                                            return
+                                                                CallOutcome.Replied(RecordedReply.Error hostFailed),
+                                                                failed
                                             with ex ->
                                                 if ct.IsCancellationRequested then
                                                     return! cancelAsync (toOce ex)
                                                 else
-                                                    reportFault host (MethodDescriptor.name d) principal traceparent ex
+                                                    reportFault host methodName principal traceparent ex
                                                     return CallOutcome.Replied(RecordedReply.Error hostFailed), failed
                                     }
 

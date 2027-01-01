@@ -176,6 +176,7 @@ let private post (route: string) (headers: (string * string) list) (body: byte[]
 let private admitAll: ServerHost<unit, unit> = {
     MaxBodyBytes = BodyLimit.Unbounded
     BatchConcurrency = ServerHost.DefaultBatchConcurrency
+    ScheduleJob = ServerHost.scheduleNow
     Admit = fun () _ -> async { return AdmissionResult.Run() }
     Complete = ServerHost.noComplete
     OnFault = ServerHost.noFault
@@ -201,6 +202,7 @@ let private readBy
     let host: ServerHost<unit, unit> = {
         MaxBodyBytes = BodyLimit.Unbounded
         BatchConcurrency = ServerHost.DefaultBatchConcurrency
+        ScheduleJob = ServerHost.scheduleNow
         Admit =
             fun () admission ->
                 admitted.Value <- Some admission
@@ -654,8 +656,7 @@ let private batchRequestOf (body: byte[]) : ServerRequest =
 
 /// The server core serving the further profiles, in the server's role.
 let profileServer (document: ContractDocument) : ProfileSubject =
-    let jobsOf (mint: unit -> string) =
-        JobStore<unit>(mint, (fun start -> start ()))
+    let jobsOf (mint: unit -> string) = JobMemory.store<unit> mint
 
     let tableOf (entries: DispatchEntry<unit> list) (jobs: JobEntry<unit> list) (streams: StreamEntry<unit> list) =
         match Server.registerProfiles entries jobs streams with
@@ -680,6 +681,7 @@ let profileServer (document: ContractDocument) : ProfileSubject =
         let host: ServerHost<unit, unit> = {
             MaxBodyBytes = BodyLimit.Unbounded
             BatchConcurrency = 1
+            ScheduleJob = ServerHost.scheduleNow
             Admit =
                 fun () admission ->
                     admissions.Add admission
@@ -785,6 +787,7 @@ let profileServer (document: ContractDocument) : ProfileSubject =
                     let host: ServerHost<unit, unit> = {
                         MaxBodyBytes = BodyLimit.Unbounded
                         BatchConcurrency = 1
+                        ScheduleJob = ServerHost.scheduleNow
                         Admit = fun () _ -> async { return AdmissionResult.Run() }
                         Complete = ServerHost.noComplete
                         OnFault = ServerHost.noFault
@@ -873,12 +876,10 @@ let profileServer (document: ContractDocument) : ProfileSubject =
                     match states with
                     | [] -> Error "a watch holds the job's state"
                     | first :: _ ->
-                        let begin' = ref ignore
+                        let jobs = JobMemory.store<unit> (fun () -> first.Handle)
+                        let queuedHost = admitAll |> ServerHost.withScheduleJob ignore
 
-                        let jobs =
-                            JobStore<unit>((fun () -> first.Handle), (fun start -> begin'.Value <- start))
-
-                        // The work runs elsewhere and reports its end to the store, as a host's queue does.
+                        // The work runs elsewhere and reports its moves to the store port, as a host's queue does.
                         let work = Async.FromContinuations(fun (_, _, _) -> ())
 
                         let entry: JobEntry<unit> = {
@@ -897,7 +898,7 @@ let profileServer (document: ContractDocument) : ProfileSubject =
                         let started =
                             now (
                                 Server.serveProfiles
-                                    admitAll
+                                    queuedHost
                                     jobs
                                     table
                                     ()
@@ -910,24 +911,30 @@ let profileServer (document: ContractDocument) : ProfileSubject =
                         match started with
                         | ServerAnswer.Reply reply when reply.Status = Job.Accepted ->
                             let moveTo (job: Job<IdlValue option>) =
-                                match job.State with
-                                | JobState.Queued -> ()
-                                | JobState.Running p ->
-                                    begin'.Value()
-                                    begin'.Value <- ignore
-                                    p |> Option.iter (fun p -> jobs.Progress(job.Handle, p))
-                                | JobState.Succeeded r ->
-                                    begin'.Value()
-                                    begin'.Value <- ignore
+                                let target =
+                                    match job.State with
+                                    | JobState.Queued -> None
+                                    | JobState.Running p -> Some(JobState.Running p)
+                                    | JobState.Succeeded r ->
+                                        Some(
+                                            JobState.Succeeded(
+                                                r
+                                                |> Option.map (fun v -> Reply.write d v |> Result.defaultWith failwith)
+                                            )
+                                        )
+                                    | JobState.Failed e -> Some(JobState.Failed e)
 
-                                    jobs.Complete(
-                                        job.Handle,
-                                        Ok(r |> Option.map (fun v -> Reply.write d v |> Result.defaultWith failwith))
-                                    )
-                                | JobState.Failed e ->
-                                    begin'.Value()
-                                    begin'.Value <- ignore
-                                    jobs.Complete(job.Handle, Error e)
+                                match target with
+                                | None -> ()
+                                | Some nextState ->
+                                    match now (jobs.Read job.Handle) with
+                                    | Ok(Some record) ->
+                                        match now (jobs.Move job.Handle record.Snapshot nextState) with
+                                        | Ok _ -> ()
+                                        | Error refusal -> failwith (sprintf "watch harness move refused: %A" refusal)
+                                    | other -> failwith (sprintf "watch harness read failed: %A" other)
+
+                            moveTo first
 
                             let watched =
                                 Job.writeHandle first.Handle |> Result.defaultWith failwith |> Hash.utf8Bytes
@@ -935,7 +942,7 @@ let profileServer (document: ContractDocument) : ProfileSubject =
                             match
                                 now (
                                     Server.serveProfiles
-                                        admitAll
+                                        queuedHost
                                         jobs
                                         table
                                         ()
