@@ -446,7 +446,7 @@ let cases: Case list = [
                 | Error _ -> ()
                 | Ok bytes -> expect $"{label}: expected Error, got {bytes.Length} bytes" false
             with ex ->
-                expect $"{label}: threw {ex.GetType().Name}: {ex.Message}" false
+                expect $"{label}: threw {ex.Message}" false
 
         let expectOk (label: string) (id: string) (j: JVal) =
             try
@@ -454,7 +454,7 @@ let cases: Case list = [
                 | Ok _ -> ()
                 | Error reason -> expect $"{label}: expected Ok, got Error '{reason}'" false
             with ex ->
-                expect $"{label}: threw {ex.GetType().Name}: {ex.Message}" false
+                expect $"{label}: threw {ex.Message}" false
 
         // Primitive & composite shape mismatches
         expectError "TStr given int" "tStr" (JInt 1)
