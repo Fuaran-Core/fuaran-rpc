@@ -444,6 +444,47 @@ type Performer(options: PerformerOptions) =
         if pending.Count > 0 then
             flush ()
 
+    /// Start a cached read as a resource. When `refresh` is `false`, a held answer within its declared lifetime is
+    /// delivered with no request; when `refresh` is `true`, the held answer is delivered and a fresh request is still
+    /// sent. With no held answer, or one past its lifetime, a request is sent in either case; while the resource
+    /// stays listed, a call the contract says makes the method stale fetches again, and the passing of the held
+    /// answer's lifetime does not fetch on its own.
+    let startQuery
+        (refresh: bool)
+        (call: Call<'Result>)
+        (reply: Result<'Result, CallError> -> 'reply)
+        (kindOf: 'reply -> string)
+        (toMsg: 'reply -> 'msg)
+        : Fuaran.MVU.Started<'msg> =
+        {
+            Invocation = Delivery.invocation (MethodKind.queryId call.Method) options.Origin call
+            Start =
+                fun emit ->
+                    let read = Delivery.reader call reply kindOf toMsg emit
+                    let watch = Watch(call.Method, call.Body, read)
+                    watches.Add watch
+
+                    let hit =
+                        match call.Body with
+                        | Ok body ->
+                            match options.Cache.Find(options.Principal(), call.Method, body, options.Clock()) with
+                            | Some kept ->
+                                let hand, _ = read (Ok kept)
+                                hand ()
+                                true
+                            | None -> false
+                        | Error _ -> false
+
+                    if refresh || not hit then
+                        pending.Add(watch.Refresh())
+
+                    { new IDisposable with
+                        member _.Dispose() =
+                            watch.Stop()
+                            watches.Remove watch |> ignore
+                    }
+        }
+
     /// The interpreter's `DrainEnded`. While replies are held, the drain that their first delivery opened takes
     /// the rest; otherwise the drain's calls are sent.
     member _.DrainEnded() : unit =
@@ -474,9 +515,10 @@ type Performer(options: PerformerOptions) =
                         pending.Add(Slot(call.Method, call.Body, Some(keyAt placement), false, (fun () -> true), read)))
         }
 
-    /// A cached read as a resource: while the model lists it, it delivers the answer held under the caller's
-    /// identity if one may still be reused, then the fresh one, and the fresh one again whenever a call that the
-    /// contract says makes it stale has run.
+    /// A cached read as a resource: while the model lists it, if an answer is held under the caller's identity within
+    /// its declared lifetime, it delivers that answer and sends no request; with no held answer, or one past its
+    /// lifetime, it fetches; and it fetches again whenever a call that the contract says makes it stale has run.
+    /// While it remains listed, the passing of the held answer's lifetime does not fetch on its own.
     member _.Query
         (
             call: Call<'Result>,
@@ -484,31 +526,19 @@ type Performer(options: PerformerOptions) =
             kindOf: 'reply -> string,
             toMsg: 'reply -> 'msg
         ) : Fuaran.MVU.Started<'msg> =
-        {
-            Invocation = Delivery.invocation (MethodKind.queryId call.Method) options.Origin call
-            Start =
-                fun emit ->
-                    let read = Delivery.reader call reply kindOf toMsg emit
-                    let watch = Watch(call.Method, call.Body, read)
-                    watches.Add watch
+        startQuery false call reply kindOf toMsg
 
-                    match call.Body with
-                    | Ok body ->
-                        match options.Cache.Find(options.Principal(), call.Method, body, options.Clock()) with
-                        | Some kept ->
-                            let hand, _ = read (Ok kept)
-                            hand ()
-                        | None -> ()
-                    | Error _ -> ()
-
-                    pending.Add(watch.Refresh())
-
-                    { new IDisposable with
-                        member _.Dispose() =
-                            watch.Stop()
-                            watches.Remove watch |> ignore
-                    }
-        }
+    /// A cached read as a resource that opts in to asking again on start: while the model lists it, it delivers the
+    /// answer held under the caller's identity if one is within its declared lifetime, then fetches fresh, and
+    /// fetches again whenever a call that the contract says makes it stale has run.
+    member _.RefreshQuery
+        (
+            call: Call<'Result>,
+            reply: Result<'Result, CallError> -> 'reply,
+            kindOf: 'reply -> string,
+            toMsg: 'reply -> 'msg
+        ) : Fuaran.MVU.Started<'msg> =
+        startQuery true call reply kindOf toMsg
 
     /// A call of a method of shape `stream` as a resource (specification section 12): while the model lists it, each
     /// item is handed over as it arrives, then the outcome the stream ended in. When the model stops listing it, its
@@ -586,7 +616,7 @@ module Performer =
         : Fuaran.MVU.Handled<'msg> =
         performer.Call(call, reply, kindOf, toMsg)
 
-    /// `Performer.Query`, curried: what a generated `start` writes per method.
+    /// `Performer.Query`, curried: what a generated `start` writes per method when reusing a fresh held answer.
     let query
         (performer: Performer)
         (call: Call<'Result>)
@@ -595,6 +625,17 @@ module Performer =
         (toMsg: 'reply -> 'msg)
         : Fuaran.MVU.Started<'msg> =
         performer.Query(call, reply, kindOf, toMsg)
+
+    /// `Performer.RefreshQuery`, curried: what a generated `start` writes per method when the query opted in to
+    /// asking again (`Refresh`).
+    let refreshQuery
+        (performer: Performer)
+        (call: Call<'Result>)
+        (reply: Result<'Result, CallError> -> 'reply)
+        (kindOf: 'reply -> string)
+        (toMsg: 'reply -> 'msg)
+        : Fuaran.MVU.Started<'msg> =
+        performer.RefreshQuery(call, reply, kindOf, toMsg)
 
     /// `Performer.Stream`, curried.
     let stream

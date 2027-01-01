@@ -222,11 +222,15 @@ let interpreter: Interpreter<Msg, Effect, Resource> = {
   incarnation, so a reload reproduces no earlier key. A query's fetch is a resource's, which the runtime places
   nowhere, and carries no key. The key is handed to the sender with the call; `BatchSender.batched` states it in the
   batch, and `BatchSender.singlyWith` in the header field the host names.
-- **A cached read is held per identity.** A method that declares a cache lifetime is answered from the answer held
-  under the caller's identity while that lifetime lasts, and never from one held under another. A call that the
-  contract says makes a method's answers stale drops them when it ran or may have run. The same method is also a
-  query (`<Contract>Query`), a resource that delivers the held answer, then the fresh one, and the fresh one again
-  after such a call.
+- **A cached read is held per identity, and sends no request while fresh.** A method that declares a cache lifetime
+  is answered from the answer held under the caller's identity with no request while that lifetime lasts, and never
+  from one held under another. A call that the contract says makes a method's answers stale drops them when it ran or
+  may have run. The same method is also a query (`<Contract>Query`), a resource that honours the same lifetime:
+  starting it while a held answer is within its lifetime delivers that answer and sends no request; with no held
+  answer, or one past its lifetime, it fetches; and it fetches again whenever a call that makes it stale has run.
+  While a query remains listed, the passing of the held answer's lifetime does not fetch on its own — it stays as it
+  is until next started or made stale. To opt in to delivering a fresh held answer and still asking the server again,
+  wrap the query in `<Contract>Query.Refresh` (or call `Performer.RefreshQuery` / `Performer.refreshQuery`).
 - **`answers` is the application's word for the service, and a contract's `author` can only lower it.**
   `<Contract>Effects.kinds` (and each `MethodKind` function) takes the `Trust` the application gives the service:
   `FirstParty` for its own service, `Untrusted` for an outside one, `FromModel` for a model. A method whose contract

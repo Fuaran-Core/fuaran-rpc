@@ -468,6 +468,18 @@ let cases: Case list = [
             "the query type has no case for get"
             (queries.Contains "    | Get of arguments: Types.InventoryGetArguments")
 
+        expect "the query type has no Refresh opt-in case" (queries.Contains "    | Refresh of query: InventoryQuery")
+
+        expect
+            "the query comment does not state that a fresh held answer sends no request"
+            (effects.Contains "with no request while that answer")
+
+        expect "the query comment does not name Refresh as the opt-in" (effects.Contains "Wrap a query in `Refresh`")
+
+        expect
+            "start does not dispatch Refresh through Performer.refreshQuery"
+            (effects.Contains "Fuaran.RPC.MVU.Performer.refreshQuery")
+
         for id in [ "Count"; "Find"; "Put"; "Reserve" ] do
             expect $"the query type has a case for {id}" (not (queries.Contains $"    | {id}"))
 
@@ -477,6 +489,31 @@ let cases: Case list = [
             |> List.map (fun p -> strings (memberOf "files" p))
 
         equal expect "the files of the projection mvu-effects" [ [ "Effects.fs" ] ] projection
+
+    case "a cached method named refresh clashes with the query Refresh case, while an uncached one does not"
+    <| fun expect ->
+        let withMethod (method: string) =
+            """{"version":1,"contracts":[{"name":"Clock","methods":["""
+            + method
+            + """]}],"enums":[],"records":[],"unions":[],"kinds":[],"nodeFields":[],"defaults":[],"harden":{"gatedKind":"","placeholderField":"","placeholderKind":"","textLiteralCase":"","textLiteralField":"","transparentUnions":[],"valueLiteralCase":"","valueLiteralField":""}}"""
+
+        let uncached =
+            """{"id":"refresh","arguments":[],"result":{"$type":"nothing"},"effect":{"determinism":"clock","host":"writesHost"},"authority":["anyone"],"serves":[1]}"""
+
+        let cached =
+            """{"id":"refresh","arguments":[],"result":{"$type":"nothing"},"effect":{"determinism":"clock","host":"readsHost"},"authority":["anyone"],"serves":[1],"readPolicy":{"$type":"cached","seconds":30}}"""
+
+        match Generate.run "Tiny" (withMethod uncached) with
+        | Ok written ->
+            let effects = written |> List.find (fun f -> f.Name = "Effects.fs")
+            expect "the uncached call case is written" (effects.Text.Contains "    | Refresh")
+            expect "no query type is written" (not (effects.Text.Contains "ClockQuery"))
+        | Error refusal -> expect $"an uncached method named refresh was refused: {Refusal.describe refusal}" false
+
+        match Generate.run "Tiny" (withMethod cached) with
+        | Error(Refusal.NameTaken(name, _)) -> equal expect "the clashing case name" "Refresh" name
+        | Error other -> expect $"expected NameTaken, got {Refusal.name other}" false
+        | Ok _ -> expect "a cached method named refresh was admitted despite clashing with ClockQuery.Refresh" false
 
     case "a contract with no cached method has no query type, and one with no call has effects for its job alone"
     <| fun expect ->

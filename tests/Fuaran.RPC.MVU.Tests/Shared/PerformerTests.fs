@@ -577,18 +577,29 @@ let private cache: Case list = [
 
         equal expect "the answers held after a reply that did not read" 0 unread.Count
 
-    case
-        "a query delivers the held answer, then the fresh one, and the fresh one again after a write that makes it stale"
+    case "a query started while an answer is held within its lifetime delivers it and sends no request, matching a call"
     <| fun expect ->
+        // Premise test (t1), now holding the rule: with a fresh held answer, neither a call nor a query sends a
+        // request.
         let rig = build setup
         emit rig [ get "A-1" ]
         rig.Wire.AnswerAll()
+        equal expect "the initial request that populated the cache" 1 rig.Wire.Sent.Length
+
         rig.Shelf.OnHand <- 5
+        rig.Time.Value <- 30000L
+
+        // A call of the same method in the same state sends no request.
+        emit rig [ get "A-1" ]
+        equal expect "requests after a call inside the lifetime" 1 rig.Wire.Sent.Length
+        equal expect "replies after the call" [ got "A-1" 3; got "A-1" 3 ] (replies rig)
+
+        // A query of the same method in the same state delivers the held answer and sends no request.
         watch rig [ query "A-1" ]
-        equal expect "the held answer, at once" [ got "A-1" 3; got "A-1" 3 ] (replies rig)
-        equal expect "the fetch" [ "Inventory/get"; "Inventory/get" ] (routes rig)
-        rig.Wire.AnswerAll()
-        equal expect "the fresh answer" (got "A-1" 5) (replies rig |> List.last)
+        equal expect "requests after starting a query inside the lifetime" 1 rig.Wire.Sent.Length
+        equal expect "replies after starting the query" [ got "A-1" 3; got "A-1" 3; got "A-1" 3 ] (replies rig)
+
+        // A write that makes the answer stale still fetches it again for the listed query.
         rig.Shelf.OnHand <- 8
         emit rig [ put "B-2" ]
         rig.Wire.AnswerAll()
@@ -596,7 +607,7 @@ let private cache: Case list = [
         equal
             expect
             "the replies after the write"
-            [ got "A-1" 3; got "A-1" 3; got "A-1" 5; InventoryReply.Put(Ok()); got "A-1" 8 ]
+            [ got "A-1" 3; got "A-1" 3; got "A-1" 3; InventoryReply.Put(Ok()); got "A-1" 8 ]
             (replies rig)
 
         // The model lists the query no longer: a later write fetches nothing.
@@ -611,8 +622,157 @@ let private cache: Case list = [
         let rig = build setup
         watch rig [ query "A-1" ]
         equal expect "the replies before the fetch is answered" [] (replies rig)
+        equal expect "the request sent" 1 rig.Wire.Sent.Length
         rig.Wire.AnswerAll()
         equal expect "the replies" [ got "A-1" 3 ] (replies rig)
+
+    case "a query started with a held answer past its lifetime fetches fresh"
+    <| fun expect ->
+        let rig = build setup
+        emit rig [ get "A-1" ]
+        rig.Wire.AnswerAll()
+        rig.Shelf.OnHand <- 9
+        rig.Time.Value <- 60000L
+        watch rig [ query "A-1" ]
+        equal expect "no stale answer delivered before the fetch answers" [ got "A-1" 3 ] (replies rig)
+        equal expect "the fetch sent" 2 rig.Wire.Sent.Length
+        rig.Wire.AnswerAll()
+        equal expect "the fresh reply delivered" [ got "A-1" 3; got "A-1" 9 ] (replies rig)
+
+    case "two queries of one method under two identities hold and reuse their own fresh answers"
+    <| fun expect ->
+        let shared = ReadCache()
+        let time = ref 0L
+
+        let rigFor (who: string) =
+            build {
+                setup with
+                    Options =
+                        fun options -> {
+                            options with
+                                Cache = shared
+                                Principal = fun () -> who
+                                Clock = fun () -> time.Value
+                        }
+            }
+
+        let ann = rigFor "ann"
+        let bob = rigFor "bob"
+        ann.Shelf.OnHand <- 3
+        bob.Shelf.OnHand <- 9
+
+        // Ann starts a query with no held answer: fetches and holds under ann.
+        watch ann [ query "A-1" ]
+        equal expect "ann's requests after starting" 1 ann.Wire.Sent.Length
+        ann.Wire.AnswerAll()
+        equal expect "ann's reply" [ got "A-1" 3 ] (replies ann)
+
+        // Bob starts the same query while ann's answer is fresh: bob must fetch its own.
+        time.Value <- 10000L
+        watch bob [ query "A-1" ]
+        equal expect "bob sees nothing before its own fetch answers" [] (replies bob)
+        equal expect "bob's requests after starting" 1 bob.Wire.Sent.Length
+        bob.Wire.AnswerAll()
+        equal expect "bob's reply" [ got "A-1" 9 ] (replies bob)
+
+        // Both stop and restart inside the lifetime: each reuses its own held answer with no request.
+        ann.Shelf.OnHand <- 12
+        bob.Shelf.OnHand <- 12
+        time.Value <- 20000L
+        watch ann []
+        watch bob []
+        watch ann [ query "A-1" ]
+        watch bob [ query "A-1" ]
+        equal expect "ann sends no request when restarting inside lifetime" 1 ann.Wire.Sent.Length
+        equal expect "bob sends no request when restarting inside lifetime" 1 bob.Wire.Sent.Length
+        equal expect "ann's replies" [ got "A-1" 3; got "A-1" 3 ] (replies ann)
+        equal expect "bob's replies" [ got "A-1" 9; got "A-1" 9 ] (replies bob)
+
+    case "a query that opts in with Refresh delivers the held answer and still asks again"
+    <| fun expect ->
+        let rig = build setup
+        emit rig [ get "A-1" ]
+        rig.Wire.AnswerAll()
+        rig.Shelf.OnHand <- 5
+        rig.Time.Value <- 30000L
+
+        let refreshing = InventoryQuery.Refresh(query "A-1")
+        let started = InventoryEffects.start rig.Performer Got refreshing
+
+        equal
+            expect
+            "a Refresh query keeps the method's query kind"
+            "fuaran.rpc/Inventory.get/query"
+            started.Invocation.Kind
+
+        watch rig [ refreshing ]
+        equal expect "the held answer delivered at once" [ got "A-1" 3; got "A-1" 3 ] (replies rig)
+        equal expect "the fresh request still sent" [ "Inventory/get"; "Inventory/get" ] (routes rig)
+        rig.Wire.AnswerAll()
+        equal expect "the fresh answer delivered" [ got "A-1" 3; got "A-1" 3; got "A-1" 5 ] (replies rig)
+
+        // A write that makes the answer stale still fetches again for the opted-in query.
+        rig.Shelf.OnHand <- 8
+        emit rig [ put "B-2" ]
+        rig.Wire.AnswerAll()
+
+        equal
+            expect
+            "the replies after the write"
+            [ got "A-1" 3; got "A-1" 3; got "A-1" 5; InventoryReply.Put(Ok()); got "A-1" 8 ]
+            (replies rig)
+
+        // Nested Refresh is idempotent: delivers the held answer once and sends one request.
+        let beforeNested = rig.Wire.Sent.Length
+        rig.Shelf.OnHand <- 11
+        watch rig [ InventoryQuery.Refresh(InventoryQuery.Refresh(query "A-1")) ]
+        equal expect "requests after nested Refresh" (beforeNested + 1) rig.Wire.Sent.Length
+        rig.Wire.AnswerAll()
+        equal expect "the reply after nested Refresh" (got "A-1" 11) (replies rig |> List.last)
+
+        // Opting in with no held answer sends one request and delivers the fresh answer once.
+        let empty = build setup
+        watch empty [ InventoryQuery.Refresh(query "A-1") ]
+        equal expect "no reply before answer when nothing is held" [] (replies empty)
+        equal expect "one request sent when nothing is held" 1 empty.Wire.Sent.Length
+        empty.Wire.AnswerAll()
+        equal expect "one reply when nothing is held" [ got "A-1" 3 ] (replies empty)
+
+    case "a listed query sends no request when its held answer's lifetime passes until it is next started or made stale"
+    <| fun expect ->
+        let rig = build setup
+        watch rig [ query "A-1" ]
+        rig.Wire.AnswerAll()
+        equal expect "initial fetch" 1 rig.Wire.Sent.Length
+        equal expect "initial reply" [ got "A-1" 3 ] (replies rig)
+
+        // Advance well past the 60-second lifetime while the query stays listed.
+        rig.Shelf.OnHand <- 9
+        rig.Time.Value <- 120000L
+        // Even an unrelated drain does not cause the still-listed query to refetch on expiry.
+        emit rig [ InventoryCall.Count ]
+        rig.Wire.AnswerAll()
+
+        equal
+            expect
+            "routes while query stayed listed past lifetime"
+            [ "Inventory/get"; "Inventory/count" ]
+            (routes rig)
+
+        equal expect "replies while query stayed listed past lifetime" [ got "A-1" 3; counted ] (replies rig)
+
+        // Stopping and starting the query again after the lifetime has passed fetches fresh.
+        watch rig []
+        watch rig [ query "A-1" ]
+
+        equal
+            expect
+            "routes after restarting past lifetime"
+            [ "Inventory/get"; "Inventory/count"; "Inventory/get" ]
+            (routes rig)
+
+        rig.Wire.AnswerAll()
+        equal expect "replies after restarting past lifetime" [ got "A-1" 3; counted; got "A-1" 9 ] (replies rig)
 ]
 
 let private retries: Case list = [

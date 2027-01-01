@@ -80,11 +80,29 @@ Draft (untagged, unreleased), all six packages. Breaking on 0.x: `Fuaran.RPC` ad
 seam and bounded linear `Stream` framing (`DefaultMaxFrameBytes`, `feedWithMaxBytes`, `readWithMaxBytes`),
 `Fuaran.RPC.Client` adds `Client.MaxFrameBytes`, `Client.withMaxFrameBytes`, and `Client.readStreamWithMaxBytes`,
 `Fuaran.RPC.Generator` changes the generated F# server member signature and `<Contract>.jobs` type for methods of shape
-`job` and fixes large-payload CBOR encoding, canonical float re-encoding, `"__proto__"` record decoding, and empty
-`serves` handling in `Templates/client-runtime.ts`, and `Fuaran.RPC.Server` changes `JobStore.Start`,
+`job`, adds `Refresh` to generated `<Contract>Query` unions and routes it through `Performer.refreshQuery`, and fixes
+large-payload CBOR encoding, canonical float re-encoding, `"__proto__"` record decoding, and empty
+`serves` handling in `Templates/client-runtime.ts`, `Fuaran.RPC.MVU` changes `Performer.Query` / `Performer.query` so
+a query started while an answer is held within its cache lifetime sends no request (adding `Performer.RefreshQuery` and
+`Performer.refreshQuery` for the opt-in), and `Fuaran.RPC.Server` changes `JobStore.Start`,
 `Server.registerProfiles`, and `RegistrationFault` while making `JobStore` thread-safe and cleaning up disconnected or
-forgotten `$watch` waiters (DECISIONS D60, D61). No specification pin or corpus-pinned wire text moves.
+forgotten `$watch` waiters (DECISIONS D60, D61, D62). No specification pin or corpus-pinned wire text moves.
 
+- **`Fuaran.RPC.MVU` — a query sends no request while a held answer is fresh, plus `Performer.RefreshQuery` / `Performer.refreshQuery`**
+  (`fuaran-core#823`, DECISIONS D62, amending D23). Breaking on 0.x for a change of runtime behaviour (and additive for
+  the new refresh members): `Performer.Query` and `Performer.query` now deliver a held answer within its declared cache
+  lifetime (`now < until`) under the caller's identity with no request, matching `Performer.Call`, rather than sending
+  a request on every start; with no held answer, or one past its lifetime, they fetch as before; while listed, the
+  passing of the held answer's lifetime does not fetch on its own, and an invalidating write still fetches again as
+  before. `Performer.RefreshQuery` and `Performer.refreshQuery` are added beside `Performer.Query` and `Performer.query`
+  to opt in to the earlier behaviour (deliver any fresh held answer, then fetch fresh).
+- **`Fuaran.RPC.Generator` — `<Contract>Query.Refresh` opt-in case and updated query comments** (`fuaran-core#823`,
+  DECISIONS D62). Breaking on 0.x for exhaustive matches over `<Contract>Query` (source-compatible for existing query
+  constructions and `<Contract>Effects.start` wiring): each generated `<Contract>Query` union gains
+  `| Refresh of query: <Contract>Query`, `<Contract>Effects.start` unwraps `Refresh` and dispatches through
+  `Fuaran.RPC.MVU.Performer.refreshQuery`, and a cached method whose case name would also be `Refresh` is refused with
+  `Refusal.NameTaken("Refresh", …)`. The generated comment on `<Contract>Query` documents the no-request default and
+  the `Refresh` opt-in; `tests/goldens/inventory/Effects.fs` is regenerated.
 - **`Fuaran.RPC` — linear bounded `Stream.feed`, `Stream.DefaultMaxFrameBytes`, `Stream.feedWithMaxBytes`, and `Stream.readWithMaxBytes`**
   (`fuaran-core#860`, DECISIONS D61). Additive in `Fuaran.RPC` (`Profiles.fs`): `FrameReader` accumulates open RFC 7464
   frames in linear time over persistent byte slices with incremental JSON lexical depth tracking rather than per-byte
@@ -139,7 +157,10 @@ forgotten `$watch` waiters (DECISIONS D60, D61). No specification pin or corpus-
   when a contract has no method of shape `call` instead of a multi-line `[` / `]` that fails with `FS0058`. Contracts
   that declare at least one `call` method are unchanged byte for byte.
 
-**Migration.** Regenerate committed generated files with `fuaran-rpc generate`. On a caller that constructs a `Client`
+**Migration.** Regenerate committed generated files with `fuaran-rpc generate`. On a caller that relied on a generated
+query always sending a request on start even while a held answer is within its cache lifetime, wrap the query in
+`<Contract>Query.Refresh` (or call `Performer.RefreshQuery` / `Performer.refreshQuery` directly), and add `Refresh` to
+any hand-written exhaustive match over `<Contract>Query`. On a caller that constructs a `Client`
 record literal directly rather than through `Client.create`, add `MaxFrameBytes = Stream.DefaultMaxFrameBytes` (callers
 using `Client.create` need no change). On a server that implements a contract
 declaring a `job` method, add the `(float -> unit)` progress reporter parameter to each `job` field of

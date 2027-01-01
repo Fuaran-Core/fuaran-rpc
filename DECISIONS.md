@@ -1272,3 +1272,46 @@ TypeScript runtime are corrected and `tests/goldens/inventory/client.ts` is rege
 4. **Empty `serves` guard.** `negotiated` and `sendBatchOf` select versions via `firstVersion(serves)` rather than
    `Math.max(...serves)` (which produced `-Infinity` on `[]`), ending a call with an empty `serves` list unsent in
    `{ ok: false, error: { $type: "versionUnsupported", served: [] } }` to match F# `Client` (`Negotiation.first`).
+
+## D62 — A generated query sends no request while its held answer is fresh, stays as it is when the lifetime passes, and opts in to asking again with `Refresh`; D23 amended (2027-01-01, fuaran-core#823)
+
+**Decided.** A method whose read policy is `cached` now honours its declared cache lifetime for a query
+(`<Contract>Query`, `Performer.Query`, `Performer.query`) in the same way as for a call: starting a query while an
+answer held under the caller's identity is still within its declared lifetime (`now < until`) delivers that held
+answer and sends no request. With no held answer, or one past its lifetime (or held only under another identity), it
+fetches fresh, as before. While the query remains listed, a call whose contract declares `invalidates` on that method
+still drops the held answers under every identity and fetches fresh for every listed query, as before. D23's earlier
+default — "delivers the held answer at once when there is one, then the fresh answer" — is now the opt-in (`Refresh`).
+
+**When the lifetime ends under a listed query.** While a query remains listed, the passing of its held answer's
+lifetime does not fetch on its own: the query stays as it is until it is next started (for example on remount or
+argument change), opted into `Refresh`, or made stale by an invalidating write. `Fuaran.RPC.MVU` takes no ambient
+timer. Two choices were weighed for a page that stays open:
+
+- **Stay as it is (chosen).** Zero background network traffic for an open or idle background tab, no sleep seam added
+  to `PerformerOptions`, and no timer/invalidation cancellation races. The cost to an open page is that it can keep
+  displaying an answer older than `n` seconds if another client changes the server state while this page neither
+  restarts the query nor writes. A contract that wants live server-pushed updates uses a `stream` method
+  (specification section 12), and an application that wants scheduled polling owns its own timer resource in
+  `Fuaran.MVU`.
+- **Fetch at expiry through a host-passed sleep (rejected).** Bounds staleness on an open page to `n` seconds plus
+  network latency, at the cost of turning a cache-validity upper bound ("may be reused for `n` seconds") into a
+  continuous polling interval on every open tab for every listed query, plus a breaking cancellable sleep seam on
+  `PerformerOptions` (distinct from `Client.Retry.Sleep`, which backs short per-call retry backoff) and expiry /
+  invalidation coordination.
+
+**Asking again, by choice (`Refresh`).** A call in `Fuaran.RPC.MVU` has no public refresh option of its own, while
+`Performer` internally already spells a cache-bypassing fetch `Refresh` (`Slot.Refresh`, `Watch.Refresh()`). The
+opt-in carries that spelling at both layers:
+
+- In `Fuaran.RPC.Generator` (`MvuEffects`), `<Contract>Query` gains `| Refresh of query: <Contract>Query` beside its
+  existing per-method cases, and `<Contract>Effects.start` unwraps `Refresh` (idempotently) and dispatches through
+  `Performer.refreshQuery`. No existing generated name (`<Contract>Query`, its method cases, or
+  `<Contract>Effects.start`) moves or changes signature, so existing query constructions and interpreter wiring stay
+  source-compatible while switching a resource between `<Contract>Query.Get args` and
+  `<Contract>Query.Refresh (<Contract>Query.Get args)` restarts the resource under `Fuaran.MVU`'s structural diff.
+  Because `Refresh` is a case on `<Contract>Query`, a contract declaring a cached method whose case name would also
+  be `Refresh` is refused with `Refusal.NameTaken("Refresh", …)` (an uncached method named `refresh` is unaffected).
+- In `Fuaran.RPC.MVU` (`Performer.fs`), `Performer.RefreshQuery` and `Performer.refreshQuery` sit beside
+  `Performer.Query` and `Performer.query` with the same parameter order and return type (and no boolean flag on the
+  public API), delivering any fresh held answer first and still sending a request.

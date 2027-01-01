@@ -41,14 +41,20 @@ type InventoryReply =
     | Reserve of Result<Types.Reservation, CallError>
 
 /// A read of the contract `Inventory` kept fresh as a resource: one case per method that declares a cache
-/// lifetime. While the model lists it, its reply is delivered from the answer held under the caller's
-/// identity when one may still be reused, then fresh, and fresh again whenever a call that the contract
-/// says makes it stale has run. An application holds it in one case of its own resource type.
+/// lifetime, plus `Refresh` to opt in to asking the server again. While the model lists a query, its
+/// reply is delivered from the answer held under the caller's identity with no request while that answer
+/// is within its declared lifetime; with no held answer, or one past its lifetime, it fetches; and it
+/// fetches again whenever a call that the contract says makes it stale has run. Wrap a query in `Refresh`
+/// to deliver a fresh held answer and still ask the server again. An application holds it in one case of
+/// its own resource type.
 [<RequireQualifiedAccess>]
 type InventoryQuery =
     /// `Inventory.get`, a call: One stock line by its code.
     /// Authority: stock.read. Serves schema versions: 1, 2. Idempotent. An answer may be reused for 60 seconds.
     | Get of arguments: Types.InventoryGetArguments
+    /// Ask the server again on start: deliver the held answer if one is within its declared lifetime,
+    /// then fetch fresh.
+    | Refresh of query: InventoryQuery
 
 /// A stream of the contract `Inventory` as a resource: one case per method of shape `stream`. While the model
 /// lists it, each result is handed over as it arrives, then the outcome the stream ended in; when the
@@ -157,9 +163,16 @@ module InventoryEffects =
         (toMsg: InventoryReply -> 'msg)
         (query: InventoryQuery)
         : Fuaran.MVU.Started<'msg> =
-        match query with
-        | InventoryQuery.Get arguments ->
-            Fuaran.RPC.MVU.Performer.query performer (Inventory.Calls.get arguments) InventoryReply.Get replyKind toMsg
+        let rec run (refresh: bool) (current: InventoryQuery) =
+            match current with
+            | InventoryQuery.Refresh inner -> run true inner
+            | InventoryQuery.Get arguments ->
+                if refresh then
+                    Fuaran.RPC.MVU.Performer.refreshQuery performer (Inventory.Calls.get arguments) InventoryReply.Get replyKind toMsg
+                else
+                    Fuaran.RPC.MVU.Performer.query performer (Inventory.Calls.get arguments) InventoryReply.Get replyKind toMsg
+
+        run false query
 
     /// The interpreter's line for the contract's streams: the resource a stream starts.
     let stream

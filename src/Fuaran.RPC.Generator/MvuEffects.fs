@@ -51,12 +51,36 @@ module internal MvuEffects =
             else
                 $"        | {union}.{m.CaseName} arguments ->", $"{ident c}.Calls.{id m} arguments"
 
-        let handed (union: string) (through: string) = [
-            for m, arguments, _ in (if union = c + "Call" then calls else queries) do
-                let case, call = built union m arguments
+        let handedCalls = [
+            for m, arguments, _ in calls do
+                let case, call = built (c + "Call") m arguments
                 case
 
-                $"            Fuaran.RPC.MVU.Performer.{through} performer ({call}) {c}Reply.{m.CaseName} replyKind toMsg"
+                $"            Fuaran.RPC.MVU.Performer.call performer ({call}) {c}Reply.{m.CaseName} replyKind toMsg"
+        ]
+
+        let handedQueries = [
+            for m, arguments, _ in queries do
+                let pattern =
+                    if arguments = "unit" then
+                        $"            | {c}Query.{m.CaseName} ->"
+                    else
+                        $"            | {c}Query.{m.CaseName} arguments ->"
+
+                let call =
+                    if arguments = "unit" then
+                        $"{ident c}.Calls.{id m} ()"
+                    else
+                        $"{ident c}.Calls.{id m} arguments"
+
+                pattern
+                "                if refresh then"
+
+                $"                    Fuaran.RPC.MVU.Performer.refreshQuery performer ({call}) {c}Reply.{m.CaseName} replyKind toMsg"
+
+                "                else"
+
+                $"                    Fuaran.RPC.MVU.Performer.query performer ({call}) {c}Reply.{m.CaseName} replyKind toMsg"
         ]
 
         let callType =
@@ -92,9 +116,12 @@ module internal MvuEffects =
                 [
                     ""
                     $"/// A read of the contract `{c}` kept fresh as a resource: one case per method that declares a cache"
-                    "/// lifetime. While the model lists it, its reply is delivered from the answer held under the caller's"
-                    "/// identity when one may still be reused, then fresh, and fresh again whenever a call that the contract"
-                    "/// says makes it stale has run. An application holds it in one case of its own resource type."
+                    "/// lifetime, plus `Refresh` to opt in to asking the server again. While the model lists a query, its"
+                    "/// reply is delivered from the answer held under the caller's identity with no request while that answer"
+                    "/// is within its declared lifetime; with no held answer, or one past its lifetime, it fetches; and it"
+                    "/// fetches again whenever a call that the contract says makes it stale has run. Wrap a query in `Refresh`"
+                    "/// to deliver a fresh held answer and still ask the server again. An application holds it in one case of"
+                    "/// its own resource type."
                     "[<RequireQualifiedAccess>]"
                     $"type {c}Query ="
                 ]
@@ -102,6 +129,11 @@ module internal MvuEffects =
                     for m, arguments, _ in queries do
                         yield! methodDoc "    " m
                         carrying m arguments
+                ]
+                @ [
+                    "    /// Ask the server again on start: deliver the held answer if one is within its declared lifetime,"
+                    "    /// then fetch fresh."
+                    $"    | Refresh of query: {c}Query"
                 ]
 
         let line (doc: string list) (fn: string) (toMsg: string) (input: string) (output: string) (cases: string list) =
@@ -129,7 +161,13 @@ module internal MvuEffects =
                     (c + "Reply")
                     $"query: {c}Query"
                     "Started"
-                    ("        match query with" :: handed (c + "Query") "query")
+                    ([
+                        $"        let rec run (refresh: bool) (current: {c}Query) ="
+                        "            match current with"
+                        $"            | {c}Query.Refresh inner -> run true inner"
+                     ]
+                     @ handedQueries
+                     @ [ ""; "        run false query" ])
 
         let union (doc: string list) (typeName: string) (cases: string list) =
             [ "" ] @ doc @ [ "[<RequireQualifiedAccess>]"; $"type {typeName} =" ] @ cases
@@ -307,7 +345,7 @@ module internal MvuEffects =
                     (c + "Reply")
                     $"call: {c}Call"
                     "Handled"
-                    ("        match call with" :: handed (c + "Call") "call")
+                    ("        match call with" :: handedCalls)
 
         if List.isEmpty methods then
             []
@@ -348,35 +386,43 @@ module internal MvuEffects =
 
     /// `Effects.fs`, or nothing when no contract has a method.
     let files (plan: Plan) : Result<GeneratedFile list, Refusal> =
-        let signed =
-            (Ok [], plan.Methods)
-            ||> List.fold (fun acc m ->
-                match acc, signature m with
-                | Error e, _
-                | _, Error e -> Error e
-                | Ok done_, Ok(arguments, result) -> Ok(done_ @ [ m, arguments, result ]))
+        let refreshClash =
+            plan.Methods
+            |> List.tryFind (fun m -> isQuery m && m.CaseName = "Refresh")
+            |> Option.map (fun m -> Refusal.NameTaken("Refresh", $"the query type '{m.Descriptor.Contract}Query'"))
 
-        signed
-        |> Result.map (fun signed ->
-            let sections =
-                Plan.contracts plan
-                |> List.map (fun (c, _) ->
-                    section c (signed |> List.filter (fun (m, _, _) -> m.Descriptor.Contract = c.Name)))
-                |> List.filter (fun lines -> not (List.isEmpty lines))
+        match refreshClash with
+        | Some refusal -> Error refusal
+        | None ->
+            let signed =
+                (Ok [], plan.Methods)
+                ||> List.fold (fun acc m ->
+                    match acc, signature m with
+                    | Error e, _
+                    | _, Error e -> Error e
+                    | Ok done_, Ok(arguments, result) -> Ok(done_ @ [ m, arguments, result ]))
 
-            match sections with
-            | [] -> []
-            | sections -> [
-                {
-                    Name = "Effects.fs"
-                    Text =
-                        Text.lines (
-                            Text.header
-                                "//"
-                                plan
-                                "Each contract's methods as effects of a Fuaran.MVU application: the call, reply, query, stream and job types, the kinds, and the lines an interpreter writes."
-                            @ [ $"namespace {plan.Namespace}"; ""; "open Fuaran.RPC"; "" ]
-                            @ (sections |> List.reduce (fun a b -> a @ [ "" ] @ b))
-                        )
-                }
-              ])
+            signed
+            |> Result.map (fun signed ->
+                let sections =
+                    Plan.contracts plan
+                    |> List.map (fun (c, _) ->
+                        section c (signed |> List.filter (fun (m, _, _) -> m.Descriptor.Contract = c.Name)))
+                    |> List.filter (fun lines -> not (List.isEmpty lines))
+
+                match sections with
+                | [] -> []
+                | sections -> [
+                    {
+                        Name = "Effects.fs"
+                        Text =
+                            Text.lines (
+                                Text.header
+                                    "//"
+                                    plan
+                                    "Each contract's methods as effects of a Fuaran.MVU application: the call, reply, query, stream and job types, the kinds, and the lines an interpreter writes."
+                                @ [ $"namespace {plan.Namespace}"; ""; "open Fuaran.RPC"; "" ]
+                                @ (sections |> List.reduce (fun a b -> a @ [ "" ] @ b))
+                            )
+                    }
+                  ])
