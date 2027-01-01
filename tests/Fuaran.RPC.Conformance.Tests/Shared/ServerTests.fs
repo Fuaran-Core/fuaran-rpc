@@ -5377,7 +5377,7 @@ let private sharedCases: Case list = [
                 "Accept", Stream.MediaType
                 Trace.Header, tpStream
             ]
-            Body = Hash.utf8Bytes """{"filter":"All"}"""
+            Body = Hash.utf8Bytes """{"filter":{"$type":"All"}}"""
         }
 
         match now (Server.serveProfiles recordingHost jobs profiles clerk streamReq) with
@@ -5625,7 +5625,7 @@ let private sharedCases: Case list = [
                                 "Accept", Stream.MediaType
                             ]
                             @ extra
-                        Body = Hash.utf8Bytes """{"filter":"All"}"""
+                        Body = Hash.utf8Bytes """{"filter":{"$type":"All"}}"""
                     }
                 )
             with

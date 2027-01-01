@@ -692,7 +692,7 @@ let cases: Case list = [
         | Error reason -> expect $"expected batchRequest Ok, got {reason}" false
 
         let reqStream =
-            Client.streamRequest traced Inventory.Methods.watch.Method 2 """{"filter":"All"}"""
+            Client.streamRequest traced Inventory.Methods.watch.Method 2 """{"filter":{"$type":"All"}}"""
 
         equal expect "stream request carries traceparent" (Some tp1) (Trace.tryFromHeaders reqStream.Headers)
 
