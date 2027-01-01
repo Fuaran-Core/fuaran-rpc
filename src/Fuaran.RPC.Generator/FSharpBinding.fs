@@ -244,7 +244,7 @@ module internal FSharpBinding =
                                     @ [
                                         $"module {plan.Namespace}.Types"
                                         ""
-                                        "open Fuaran.Core"
+                                        "open global.Fuaran.Core"
                                         ""
                                         body.TrimEnd('\n')
                                     ]
@@ -472,25 +472,37 @@ module internal FSharpBinding =
             "[<RequireQualifiedAccess>]"
             $"module {ident contract.Name} ="
             ""
-            "    /// The methods, each bound to its host types: its descriptor, and the codecs of its arguments and of its"
-            "    /// result."
-            "    [<RequireQualifiedAccess>]"
-            "    module Methods ="
-            ""
         ]
-        @ (methods
-           |> List.collect (fun (m, arguments, result) -> binding m arguments result))
+        @ (if List.isEmpty methods then
+               []
+           else
+               [
+                   "    /// The methods, each bound to its host types: its descriptor, and the codecs of its arguments and of its"
+                   "    /// result."
+                   "    [<RequireQualifiedAccess>]"
+                   "    module Methods ="
+                   ""
+               ]
+               @ (methods
+                  |> List.collect (fun (m, arguments, result) -> binding m arguments result)))
         @ served
-        @ [
-            "    /// Every method's registration in the capability registry, whatever its shape: the capability, which"
-            "    /// carries the declared result and the effect class, and the declared authority. Each runs on a server."
-            "    let registrations: MethodRegistration list = ["
-        ]
-        @ [
-            for m, _, _ in methods do
-                $"        MethodRegistration.ofMethod Placement.Server Methods.{ident m.Descriptor.Method.Id}.Method"
-        ]
-        @ [ "    ]" ]
+        @ (if List.isEmpty methods then
+               [
+                   "    /// Every method's registration in the capability registry, whatever its shape: the capability, which"
+                   "    /// carries the declared result and the effect class, and the declared authority. Each runs on a server."
+                   "    let registrations: MethodRegistration list = []"
+               ]
+           else
+               [
+                   "    /// Every method's registration in the capability registry, whatever its shape: the capability, which"
+                   "    /// carries the declared result and the effect class, and the declared authority. Each runs on a server."
+                   "    let registrations: MethodRegistration list = ["
+               ]
+               @ [
+                   for m, _, _ in methods do
+                       $"        MethodRegistration.ofMethod Placement.Server Methods.{ident m.Descriptor.Method.Id}.Method"
+               ]
+               @ [ "    ]" ])
 
     /// `Contract.fs`.
     let private contract (plan: Plan) : Result<GeneratedFile list, Refusal> =
@@ -522,8 +534,8 @@ module internal FSharpBinding =
                             @ [
                                 $"namespace {plan.Namespace}"
                                 ""
-                                "open Fuaran.Core"
-                                "open Fuaran.RPC"
+                                "open global.Fuaran.Core"
+                                "open global.Fuaran.RPC"
                                 ""
                                 "/// The contract document this code is generated from."
                                 "[<RequireQualifiedAccess>]"

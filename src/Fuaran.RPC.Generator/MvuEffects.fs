@@ -56,7 +56,7 @@ module internal MvuEffects =
                 let case, call = built (c + "Call") m arguments
                 case
 
-                $"            Fuaran.RPC.MVU.Performer.call performer ({call}) {c}Reply.{m.CaseName} replyKind toMsg"
+                $"            global.Fuaran.RPC.MVU.Performer.call performer ({call}) {c}Reply.{m.CaseName} replyKind toMsg"
         ]
 
         let handedQueries = [
@@ -76,11 +76,11 @@ module internal MvuEffects =
                 pattern
                 "                if refresh then"
 
-                $"                    Fuaran.RPC.MVU.Performer.refreshQuery performer ({call}) {c}Reply.{m.CaseName} replyKind toMsg"
+                $"                    global.Fuaran.RPC.MVU.Performer.refreshQuery performer ({call}) {c}Reply.{m.CaseName} replyKind toMsg"
 
                 "                else"
 
-                $"                    Fuaran.RPC.MVU.Performer.query performer ({call}) {c}Reply.{m.CaseName} replyKind toMsg"
+                $"                    global.Fuaran.RPC.MVU.Performer.query performer ({call}) {c}Reply.{m.CaseName} replyKind toMsg"
         ]
 
         let callType =
@@ -141,10 +141,10 @@ module internal MvuEffects =
             @ doc
             @ [
                 $"    let {fn}"
-                "        (performer: Fuaran.RPC.MVU.Performer)"
+                "        (performer: global.Fuaran.RPC.MVU.Performer)"
                 $"        (toMsg: {toMsg} -> 'msg)"
                 $"        ({input})"
-                $"        : Fuaran.MVU.{output}<'msg> ="
+                $"        : global.Fuaran.MVU.{output}<'msg> ="
             ]
             @ cases
 
@@ -196,7 +196,7 @@ module internal MvuEffects =
                      [
                          for m, _, result in streams do
                              $"    /// What `{name m}` hands over."
-                             $"    | {m.CaseName} of Fuaran.RPC.MVU.StreamEvent<{result}>"
+                             $"    | {m.CaseName} of global.Fuaran.RPC.MVU.StreamEvent<{result}>"
                      ])
             @ (if List.isEmpty jobs then
                    []
@@ -241,7 +241,7 @@ module internal MvuEffects =
                        [
                            for m, _, result in jobs do
                                $"    /// What a watch of `{name m}` hands over."
-                               $"    | {m.CaseName} of Fuaran.RPC.MVU.StreamEvent<Job<{result}>>"
+                               $"    | {m.CaseName} of global.Fuaran.RPC.MVU.StreamEvent<Job<{result}>>"
                        ])
 
         let profileLines =
@@ -262,7 +262,7 @@ module internal MvuEffects =
                              let case, call = built (c + "Stream") m arguments
                              case
 
-                             $"            Fuaran.RPC.MVU.Performer.stream performer ({call}) ({c}StreamEvent.{m.CaseName} >> toMsg)"
+                             $"            global.Fuaran.RPC.MVU.Performer.stream performer ({call}) ({c}StreamEvent.{m.CaseName} >> toMsg)"
                      ])
             @ (if List.isEmpty jobs then
                    []
@@ -281,7 +281,7 @@ module internal MvuEffects =
                                let case, call = built (c + "Job") m arguments
                                case
 
-                               $"            Fuaran.RPC.MVU.Performer.startJob performer ({call}) ({c}Started.{m.CaseName} >> toMsg)"
+                               $"            global.Fuaran.RPC.MVU.Performer.startJob performer ({call}) ({c}Started.{m.CaseName} >> toMsg)"
                        ]
                    @ line
                        [
@@ -297,7 +297,7 @@ module internal MvuEffects =
                                let method = $"{ident c}.Methods.{id m}"
                                $"        | {c}Watch.{m.CaseName} handle ->"
 
-                               $"            Fuaran.RPC.MVU.Performer.watch performer {method}.Method (fun body -> MethodBinding.readResult {method} body |> Result.mapError (fun refusal -> CallError.Decode(DecodeSubject.Reply, [ refusal ]))) handle ({c}JobEvent.{m.CaseName} >> toMsg)"
+                               $"            global.Fuaran.RPC.MVU.Performer.watch performer {method}.Method (fun body -> MethodBinding.readResult {method} body |> global.Microsoft.FSharp.Core.Result.mapError (fun refusal -> CallError.Decode(DecodeSubject.Reply, [ refusal ]))) handle ({c}JobEvent.{m.CaseName} >> toMsg)"
                        ])
 
         let callTypes =
@@ -366,18 +366,18 @@ module internal MvuEffects =
                 "    /// The kinds an interpreter registers: one per call, one per query, one per stream, and two per job, its"
                 "    /// start and its watch. `answers` is the application's word for this service, which a method's `author` can"
                 "    /// lower to a party's untrusted content and never raises."
-                "    let kinds (answers: Fuaran.MVU.Trust) : Fuaran.MVU.EffectKind list = ["
+                "    let kinds (answers: global.Fuaran.MVU.Trust) : global.Fuaran.MVU.EffectKind list = ["
             ]
             @ [
                 for m, _, _ in calls do
-                    $"        Fuaran.RPC.MVU.MethodKind.call answers {ident c}.Methods.{id m}.Method"
+                    $"        global.Fuaran.RPC.MVU.MethodKind.call answers {ident c}.Methods.{id m}.Method"
                 for m, _, _ in queries do
-                    $"        Fuaran.RPC.MVU.MethodKind.query answers {ident c}.Methods.{id m}.Method"
+                    $"        global.Fuaran.RPC.MVU.MethodKind.query answers {ident c}.Methods.{id m}.Method"
                 for m, _, _ in streams do
-                    $"        Fuaran.RPC.MVU.MethodKind.stream answers {ident c}.Methods.{id m}.Method"
+                    $"        global.Fuaran.RPC.MVU.MethodKind.stream answers {ident c}.Methods.{id m}.Method"
                 for m, _, _ in jobs do
-                    $"        Fuaran.RPC.MVU.MethodKind.job answers {ident c}.Methods.{id m}.Method"
-                    $"        Fuaran.RPC.MVU.MethodKind.watch answers {ident c}.Methods.{id m}.Method"
+                    $"        global.Fuaran.RPC.MVU.MethodKind.job answers {ident c}.Methods.{id m}.Method"
+                    $"        global.Fuaran.RPC.MVU.MethodKind.watch answers {ident c}.Methods.{id m}.Method"
             ]
             @ [ "    ]" ]
             @ performLine
@@ -421,7 +421,7 @@ module internal MvuEffects =
                                     "//"
                                     plan
                                     "Each contract's methods as effects of a Fuaran.MVU application: the call, reply, query, stream and job types, the kinds, and the lines an interpreter writes."
-                                @ [ $"namespace {plan.Namespace}"; ""; "open Fuaran.RPC"; "" ]
+                                @ [ $"namespace {plan.Namespace}"; ""; "open global.Fuaran.RPC"; "" ]
                                 @ (sections |> List.reduce (fun a b -> a @ [ "" ] @ b))
                             )
                     }

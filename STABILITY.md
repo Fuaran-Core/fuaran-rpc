@@ -86,7 +86,22 @@ large-payload CBOR encoding, canonical float re-encoding, `"__proto__"` record d
 a query started while an answer is held within its cache lifetime sends no request (adding `Performer.RefreshQuery` and
 `Performer.refreshQuery` for the opt-in), and `Fuaran.RPC.Server` changes `JobStore.Start`,
 `Server.registerProfiles`, and `RegistrationFault` while making `JobStore` thread-safe and cleaning up disconnected or
-forgotten `$watch` waiters (DECISIONS D60, D61, D62). No specification pin or corpus-pinned wire text moves.
+forgotten `$watch` waiters (DECISIONS D60, D61, D62, D63). No specification pin or corpus-pinned wire text moves.
+
+- **`Fuaran.RPC` — total `BinaryImage.ofWire` and RFC 9110 `Negotiation.admits` precedence** (`fuaran-core#862`,
+  DECISIONS D63). Non-breaking bug fix: `BinaryImage.ofWire` (`Cbor.fs`) replaces throwing `uint64`,
+  `Convert.FromBase64String`, and unguarded `timeOfDay`/`duration` substring conversions with total parsers returning
+  `Result.Error` with zero thrown exceptions on both .NET and Fable (including RFC 4648 base64 unused-bit and padding
+  validation, 64-bit signed integer bounds, and canonical `timeOfDay`/`duration` range checks); `Negotiation.admits`
+  (`Negotiation.fs`) splits `,` and `;` quote-aware (respecting `\"` escapes) and applies RFC 9110 section 12.5.1
+  most-specific matching media-range precedence (`type/subtype` > `type/*` > `*/*`) before testing `q > 0`.
+- **`Fuaran.RPC.Generator` — empty-method contracts and `global.Fuaran.*` identifier hygiene** (`fuaran-core#862`,
+  DECISIONS D63). Non-breaking for existing contracts: `FSharpBinding` omits the empty `module Methods =` block and
+  emits `let registrations: MethodRegistration list = []` for contracts declaring zero methods (which the specification
+  admits), and `FSharpBinding` and `MvuEffects` root generated runtime opens and references with `global.Fuaran.*` and
+  `global.Microsoft.FSharp.Core.Result.mapError` so user namespaces, contract modules, or vocabulary types named
+  `Calls`, `Jobs`, `Streams`, `Result`, `Fuaran`, or `RPC` never shadow runtime namespaces. `tests/goldens/inventory/`
+  (`Types.fs`, `Contract.fs`, `Effects.fs`) is regenerated.
 
 - **`Fuaran.RPC.MVU` — a query sends no request while a held answer is fresh, plus `Performer.RefreshQuery` / `Performer.refreshQuery`**
   (`fuaran-core#823`, DECISIONS D62, amending D23). Breaking on 0.x for a change of runtime behaviour (and additive for

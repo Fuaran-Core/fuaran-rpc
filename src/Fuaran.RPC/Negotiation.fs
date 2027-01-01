@@ -69,9 +69,35 @@ module Negotiation =
     let choose (spoken: int list) (served: int list) : int option =
         spoken |> List.filter (fun v -> List.contains v served) |> first
 
+    /// Split `value` on `sep`, ignoring occurrences inside double-quoted strings (respecting `\"` escapes).
+    let private splitOutsideQuotes (sep: char) (value: string) : string list =
+        let parts = ResizeArray<string>()
+        let mutable start = 0
+        let mutable inQuotes = false
+        let mutable escaped = false
+
+        for i = 0 to value.Length - 1 do
+            let c = value.[i]
+
+            if escaped then
+                escaped <- false
+            elif inQuotes then
+                if c = '\\' then
+                    escaped <- true
+                elif c = '"' then
+                    inQuotes <- false
+            else if c = '"' then
+                inQuotes <- true
+            elif c = sep then
+                parts.Add(value.Substring(start, i - start))
+                start <- i + 1
+
+        parts.Add(value.Substring start)
+        List.ofSeq parts
+
     /// A media type and its parameters: the type in lower case, each parameter as a lower-case name and its value.
     let private mediaType (value: string) : string * (string * string) list =
-        match value.Split(';') |> List.ofArray with
+        match splitOutsideQuotes ';' value with
         | [] -> "", []
         | first :: parameters ->
             first.Trim().ToLowerInvariant(),
@@ -81,22 +107,79 @@ module Negotiation =
                 | -1 -> p.Trim().ToLowerInvariant(), ""
                 | at -> p.Substring(0, at).Trim().ToLowerInvariant(), p.Substring(at + 1).Trim())
 
-    /// Whether `Accept` fields admit a media type (check 4 of section 5.6): no field admits every type; otherwise a
-    /// media range of it, of every `application` type or of every type, whose weight is not zero. Several fields are
-    /// read as one list, as HTTP joins them.
+    /// Whether a `q` parameter value represents a positive weight (> 0), or `None` when it is not a valid qvalue.
+    let private qPositive (v: string) : bool option =
+        if v.Length = 0 then
+            None
+        elif v.[0] = '0' then
+            if v.Length = 1 then
+                Some false
+            elif v.[1] = '.' then
+                let rest = v.Substring 2
+
+                if rest |> Seq.forall (fun c -> c >= '0' && c <= '9') then
+                    Some(rest |> Seq.exists (fun c -> c <> '0'))
+                else
+                    None
+            else
+                None
+        elif v.[0] = '1' then
+            if v.Length = 1 then
+                Some true
+            elif v.[1] = '.' then
+                let rest = v.Substring 2
+
+                if rest |> Seq.forall (fun c -> c = '0') then
+                    Some true
+                else
+                    None
+            else
+                None
+        else
+            None
+
+    /// Whether `Accept` fields admit a media type (check 4 of section 5.6, RFC 9110 section 12.5.1): no field admits
+    /// every type; otherwise the most specific matching media range (`type/subtype` > `type/*` > `*/*`) decides,
+    /// admitting the type when its weight is greater than zero. Several fields are read as one list, as HTTP joins
+    /// them.
     let admits (media: string) (accept: string list) : bool =
-        List.isEmpty accept
-        || accept
-           |> List.collect (fun v -> v.Split(',') |> List.ofArray)
-           |> List.exists (fun range ->
-               let t, parameters = mediaType range
+        if List.isEmpty accept then
+            true
+        else
+            let target = media.Trim().ToLowerInvariant()
 
-               let weightZero =
-                   parameters
-                   |> List.exists (fun (name, v) ->
-                       name = "q" && v.Length > 0 && v |> Seq.forall (fun c -> c = '0' || c = '.'))
+            let typeWildcard =
+                match target.IndexOf '/' with
+                | -1 -> None
+                | slash -> Some(target.Substring(0, slash) + "/*")
 
-               not weightZero && (t = media || t = "application/*" || t = "*/*"))
+            let matches =
+                accept
+                |> List.collect (splitOutsideQuotes ',')
+                |> List.choose (fun range ->
+                    let t, parameters = mediaType range
+
+                    let specificity =
+                        if t = target then 3
+                        elif typeWildcard = Some t then 2
+                        elif t = "*/*" then 1
+                        else 0
+
+                    if specificity = 0 then
+                        None
+                    else
+                        let positive =
+                            match parameters |> List.tryFind (fun (name, _) -> name = "q") with
+                            | None -> Some true
+                            | Some(_, v) -> qPositive v
+
+                        positive |> Option.map (fun ok -> specificity, ok))
+
+            match matches with
+            | [] -> false
+            | _ ->
+                let best = matches |> List.map fst |> List.max
+                matches |> List.exists (fun (spec, ok) -> spec = best && ok)
 
     /// The encoding a request is read and answered in, or the status it is refused with: checks 3 and 4 of section
     /// 5.6, as section 10.5 reads them for a server that serves the binary profile and as section 5.6 states them for

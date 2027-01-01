@@ -1315,3 +1315,27 @@ opt-in carries that spelling at both layers:
 - In `Fuaran.RPC.MVU` (`Performer.fs`), `Performer.RefreshQuery` and `Performer.refreshQuery` sit beside
   `Performer.Query` and `Performer.query` with the same parameter order and return type (and no boolean flag on the
   public API), delivering any fresh held answer first and still sending a request.
+
+## D63 — Total `BinaryImage.ofWire`, RFC 9110 `Negotiation.admits` specificity, and `global.`-rooted generator hygiene (2027-01-01, fuaran-core#862)
+
+**Decided.** Three edge-case correctness gaps in the runtime codec, HTTP `Accept` negotiation, and F# code generation
+are closed without changing any public signature or wire format:
+
+1. **Total `BinaryImage.ofWire` (`src/Fuaran.RPC/Cbor.fs`).** Every string-encoded binary type (`int64`, `bytes`,
+   `timeOfDay`, `duration`) is validated by total, pure-F# parsers with overflow and canonical-form checks before
+   constructing a `CborItem`, returning `Result.Error` instead of throwing `FormatException` or `OverflowException` on
+   malformed or out-of-range `JVal` inputs on both .NET and Fable. Base64 decoding is implemented in pure F# per
+   RFC 4648 section 4 (standard alphabet, padding, zero unused bits, no line breaks) so Fable and .NET reject identical
+   inputs with zero exceptions.
+2. **RFC 9110 section 12.5.1 `Negotiation.admits` (`src/Fuaran.RPC/Negotiation.fs`).** Media ranges and parameters are
+   split quote-aware (ignoring `,` and `;` inside double-quoted parameter values and respecting `\"` escapes), and
+   `admits` selects the highest-specificity matching media range (`type/subtype` > `type/*` > `*/*`) before checking
+   whether any match at that specificity carries a positive `q` weight. An explicit exclusion such as
+   `application/cbor;q=0, */*;q=0.8` therefore refuses `application/cbor` while admitting `application/json`.
+3. **Generator empty-method contracts and `global.` rooting (`src/Fuaran.RPC.Generator/FSharpBinding.fs`, `MvuEffects.fs`).**
+   The specification permits a contract with `"methods": []`, so `FSharpBinding.contractModule` omits the empty
+   `module Methods =` block and emits `let registrations: MethodRegistration list = []` when a contract declares no
+   methods. Generated `Types.fs`, `Contract.fs`, and `Effects.fs` root runtime namespace opens and references with
+   `global.Fuaran.*` (and `global.Microsoft.FSharp.Core.Result.mapError` in `MvuEffects`), so namespaces containing
+   `Fuaran` and contracts or vocabulary types named `Calls`, `Jobs`, `Streams`, `Result`, `Fuaran`, or `RPC` compile
+   without shadowing runtime modules. `tests/goldens/inventory/` is regenerated.

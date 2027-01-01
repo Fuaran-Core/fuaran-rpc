@@ -432,7 +432,7 @@ let cases: Case list = [
                 "    let error (reply: InventoryReply) : CallError option ="
                 "    /// start and its watch. `answers` is the application's word for this service, which a method's `author` can"
                 "    /// lower to a party's untrusted content and never raises."
-                "    let kinds (answers: Fuaran.MVU.Trust) : Fuaran.MVU.EffectKind list = ["
+                "    let kinds (answers: global.Fuaran.MVU.Trust) : global.Fuaran.MVU.EffectKind list = ["
                 "    let perform"
                 "    let start"
             ] do
@@ -802,6 +802,298 @@ let cases: Case list = [
 
                     expect
                         $"generated F# did not compile (exit {proc.ExitCode}):\n{stdout}\n{stderr}"
+                        (proc.ExitCode = 0)
+            finally
+                if Directory.Exists directory then
+                    Directory.Delete(directory, true)
+
+    case "an empty-method contract generates F# that compiles"
+    <| fun expect ->
+        let contractText =
+            """{
+  "version": 1,
+  "contracts": [
+    {
+      "name": "Empty",
+      "doc": "A contract with no methods.",
+      "methods": []
+    }
+  ],
+  "enums": [],
+  "records": [],
+  "unions": [],
+  "kinds": [],
+  "nodeFields": [],
+  "defaults": [],
+  "harden": {
+    "gatedKind": "",
+    "placeholderField": "",
+    "placeholderKind": "",
+    "textLiteralCase": "",
+    "textLiteralField": "",
+    "transparentUnions": [],
+    "valueLiteralCase": "",
+    "valueLiteralField": ""
+  }
+}"""
+
+        match Generate.run "Probe.Empty" contractText with
+        | Error refusal -> expect $"refused: {Refusal.describe refusal}" false
+        | Ok written ->
+            let directory = scratch ()
+
+            try
+                Directory.CreateDirectory directory |> ignore
+
+                for file in written do
+                    File.WriteAllText(Path.Combine(directory, file.Name), file.Text, utf8)
+
+                let compileItems =
+                    [ "Types.fs"; "Codec.fs"; "Contract.fs"; "Effects.fs" ]
+                    |> List.filter (fun name -> written |> List.exists (fun f -> f.Name = name))
+                    |> List.map (fun name -> $"    <Compile Include=\"{name}\" />")
+                    |> String.concat "\n"
+
+                let rpcProject = Path.Combine(root.Value, "src", "Fuaran.RPC", "Fuaran.RPC.fsproj")
+
+                let mvuProject =
+                    Path.Combine(root.Value, "src", "Fuaran.RPC.MVU", "Fuaran.RPC.MVU.fsproj")
+
+                let fsproj =
+                    $"""<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+  </PropertyGroup>
+  <ItemGroup>
+{compileItems}
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="{rpcProject}" />
+    <ProjectReference Include="{mvuProject}" />
+  </ItemGroup>
+</Project>
+"""
+
+                let projectPath = Path.Combine(directory, "ProbeEmpty.fsproj")
+                File.WriteAllText(projectPath, fsproj, utf8)
+
+                let psi =
+                    Diagnostics.ProcessStartInfo(
+                        "dotnet",
+                        $"build \"{projectPath}\" --nologo",
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        UseShellExecute = false,
+                        WorkingDirectory = directory
+                    )
+
+                match Diagnostics.Process.Start psi with
+                | null -> expect "could not start dotnet build" false
+                | proc ->
+                    use proc = proc
+                    let stdout = proc.StandardOutput.ReadToEnd()
+                    let stderr = proc.StandardError.ReadToEnd()
+                    proc.WaitForExit()
+
+                    expect
+                        $"generated F# for empty contract did not compile (exit {proc.ExitCode}):\n{stdout}\n{stderr}"
+                        (proc.ExitCode = 0)
+            finally
+                if Directory.Exists directory then
+                    Directory.Delete(directory, true)
+
+    case "vocabulary types named Calls, Jobs, Streams, Result and Fuaran generate F# that compiles"
+    <| fun expect ->
+        let contractText =
+            """{
+  "version": 1,
+  "contracts": [
+    {
+      "name": "Service",
+      "doc": "A contract whose vocabulary types use colliding names.",
+      "methods": [
+        {
+          "id": "run",
+          "doc": "A call using colliding vocabulary types.",
+          "arguments": [
+            { "name": "calls", "type": { "$type": "record", "name": "Calls" }, "optionality": { "$type": "required" } },
+            { "name": "jobs", "type": { "$type": "record", "name": "Jobs" }, "optionality": { "$type": "required" } },
+            { "name": "streams", "type": { "$type": "record", "name": "Streams" }, "optionality": { "$type": "required" } },
+            { "name": "fuaran", "type": { "$type": "record", "name": "Fuaran" }, "optionality": { "$type": "required" } }
+          ],
+          "result": { "$type": "record", "name": "Result" },
+          "effect": { "determinism": "deterministic", "host": "readsHost" },
+          "readPolicy": { "$type": "cached", "seconds": 10 },
+          "authority": ["service.read"],
+          "serves": [1]
+        },
+        {
+          "id": "watch",
+          "doc": "A stream returning Result.",
+          "shape": "stream",
+          "arguments": [],
+          "result": { "$type": "record", "name": "Result" },
+          "effect": { "determinism": "network", "host": "readsHost" },
+          "authority": ["service.read"],
+          "serves": [1]
+        },
+        {
+          "id": "export",
+          "doc": "A job returning Fuaran.",
+          "shape": "job",
+          "arguments": [],
+          "result": { "$type": "record", "name": "Fuaran" },
+          "effect": { "determinism": "clock", "host": "writesHost" },
+          "authority": ["service.write"],
+          "serves": [1]
+        }
+      ]
+    },
+    {
+      "name": "Fuaran",
+      "doc": "A contract named Fuaran.",
+      "methods": [
+        {
+          "id": "ping",
+          "arguments": [],
+          "result": { "$type": "str" },
+          "effect": { "determinism": "deterministic", "host": "readsHost" },
+          "authority": ["fuaran.read"],
+          "serves": [1]
+        }
+      ]
+    },
+    {
+      "name": "Result",
+      "doc": "A contract named Result.",
+      "methods": [
+        {
+          "id": "check",
+          "arguments": [],
+          "result": { "$type": "str" },
+          "effect": { "determinism": "deterministic", "host": "readsHost" },
+          "authority": ["result.read"],
+          "serves": [1]
+        }
+      ]
+    },
+    {
+      "name": "Calls",
+      "doc": "A contract named Calls.",
+      "methods": [
+        {
+          "id": "list",
+          "arguments": [],
+          "result": { "$type": "str" },
+          "effect": { "determinism": "deterministic", "host": "readsHost" },
+          "authority": ["calls.read"],
+          "serves": [1]
+        }
+      ]
+    },
+    {
+      "name": "RPC",
+      "doc": "A contract named RPC inside a namespace ending in Fuaran.",
+      "methods": [
+        {
+          "id": "status",
+          "arguments": [],
+          "result": { "$type": "str" },
+          "effect": { "determinism": "deterministic", "host": "readsHost" },
+          "authority": ["rpc.read"],
+          "serves": [1]
+        }
+      ]
+    }
+  ],
+  "enums": [],
+  "records": [
+    { "name": "Calls", "fields": [{ "name": "count", "type": { "$type": "int" }, "optionality": { "$type": "required" } }] },
+    { "name": "Jobs", "fields": [{ "name": "label", "type": { "$type": "str" }, "optionality": { "$type": "required" } }] },
+    { "name": "Streams", "fields": [{ "name": "active", "type": { "$type": "bool" }, "optionality": { "$type": "required" } }] },
+    { "name": "Result", "fields": [{ "name": "value", "type": { "$type": "str" }, "optionality": { "$type": "required" } }] },
+    { "name": "Fuaran", "fields": [{ "name": "tag", "type": { "$type": "str" }, "optionality": { "$type": "required" } }] }
+  ],
+  "unions": [],
+  "kinds": [],
+  "nodeFields": [],
+  "defaults": [],
+  "harden": {
+    "gatedKind": "",
+    "placeholderField": "",
+    "placeholderKind": "",
+    "textLiteralCase": "",
+    "textLiteralField": "",
+    "transparentUnions": [],
+    "valueLiteralCase": "",
+    "valueLiteralField": ""
+  }
+}"""
+
+        match Generate.run "MyApp.Fuaran" contractText with
+        | Error refusal -> expect $"refused: {Refusal.describe refusal}" false
+        | Ok written ->
+            let directory = scratch ()
+
+            try
+                Directory.CreateDirectory directory |> ignore
+
+                for file in written do
+                    File.WriteAllText(Path.Combine(directory, file.Name), file.Text, utf8)
+
+                let compileItems =
+                    [ "Types.fs"; "Codec.fs"; "Contract.fs"; "Effects.fs" ]
+                    |> List.filter (fun name -> written |> List.exists (fun f -> f.Name = name))
+                    |> List.map (fun name -> $"    <Compile Include=\"{name}\" />")
+                    |> String.concat "\n"
+
+                let rpcProject = Path.Combine(root.Value, "src", "Fuaran.RPC", "Fuaran.RPC.fsproj")
+
+                let mvuProject =
+                    Path.Combine(root.Value, "src", "Fuaran.RPC.MVU", "Fuaran.RPC.MVU.fsproj")
+
+                let fsproj =
+                    $"""<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+  </PropertyGroup>
+  <ItemGroup>
+{compileItems}
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="{rpcProject}" />
+    <ProjectReference Include="{mvuProject}" />
+  </ItemGroup>
+</Project>
+"""
+
+                let projectPath = Path.Combine(directory, "ProbeHygiene.fsproj")
+                File.WriteAllText(projectPath, fsproj, utf8)
+
+                let psi =
+                    Diagnostics.ProcessStartInfo(
+                        "dotnet",
+                        $"build \"{projectPath}\" --nologo",
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        UseShellExecute = false,
+                        WorkingDirectory = directory
+                    )
+
+                match Diagnostics.Process.Start psi with
+                | null -> expect "could not start dotnet build" false
+                | proc ->
+                    use proc = proc
+                    let stdout = proc.StandardOutput.ReadToEnd()
+                    let stderr = proc.StandardError.ReadToEnd()
+                    proc.WaitForExit()
+
+                    expect
+                        $"generated F# for hygiene contract did not compile (exit {proc.ExitCode}):\n{stdout}\n{stderr}"
                         (proc.ExitCode = 0)
             finally
                 if Directory.Exists directory then

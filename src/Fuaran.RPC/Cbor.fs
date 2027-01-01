@@ -572,21 +572,167 @@ module internal BinaryImage =
             |> under (PathSegment.Key name))
         |> all
 
-    /// A count of 100-nanosecond units from decimal digits of whole seconds and the digits of a fraction.
-    let private ticksOf (whole: string) (digits: string) : uint64 =
-        uint64 whole * ticksPerSecond + uint64 (digits.PadRight(7, '0'))
+    let private int64MinMag = 9223372036854775808UL
+    let private uint64Max = 18446744073709551615UL
 
-    /// The whole seconds and the fraction's digits of `<whole>[.<digits>]`.
-    let private split (seconds: string) : string * string =
-        match seconds.IndexOf '.' with
-        | -1 -> seconds, ""
-        | at -> seconds.Substring(0, at), seconds.Substring(at + 1)
+    let private tryParseUInt64 (allowLeadingZero: bool) (s: string) : uint64 option =
+        if s.Length = 0 || (not allowLeadingZero && s.Length > 1 && s.[0] = '0') then
+            None
+        else
+            let mutable n = 0UL
+            let mutable ok = true
+            let mutable i = 0
+
+            while ok && i < s.Length do
+                let c = s.[i]
+
+                if c >= '0' && c <= '9' then
+                    let d = uint64 (int c - int '0')
+
+                    if n > (uint64Max - d) / 10UL then
+                        ok <- false
+                    else
+                        n <- n * 10UL + d
+                else
+                    ok <- false
+
+                i <- i + 1
+
+            if ok then Some n else None
+
+    let private tryParseFraction (digits: string) : uint64 option =
+        if digits.Length < 1 || digits.Length > 7 || digits.[digits.Length - 1] = '0' then
+            None
+        else
+            tryParseUInt64 true (digits.PadRight(7, '0'))
 
     let private ofSigned (negative: bool) (magnitude: uint64) : CborItem =
         if negative && magnitude > 0UL then
             CborItem.Negative(magnitude - 1UL)
         else
             CborItem.Unsigned magnitude
+
+    let private tryParseInt64 (s: string) : CborItem option =
+        if s.StartsWith "-" then
+            match tryParseUInt64 false (s.Substring 1) with
+            | Some mag when mag > 0UL && mag <= int64MinMag -> Some(ofSigned true mag)
+            | _ -> None
+        else
+            match tryParseUInt64 false s with
+            | Some mag when mag <= int64Max -> Some(CborItem.Unsigned mag)
+            | _ -> None
+
+    let private base64Digit (c: char) : int =
+        if c >= 'A' && c <= 'Z' then int c - int 'A'
+        elif c >= 'a' && c <= 'z' then int c - int 'a' + 26
+        elif c >= '0' && c <= '9' then int c - int '0' + 52
+        elif c = '+' then 62
+        elif c = '/' then 63
+        else -1
+
+    let private tryDecodeBase64 (s: string) : byte[] option =
+        if s.Length = 0 then
+            Some [||]
+        elif s.Length % 4 <> 0 then
+            None
+        else
+            let pad =
+                if s.[s.Length - 1] = '=' then
+                    if s.[s.Length - 2] = '=' then 2 else 1
+                else
+                    0
+
+            let out = Array.zeroCreate<byte> ((s.Length / 4) * 3 - pad)
+            let mutable ok = true
+            let mutable i = 0
+            let mutable o = 0
+
+            while ok && i < s.Length do
+                let last = i + 4 = s.Length
+                let v0 = base64Digit s.[i]
+                let v1 = base64Digit s.[i + 1]
+
+                if v0 < 0 || v1 < 0 then
+                    ok <- false
+                elif last && pad = 2 then
+                    if s.[i + 2] <> '=' || s.[i + 3] <> '=' || (v1 &&& 0x0F) <> 0 then
+                        ok <- false
+                    else
+                        out.[o] <- byte ((v0 <<< 2) ||| (v1 >>> 4))
+                elif last && pad = 1 then
+                    let v2 = base64Digit s.[i + 2]
+
+                    if v2 < 0 || s.[i + 3] <> '=' || (v2 &&& 0x03) <> 0 then
+                        ok <- false
+                    else
+                        out.[o] <- byte ((v0 <<< 2) ||| (v1 >>> 4))
+                        out.[o + 1] <- byte (((v1 &&& 0x0F) <<< 4) ||| (v2 >>> 2))
+                else
+                    let v2 = base64Digit s.[i + 2]
+                    let v3 = base64Digit s.[i + 3]
+
+                    if v2 < 0 || v3 < 0 then
+                        ok <- false
+                    else
+                        out.[o] <- byte ((v0 <<< 2) ||| (v1 >>> 4))
+                        out.[o + 1] <- byte (((v1 &&& 0x0F) <<< 4) ||| (v2 >>> 2))
+                        out.[o + 2] <- byte (((v2 &&& 0x03) <<< 6) ||| v3)
+                        o <- o + 3
+
+                i <- i + 4
+
+            if ok then Some out else None
+
+    let private tryParseTimeOfDay (s: string) : uint64 option =
+        if s.Length < 8 || s.[2] <> ':' || s.[5] <> ':' then
+            None
+        else
+            match
+                tryParseUInt64 true (s.Substring(0, 2)),
+                tryParseUInt64 true (s.Substring(3, 2)),
+                tryParseUInt64 true (s.Substring(6, 2))
+            with
+            | Some hh, Some mm, Some ss when hh < 24UL && mm < 60UL && ss < 60UL ->
+                let frac =
+                    if s.Length = 8 then Some 0UL
+                    elif s.[8] = '.' then tryParseFraction (s.Substring 9)
+                    else None
+
+                frac
+                |> Option.map (fun f -> (hh * 3600UL + mm * 60UL + ss) * ticksPerSecond + f)
+            | _ -> None
+
+    let private tryParseDuration (s: string) : CborItem option =
+        if s.Length < 2 || not (s.EndsWith "s") then
+            None
+        else
+            let negative = s.[0] = '-'
+
+            let body =
+                s.Substring((if negative then 1 else 0), s.Length - (if negative then 2 else 1))
+
+            let parsed =
+                match body.IndexOf '.' with
+                | -1 -> tryParseUInt64 false body |> Option.map (fun whole -> whole, 0UL)
+                | dot ->
+                    match tryParseUInt64 false (body.Substring(0, dot)), tryParseFraction (body.Substring(dot + 1)) with
+                    | Some whole, Some frac -> Some(whole, frac)
+                    | _ -> None
+
+            match parsed with
+            | Some(whole, frac) ->
+                let maxMag = if negative then int64MinMag else int64Max
+
+                if whole <= maxMag / ticksPerSecond && whole * ticksPerSecond <= maxMag - frac then
+                    let mag = whole * ticksPerSecond + frac
+
+                    if negative && mag = 0UL then
+                        None
+                    else
+                        Some(ofSigned negative mag)
+                else
+                    None
+            | None -> None
 
     let private unraised (t: IdlType) (j: JVal) : Result<'a, string> =
         Error $"a wire value of kind {JVal.kindName j} is not the canonical value of the type {t}"
@@ -603,24 +749,22 @@ module internal BinaryImage =
         | TFloat, JStr "Infinity" -> Ok(CborItem.Float Double.PositiveInfinity)
         | TFloat, JStr "-Infinity" -> Ok(CborItem.Float Double.NegativeInfinity)
         | TBool, JBool b -> Ok(CborItem.Bool b)
-        | TInt64, JStr s when s.StartsWith "-" -> Ok(ofSigned true (uint64 (s.Substring 1)))
-        | TInt64, JStr s -> Ok(CborItem.Unsigned(uint64 s))
-        | TBytes, JStr s -> Ok(CborItem.Bytes(Convert.FromBase64String s))
-        | TTimeOfDay, JStr s when s.Length >= 8 ->
-            let seconds =
-                uint64 (s.Substring(0, 2)) * 3600UL
-                + uint64 (s.Substring(3, 2)) * 60UL
-                + uint64 (s.Substring(6, 2))
-
-            let _, digits = split (s.Substring 6)
-            Ok(CborItem.Unsigned(ticksOf (string seconds) digits))
-        | TDuration, JStr s when s.EndsWith "s" ->
-            let negative = s.StartsWith "-"
-
-            let whole, digits =
-                split (s.Substring((if negative then 1 else 0), s.Length - (if negative then 2 else 1)))
-
-            Ok(ofSigned negative (ticksOf whole digits))
+        | TInt64, JStr s ->
+            match tryParseInt64 s with
+            | Some item -> Ok item
+            | None -> Error $"'{s}' is not a canonical 64-bit integer"
+        | TBytes, JStr s ->
+            match tryDecodeBase64 s with
+            | Some bytes -> Ok(CborItem.Bytes bytes)
+            | None -> Error $"'{s}' is not canonical RFC 4648 base64"
+        | TTimeOfDay, JStr s ->
+            match tryParseTimeOfDay s with
+            | Some ticks -> Ok(CborItem.Unsigned ticks)
+            | None -> Error $"'{s}' is not a canonical time of day"
+        | TDuration, JStr s ->
+            match tryParseDuration s with
+            | Some item -> Ok item
+            | None -> Error $"'{s}' is not a canonical duration"
         | TRecord(name, _), JObj fields ->
             match idl.Records |> List.tryFind (fun r -> r.Name = name) with
             | Some r -> itemsOf idl r.Fields fields |> Result.map CborItem.Map

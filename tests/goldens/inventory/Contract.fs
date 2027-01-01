@@ -3,8 +3,8 @@
 // The document, each method's binding, the client's calls, their binary codecs, the server's entries and the capability registrations.
 namespace Sample.Stock
 
-open Fuaran.Core
-open Fuaran.RPC
+open global.Fuaran.Core
+open global.Fuaran.RPC
 
 /// The contract document this code is generated from.
 [<RequireQualifiedAccess>]

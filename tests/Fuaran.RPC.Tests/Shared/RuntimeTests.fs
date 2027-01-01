@@ -391,6 +391,219 @@ let cases: Case list = [
         equal expect "frames delivered" [ Frame.Item payload; Frame.End ] (List.ofSeq delivered)
 
         expect (sprintf "512 KB frame in 512-byte chunks took %d ms (expected < 1500 ms)" elapsed) (elapsed < 1500L)
+
+    case "Reply.toBinary returns Error and never throws on mismatched or malformed wire values"
+    <| fun expect ->
+        let contractText =
+            """{
+  "version": 1,
+  "contracts": [
+    {
+      "name": "Probe",
+      "methods": [
+        { "id": "tStr", "arguments": [], "result": { "$type": "str" }, "effect": { "determinism": "deterministic", "host": "pure" }, "authority": ["a"], "serves": [1] },
+        { "id": "tEnum", "arguments": [], "result": { "$type": "enum", "name": "Kind" }, "effect": { "determinism": "deterministic", "host": "pure" }, "authority": ["a"], "serves": [1] },
+        { "id": "tDecimal", "arguments": [], "result": { "$type": "decimal" }, "effect": { "determinism": "deterministic", "host": "pure" }, "authority": ["a"], "serves": [1] },
+        { "id": "tInt", "arguments": [], "result": { "$type": "int" }, "effect": { "determinism": "deterministic", "host": "pure" }, "authority": ["a"], "serves": [1] },
+        { "id": "tFloat", "arguments": [], "result": { "$type": "float" }, "effect": { "determinism": "deterministic", "host": "pure" }, "authority": ["a"], "serves": [1] },
+        { "id": "tBool", "arguments": [], "result": { "$type": "bool" }, "effect": { "determinism": "deterministic", "host": "pure" }, "authority": ["a"], "serves": [1] },
+        { "id": "tInt64", "arguments": [], "result": { "$type": "int64" }, "effect": { "determinism": "deterministic", "host": "pure" }, "authority": ["a"], "serves": [1] },
+        { "id": "tBytes", "arguments": [], "result": { "$type": "bytes" }, "effect": { "determinism": "deterministic", "host": "pure" }, "authority": ["a"], "serves": [1] },
+        { "id": "tTime", "arguments": [], "result": { "$type": "timeOfDay" }, "effect": { "determinism": "deterministic", "host": "pure" }, "authority": ["a"], "serves": [1] },
+        { "id": "tDur", "arguments": [], "result": { "$type": "duration" }, "effect": { "determinism": "deterministic", "host": "pure" }, "authority": ["a"], "serves": [1] },
+        { "id": "tRec", "arguments": [], "result": { "$type": "record", "name": "Item" }, "effect": { "determinism": "deterministic", "host": "pure" }, "authority": ["a"], "serves": [1] },
+        { "id": "tUnion", "arguments": [], "result": { "$type": "union", "name": "Choice", "args": [] }, "effect": { "determinism": "deterministic", "host": "pure" }, "authority": ["a"], "serves": [1] },
+        { "id": "tList", "arguments": [], "result": { "$type": "list", "of": { "$type": "int" } }, "effect": { "determinism": "deterministic", "host": "pure" }, "authority": ["a"], "serves": [1] },
+        { "id": "tSet", "arguments": [], "result": { "$type": "set", "of": { "$type": "str" } }, "effect": { "determinism": "deterministic", "host": "pure" }, "authority": ["a"], "serves": [1] },
+        { "id": "tTuple", "arguments": [], "result": { "$type": "tuple", "of": [{ "$type": "int" }, { "$type": "str" }] }, "effect": { "determinism": "deterministic", "host": "pure" }, "authority": ["a"], "serves": [1] },
+        { "id": "tMap", "arguments": [], "result": { "$type": "map", "values": { "$type": "int" } }, "effect": { "determinism": "deterministic", "host": "pure" }, "authority": ["a"], "serves": [1] },
+        { "id": "tKMap", "arguments": [], "result": { "$type": "keyedMap", "keys": { "$type": "int" }, "values": { "$type": "str" } }, "effect": { "determinism": "deterministic", "host": "pure" }, "authority": ["a"], "serves": [1] }
+      ]
+    }
+  ],
+  "enums": [{ "name": "Kind", "cases": ["One", "Two"] }],
+  "records": [{ "name": "Item", "fields": [{ "name": "name", "type": { "$type": "str" }, "optionality": { "$type": "required" } }] }],
+  "unions": [{ "name": "Choice", "params": [], "cases": [{ "tag": "A", "fields": [{ "name": "n", "type": { "$type": "int" }, "optionality": { "$type": "required" } }] }, { "tag": "B", "fields": [] }] }],
+  "kinds": [],
+  "nodeFields": [],
+  "defaults": [],
+  "harden": { "gatedKind": "", "placeholderField": "", "placeholderKind": "", "textLiteralCase": "", "textLiteralField": "", "transparentUnions": [], "valueLiteralCase": "", "valueLiteralField": "" }
+}"""
+
+        let doc =
+            match ContractDocument.read contractText with
+            | Ok d -> d
+            | Error e -> failwith (sprintf "probe contract failed: %A" e)
+
+        let methodOf id =
+            match ContractDocument.tryMethod doc "Probe" id with
+            | Some d -> d
+            | None -> failwith $"missing method {id}"
+
+        let expectError (label: string) (id: string) (j: JVal) =
+            try
+                match Reply.toBinary (methodOf id) j with
+                | Error _ -> ()
+                | Ok bytes -> expect $"{label}: expected Error, got {bytes.Length} bytes" false
+            with ex ->
+                expect $"{label}: threw {ex.GetType().Name}: {ex.Message}" false
+
+        let expectOk (label: string) (id: string) (j: JVal) =
+            try
+                match Reply.toBinary (methodOf id) j with
+                | Ok _ -> ()
+                | Error reason -> expect $"{label}: expected Ok, got Error '{reason}'" false
+            with ex ->
+                expect $"{label}: threw {ex.GetType().Name}: {ex.Message}" false
+
+        // Primitive & composite shape mismatches
+        expectError "TStr given int" "tStr" (JInt 1)
+        expectError "TEnum given bool" "tEnum" (JBool true)
+        expectError "TDecimal given int" "tDecimal" (JInt 1)
+        expectError "TInt given str" "tInt" (JStr "1")
+        expectError "TFloat given bad str" "tFloat" (JStr "nope")
+        expectError "TBool given int" "tBool" (JInt 0)
+        expectError "TInt64 given int" "tInt64" (JInt 1)
+        expectError "TBytes given arr" "tBytes" (JArr [])
+        expectError "TTimeOfDay given int" "tTime" (JInt 1)
+        expectError "TDuration given int" "tDur" (JInt 1)
+        expectError "TRecord given arr" "tRec" (JArr [])
+        expectError "TRecord undeclared field" "tRec" (JObj [ "other", JStr "x" ])
+        expectError "TUnion given str" "tUnion" (JStr "B")
+        expectError "TUnion missing tag" "tUnion" (JObj [])
+        expectError "TUnion non-string tag" "tUnion" (JObj [ "$type", JInt 1 ])
+        expectError "TUnion unknown case" "tUnion" (JObj [ "$type", JStr "Z" ])
+        expectError "TList given obj" "tList" (JObj [])
+        expectError "TSet given str" "tSet" (JStr "a")
+        expectError "TTuple wrong arity" "tTuple" (JArr [ JInt 1 ])
+        expectError "TMap given arr" "tMap" (JArr [])
+        expectError "TKeyedMap given obj" "tKMap" (JObj [])
+        expectError "TKeyedMap bad pair" "tKMap" (JArr [ JArr [ JStr "a" ] ])
+
+        // Malformed TInt64 tokens
+        for bad in
+            [
+                ""
+                "-"
+                "-0"
+                "01"
+                "-01"
+                "+1"
+                "abc"
+                "9223372036854775808"
+                "-9223372036854775809"
+                "999999999999999999999"
+            ] do
+            expectError $"TInt64 '{bad}'" "tInt64" (JStr bad)
+
+        // Malformed TBytes tokens
+        for bad in [ "not-base64!"; "AA"; "A==="; "AB=="; "A=B="; "AQ\nID" ] do
+            expectError $"TBytes '{bad}'" "tBytes" (JStr bad)
+
+        // Malformed TTimeOfDay tokens
+        for bad in
+            [
+                ""
+                "12:34"
+                "ab:cd:ef"
+                "12-34-56"
+                "24:00:00"
+                "12:60:00"
+                "12:34:60"
+                "12:34:56."
+                "12:34:56.0"
+                "12:34:56.10"
+                "12:34:56.12345678"
+                "12:34:56.12345678901234567890"
+                "12:34:56.abc"
+            ] do
+            expectError $"TTimeOfDay '{bad}'" "tTime" (JStr bad)
+
+        // Malformed TDuration tokens
+        for bad in
+            [
+                ""
+                "s"
+                "-s"
+                "-0s"
+                "01s"
+                "-01s"
+                "+1s"
+                "abcs"
+                "1.s"
+                "1.0s"
+                "1.10s"
+                "1.12345678s"
+                "922337203685.4775808s"
+                "-922337203685.4775809s"
+                "99999999999999999999s"
+            ] do
+            expectError $"TDuration '{bad}'" "tDur" (JStr bad)
+
+        // Valid boundary values still encode cleanly
+        for good in [ "0"; "9223372036854775807"; "-9223372036854775808" ] do
+            expectOk $"TInt64 '{good}'" "tInt64" (JStr good)
+
+        for good in [ ""; "AQ=="; "AQI="; "AQID" ] do
+            expectOk $"TBytes '{good}'" "tBytes" (JStr good)
+
+        for good in [ "00:00:00"; "23:59:59"; "23:59:59.9999999" ] do
+            expectOk $"TTimeOfDay '{good}'" "tTime" (JStr good)
+
+        for good in [ "0s"; "1.5s"; "-1.5s"; "922337203685.4775807s"; "-922337203685.4775808s" ] do
+            expectOk $"TDuration '{good}'" "tDur" (JStr good)
+
+    case "Negotiation.admits honours RFC 9110 specificity for q=0 exclusions and quoted parameters"
+    <| fun expect ->
+        equal
+            expect
+            "q=0 excludes exact type over */*"
+            false
+            (Negotiation.admits "application/cbor" [ "application/cbor;q=0, */*;q=0.8" ])
+
+        equal
+            expect
+            "*/* still admits other types"
+            true
+            (Negotiation.admits "application/json" [ "application/cbor;q=0, */*;q=0.8" ])
+
+        equal
+            expect
+            "type/* q=0 excludes over */*"
+            false
+            (Negotiation.admits "application/cbor" [ "application/*;q=0, */*;q=0.8" ])
+
+        equal
+            expect
+            "exact q>0 overrides type/* q=0"
+            true
+            (Negotiation.admits "application/cbor" [ "application/*;q=0, application/cbor;q=0.5" ])
+
+        equal
+            expect
+            "quoted comma and semicolon in parameter"
+            true
+            (Negotiation.admits "application/json" [ """application/json; profile="a,b;c"; q=0.8""" ])
+
+        equal
+            expect
+            "quoted q=0 inside parameter does not exclude"
+            true
+            (Negotiation.admits "application/json" [ """application/json; profile="a,b;q=0"; q=0.8""" ])
+
+        equal
+            expect
+            "escaped quote inside parameter"
+            false
+            (Negotiation.admits "application/json" [
+                """application/json; note="escaped \"quote\", still quoted"; q=0"""
+            ])
+
+        equal
+            expect
+            "media type inside quoted parameter is not a range"
+            false
+            (Negotiation.admits "application/json" [ """text/plain; note="x, application/json"; q=1.0""" ])
 ]
 
 /// The cases that read the fixture contract: the descriptor a host reads at run time, and the codecs' refusals of

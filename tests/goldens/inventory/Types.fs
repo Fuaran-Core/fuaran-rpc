@@ -3,7 +3,7 @@
 // The types of the document's vocabulary, and a record per method for its arguments and for its result.
 module Sample.Stock.Types
 
-open Fuaran.Core
+open global.Fuaran.Core
 
 [<RequireQualifiedAccess>]
 type Status =

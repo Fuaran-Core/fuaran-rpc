@@ -3,7 +3,7 @@
 // Each contract's methods as effects of a Fuaran.MVU application: the call, reply, query, stream and job types, the kinds, and the lines an interpreter writes.
 namespace Sample.Stock
 
-open Fuaran.RPC
+open global.Fuaran.RPC
 
 /// A call of the contract `Inventory` as an effect value: one case per method of shape `call`. An application
 /// holds it in one case of its own effect type; building it sends nothing.
@@ -69,7 +69,7 @@ type InventoryStream =
 [<RequireQualifiedAccess>]
 type InventoryStreamEvent =
     /// What `Inventory.watch` hands over.
-    | Watch of Fuaran.RPC.MVU.StreamEvent<Types.StockLine>
+    | Watch of global.Fuaran.RPC.MVU.StreamEvent<Types.StockLine>
 
 /// The start of a job of the contract `Inventory` as an effect value: one case per method of shape `job`.
 [<RequireQualifiedAccess>]
@@ -96,7 +96,7 @@ type InventoryWatch =
 [<RequireQualifiedAccess>]
 type InventoryJobEvent =
     /// What a watch of `Inventory.export` hands over.
-    | Export of Fuaran.RPC.MVU.StreamEvent<Job<byte[]>>
+    | Export of global.Fuaran.RPC.MVU.StreamEvent<Job<byte[]>>
 
 /// The contract `Inventory` in a `Fuaran.MVU` interpreter: the kinds to register, and the lines an interpreter
 /// writes.
@@ -125,81 +125,81 @@ module InventoryEffects =
     /// The kinds an interpreter registers: one per call, one per query, one per stream, and two per job, its
     /// start and its watch. `answers` is the application's word for this service, which a method's `author` can
     /// lower to a party's untrusted content and never raises.
-    let kinds (answers: Fuaran.MVU.Trust) : Fuaran.MVU.EffectKind list = [
-        Fuaran.RPC.MVU.MethodKind.call answers Inventory.Methods.count.Method
-        Fuaran.RPC.MVU.MethodKind.call answers Inventory.Methods.find.Method
-        Fuaran.RPC.MVU.MethodKind.call answers Inventory.Methods.get.Method
-        Fuaran.RPC.MVU.MethodKind.call answers Inventory.Methods.put.Method
-        Fuaran.RPC.MVU.MethodKind.call answers Inventory.Methods.reserve.Method
-        Fuaran.RPC.MVU.MethodKind.query answers Inventory.Methods.get.Method
-        Fuaran.RPC.MVU.MethodKind.stream answers Inventory.Methods.watch.Method
-        Fuaran.RPC.MVU.MethodKind.job answers Inventory.Methods.export.Method
-        Fuaran.RPC.MVU.MethodKind.watch answers Inventory.Methods.export.Method
+    let kinds (answers: global.Fuaran.MVU.Trust) : global.Fuaran.MVU.EffectKind list = [
+        global.Fuaran.RPC.MVU.MethodKind.call answers Inventory.Methods.count.Method
+        global.Fuaran.RPC.MVU.MethodKind.call answers Inventory.Methods.find.Method
+        global.Fuaran.RPC.MVU.MethodKind.call answers Inventory.Methods.get.Method
+        global.Fuaran.RPC.MVU.MethodKind.call answers Inventory.Methods.put.Method
+        global.Fuaran.RPC.MVU.MethodKind.call answers Inventory.Methods.reserve.Method
+        global.Fuaran.RPC.MVU.MethodKind.query answers Inventory.Methods.get.Method
+        global.Fuaran.RPC.MVU.MethodKind.stream answers Inventory.Methods.watch.Method
+        global.Fuaran.RPC.MVU.MethodKind.job answers Inventory.Methods.export.Method
+        global.Fuaran.RPC.MVU.MethodKind.watch answers Inventory.Methods.export.Method
     ]
 
     /// The interpreter's line for the contract's calls: the call as a handled effect, its one reply as the
     /// application's message `toMsg` makes of it. The performer carries the transport.
     let perform
-        (performer: Fuaran.RPC.MVU.Performer)
+        (performer: global.Fuaran.RPC.MVU.Performer)
         (toMsg: InventoryReply -> 'msg)
         (call: InventoryCall)
-        : Fuaran.MVU.Handled<'msg> =
+        : global.Fuaran.MVU.Handled<'msg> =
         match call with
         | InventoryCall.Count ->
-            Fuaran.RPC.MVU.Performer.call performer (Inventory.Calls.count ()) InventoryReply.Count replyKind toMsg
+            global.Fuaran.RPC.MVU.Performer.call performer (Inventory.Calls.count ()) InventoryReply.Count replyKind toMsg
         | InventoryCall.Find arguments ->
-            Fuaran.RPC.MVU.Performer.call performer (Inventory.Calls.find arguments) InventoryReply.Find replyKind toMsg
+            global.Fuaran.RPC.MVU.Performer.call performer (Inventory.Calls.find arguments) InventoryReply.Find replyKind toMsg
         | InventoryCall.Get arguments ->
-            Fuaran.RPC.MVU.Performer.call performer (Inventory.Calls.get arguments) InventoryReply.Get replyKind toMsg
+            global.Fuaran.RPC.MVU.Performer.call performer (Inventory.Calls.get arguments) InventoryReply.Get replyKind toMsg
         | InventoryCall.Put arguments ->
-            Fuaran.RPC.MVU.Performer.call performer (Inventory.Calls.put arguments) InventoryReply.Put replyKind toMsg
+            global.Fuaran.RPC.MVU.Performer.call performer (Inventory.Calls.put arguments) InventoryReply.Put replyKind toMsg
         | InventoryCall.Reserve arguments ->
-            Fuaran.RPC.MVU.Performer.call performer (Inventory.Calls.reserve arguments) InventoryReply.Reserve replyKind toMsg
+            global.Fuaran.RPC.MVU.Performer.call performer (Inventory.Calls.reserve arguments) InventoryReply.Reserve replyKind toMsg
 
     /// The interpreter's line for the contract's queries: the resource a query starts, its replies as the
     /// application's message `toMsg` makes of them.
     let start
-        (performer: Fuaran.RPC.MVU.Performer)
+        (performer: global.Fuaran.RPC.MVU.Performer)
         (toMsg: InventoryReply -> 'msg)
         (query: InventoryQuery)
-        : Fuaran.MVU.Started<'msg> =
+        : global.Fuaran.MVU.Started<'msg> =
         let rec run (refresh: bool) (current: InventoryQuery) =
             match current with
             | InventoryQuery.Refresh inner -> run true inner
             | InventoryQuery.Get arguments ->
                 if refresh then
-                    Fuaran.RPC.MVU.Performer.refreshQuery performer (Inventory.Calls.get arguments) InventoryReply.Get replyKind toMsg
+                    global.Fuaran.RPC.MVU.Performer.refreshQuery performer (Inventory.Calls.get arguments) InventoryReply.Get replyKind toMsg
                 else
-                    Fuaran.RPC.MVU.Performer.query performer (Inventory.Calls.get arguments) InventoryReply.Get replyKind toMsg
+                    global.Fuaran.RPC.MVU.Performer.query performer (Inventory.Calls.get arguments) InventoryReply.Get replyKind toMsg
 
         run false query
 
     /// The interpreter's line for the contract's streams: the resource a stream starts.
     let stream
-        (performer: Fuaran.RPC.MVU.Performer)
+        (performer: global.Fuaran.RPC.MVU.Performer)
         (toMsg: InventoryStreamEvent -> 'msg)
         (stream: InventoryStream)
-        : Fuaran.MVU.Started<'msg> =
+        : global.Fuaran.MVU.Started<'msg> =
         match stream with
         | InventoryStream.Watch arguments ->
-            Fuaran.RPC.MVU.Performer.stream performer (Inventory.Calls.watch arguments) (InventoryStreamEvent.Watch >> toMsg)
+            global.Fuaran.RPC.MVU.Performer.stream performer (Inventory.Calls.watch arguments) (InventoryStreamEvent.Watch >> toMsg)
 
     /// The interpreter's line for the start of the contract's jobs: the start as a handled effect.
     let startJob
-        (performer: Fuaran.RPC.MVU.Performer)
+        (performer: global.Fuaran.RPC.MVU.Performer)
         (toMsg: InventoryStarted -> 'msg)
         (job: InventoryJob)
-        : Fuaran.MVU.Handled<'msg> =
+        : global.Fuaran.MVU.Handled<'msg> =
         match job with
         | InventoryJob.Export ->
-            Fuaran.RPC.MVU.Performer.startJob performer (Inventory.Calls.export ()) (InventoryStarted.Export >> toMsg)
+            global.Fuaran.RPC.MVU.Performer.startJob performer (Inventory.Calls.export ()) (InventoryStarted.Export >> toMsg)
 
     /// The interpreter's line for the watches of the contract's jobs: the resource a watch starts.
     let watch
-        (performer: Fuaran.RPC.MVU.Performer)
+        (performer: global.Fuaran.RPC.MVU.Performer)
         (toMsg: InventoryJobEvent -> 'msg)
         (watch: InventoryWatch)
-        : Fuaran.MVU.Started<'msg> =
+        : global.Fuaran.MVU.Started<'msg> =
         match watch with
         | InventoryWatch.Export handle ->
-            Fuaran.RPC.MVU.Performer.watch performer Inventory.Methods.export.Method (fun body -> MethodBinding.readResult Inventory.Methods.export body |> Result.mapError (fun refusal -> CallError.Decode(DecodeSubject.Reply, [ refusal ]))) handle (InventoryJobEvent.Export >> toMsg)
+            global.Fuaran.RPC.MVU.Performer.watch performer Inventory.Methods.export.Method (fun body -> MethodBinding.readResult Inventory.Methods.export body |> global.Microsoft.FSharp.Core.Result.mapError (fun refusal -> CallError.Decode(DecodeSubject.Reply, [ refusal ]))) handle (InventoryJobEvent.Export >> toMsg)
