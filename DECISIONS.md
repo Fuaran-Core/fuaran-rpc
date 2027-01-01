@@ -1561,3 +1561,43 @@ that no constructor or default fills silently:
   rejected — `0` is not a valid schema version (section 7.1), `Arguments = []` is indistinguishable from a zero-argument
   call and crashes hosts that serialise `admission.Arguments` against a job method declaring required arguments, and
   it fails to exclude idempotency-key replay lookups from watches by type.
+
+## D68 — `JobStore` bounds finished jobs by hold duration and maximum count on an injected clock; D39 and D60 amended (2027-01-01, fuaran-core#966)
+
+**Decided.** `JobStore<'Principal>` (`src/Fuaran.RPC.Server/Server.fs`) now bounds the finished (`Job.isTerminal`)
+jobs it holds by both a hold duration and a maximum finished-job count on an injected `clock: unit -> TimeSpan`, so a
+server that starts jobs indefinitely without calling `Forget` stays bounded in memory:
+
+1. **Additive constructor and defaults (`JobStore` module).** `JobStore<'Principal>` gains a 5-argument primary
+   constructor `(mint: unit -> string, schedule: (unit -> unit) -> unit, clock: unit -> TimeSpan, holdDuration: TimeSpan, maxFinished: int)`
+   (clamping negative `holdDuration` to `TimeSpan.Zero` and negative `maxFinished` to `0`) and a companion
+   `JobStore` module with `DefaultFinishedHold = TimeSpan.FromMinutes 15.0` and `DefaultMaxFinished = 1024`. The
+   existing 2-argument constructor `(mint, schedule)` remains source- and binary-compatible and delegates to the
+   5-argument constructor using an elapsed `DateTime.UtcNow` clock from construction and those defaults, so even hosts
+   constructing `JobStore(mint, schedule)` never grow without bound.
+
+2. **Eviction policy and non-terminal preservation.** Only jobs that have reached a terminal state (`Succeeded` or
+   `Failed`, whether via the scheduled workflow or via `JobStore.Complete`) enter the store's finished-order list,
+   stamped with `clock ()` at the moment they finish. Queued and running jobs are never placed in that list and are
+   never evicted by either bound. On `Start`, terminal completion, `Find`, and `$watch` lookup (`Held`), the store
+   evicts from the oldest finished job while `now - finishedAt >= holdDuration` or `finishedCount > maxFinished`.
+   Calling `JobStore.Forget` on a finished job unlinks it in O(1) so forgotten jobs neither leave tombstones nor count
+   against `maxFinished`.
+
+3. **Resource release and lock discipline.** Each evicted `HeldJob` is removed from the handle dictionary and the
+   finished list under `JobStore`'s lock, and `held.Forget()` is invoked strictly outside the lock (preserving D60's
+   non-nesting lock discipline). A `$watch` on an evicted handle sees `None` from `Held` and answers `404`
+   `Rejected(Category.NotFound, ...)` without calling `ServerHost.Admit`, identical to an unknown handle. A `$watch`
+   already parked on a running job when that job finishes still receives the terminal state and `Frame.End` even if
+   `maxFinished = 0` or `holdDuration = TimeSpan.Zero` evicts the handle immediately after the terminal transition.
+   `clock` runs under `JobStore`'s lock beside `mint` so finish timestamps remain monotonic with finish-list order
+   across concurrent threads.
+
+**Considered.**
+- Replacing the 2-argument constructor outright (breaking): rejected — keeping the 2-argument constructor with bounded
+  defaults (`15 minutes`, `1024` finished jobs) satisfies the bounded-memory requirement for every caller while
+  remaining additive on the public API.
+- Background timer thread for eviction: rejected — `Fuaran.RPC.Server` is Fable-clean (`FSharp.Core` and `Fuaran.RPC`
+  only), must not own background threads or unmanaged timers, and deterministic lazy eviction on `Start`, finish,
+  `Find`, and `Held` bounds both memory and lookup visibility with zero timer overhead and exact virtual-clock
+  testability on .NET and Fable/Node.

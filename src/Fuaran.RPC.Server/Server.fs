@@ -311,18 +311,21 @@ type internal HeldJob<'Principal>(owner: 'Principal, d: MethodDescriptor, handle
         { Handle = handle; State = current }
 
     /// Move the job to a new state, unless it has reached a terminal one, and wake whoever waits outside the lock.
-    member _.Move(next: JobState<string option>) : unit =
-        let woken =
+    /// Answers `true` when this call moved the job into a terminal state.
+    member _.Move(next: JobState<string option>) : bool =
+        let becameTerminal, woken =
             lock sync (fun () ->
                 if Job.isTerminal state || next = state then
-                    [||]
+                    false, [||]
                 else
                     version <- version + 1
                     state <- next
-                    drainWaiters ())
+                    Job.isTerminal next, drainWaiters ())
 
         for wake in woken do
             wake ()
+
+        becameTerminal
 
     /// Report how much of a running job is done, from 0 to 1, and wake whoever waits outside the lock.
     member _.Progress(progress: float) : unit =
@@ -447,16 +450,135 @@ type internal HeldJob<'Principal>(owner: 'Principal, d: MethodDescriptor, handle
                             onCancel ())
     }
 
+[<Sealed>]
+type private FinishedNode<'Principal>(handle: string, held: HeldJob<'Principal>, finishedAt: TimeSpan) =
+    member _.Handle = handle
+    member _.Held = held
+    member _.FinishedAt = finishedAt
+    member val Prev: FinishedNode<'Principal> option = None with get, set
+    member val Next: FinishedNode<'Principal> option = None with get, set
+
+/// Defaults for `JobStore`.
+[<RequireQualifiedAccess>]
+module JobStore =
+
+    /// How long a finished job is held by default when constructed without explicit retention bounds (15 minutes).
+    let DefaultFinishedHold: TimeSpan = TimeSpan.FromMinutes 15.0
+
+    /// The maximum number of finished jobs held by default when constructed without explicit retention bounds.
+    [<Literal>]
+    let DefaultMaxFinished: int = 1024
+
 /// The jobs a server holds (specification section 13), by handle, each for the caller that started it. `mint` is the
 /// host's source of handles: each must be a handle (section 13.2) that cannot be guessed from the others, which one
 /// holding 128 bits drawn at random meets. `schedule` is handed a queued job's beginning and calls it when the host
-/// lets the job begin: `fun begin -> begin ()` begins each job at once. How long a job is held after it ends is the
-/// host's: `Forget` lets one go. Safe to call from any number of threads: `mint` runs under the store's lock, and
-/// `schedule`, the job's work and woken watch continuations run outside it.
+/// lets the job begin: `fun begin -> begin ()` begins each job at once. Finished jobs are held on `clock` for up to
+/// `holdDuration` and at most `maxFinished` finished jobs at once; past either bound the oldest finished jobs are let
+/// go, while queued and running jobs are never let go. `Forget` lets any job go immediately. Safe to call from any
+/// number of threads: `mint` and `clock` run under the store's lock, and `schedule`, the job's work and woken watch
+/// continuations run outside it.
 [<Sealed>]
-type JobStore<'Principal when 'Principal: equality>(mint: unit -> string, schedule: (unit -> unit) -> unit) =
+type JobStore<'Principal when 'Principal: equality>
+    (
+        mint: unit -> string,
+        schedule: (unit -> unit) -> unit,
+        clock: unit -> TimeSpan,
+        holdDuration: TimeSpan,
+        maxFinished: int
+    ) =
+    let holdDuration =
+        if holdDuration < TimeSpan.Zero then
+            TimeSpan.Zero
+        else
+            holdDuration
+
+    let maxFinished = if maxFinished < 0 then 0 else maxFinished
     let sync = obj ()
     let jobs = Dictionary<string, HeldJob<'Principal>>()
+    let finishedByHandle = Dictionary<string, FinishedNode<'Principal>>()
+    let mutable finishedHead: FinishedNode<'Principal> option = None
+    let mutable finishedTail: FinishedNode<'Principal> option = None
+    let mutable finishedCount = 0
+
+    let unlinkFinished (node: FinishedNode<'Principal>) : unit =
+        match node.Prev with
+        | Some prev -> prev.Next <- node.Next
+        | None -> finishedHead <- node.Next
+
+        match node.Next with
+        | Some next -> next.Prev <- node.Prev
+        | None -> finishedTail <- node.Prev
+
+        node.Prev <- None
+        node.Next <- None
+        finishedByHandle.Remove node.Handle |> ignore
+        finishedCount <- finishedCount - 1
+
+    let enqueueFinished (handle: string) (held: HeldJob<'Principal>) (finishedAt: TimeSpan) : unit =
+        let node = FinishedNode<'Principal>(handle, held, finishedAt)
+        node.Prev <- finishedTail
+
+        match finishedTail with
+        | Some tail -> tail.Next <- Some node
+        | None -> finishedHead <- Some node
+
+        finishedTail <- Some node
+        finishedByHandle.[handle] <- node
+        finishedCount <- finishedCount + 1
+
+    let evictLocked (now: TimeSpan) : HeldJob<'Principal> list =
+        let mutable evicted = []
+        let mutable keepGoing = true
+
+        while keepGoing do
+            match finishedHead with
+            | Some oldest when now - oldest.FinishedAt >= holdDuration || finishedCount > maxFinished ->
+                unlinkFinished oldest
+                jobs.Remove oldest.Handle |> ignore
+                evicted <- oldest.Held :: evicted
+            | _ -> keepGoing <- false
+
+        evicted
+
+    let releaseAll (evicted: HeldJob<'Principal> list) : unit =
+        for held in evicted do
+            held.Forget()
+
+    let finishJob (held: HeldJob<'Principal>) (outcome: Result<string option, CallError>) : unit =
+        let terminal =
+            match outcome with
+            | Ok result -> JobState.Succeeded result
+            | Error e -> JobState.Failed e
+
+        if held.Move terminal then
+            let evicted =
+                lock sync (fun () ->
+                    let now = clock ()
+
+                    match jobs.TryGetValue held.Handle with
+                    | true, current when
+                        obj.ReferenceEquals(current, held)
+                        && not (finishedByHandle.ContainsKey held.Handle)
+                        ->
+                        enqueueFinished held.Handle held now
+                    | _ -> ()
+
+                    evictLocked now)
+
+            releaseAll evicted
+
+    /// A job store using an elapsed clock from construction, holding finished jobs for up to
+    /// `JobStore.DefaultFinishedHold` (15 minutes) and at most `JobStore.DefaultMaxFinished` (1024) finished jobs.
+    new(mint: unit -> string, schedule: (unit -> unit) -> unit) =
+        let started = DateTime.UtcNow
+
+        JobStore<'Principal>(
+            mint,
+            schedule,
+            (fun () -> DateTime.UtcNow - started),
+            JobStore.DefaultFinishedHold,
+            JobStore.DefaultMaxFinished
+        )
 
     /// Start a job for `owner`: hold it under a new handle, queued; when `schedule` begins it, move it to `running`
     /// and run `work` with a reporter of that job's progress from 0 to 1, then move it to its end. Answers the job as
@@ -464,18 +586,21 @@ type JobStore<'Principal when 'Principal: equality>(mint: unit -> string, schedu
     member _.Start
         (owner: 'Principal, d: MethodDescriptor, work: (float -> unit) -> Async<Result<string option, CallError>>)
         : Result<Job<string option>, string> =
-        let created =
+        let evicted, created =
             lock sync (fun () ->
+                let evicted = evictLocked (clock ())
                 let handle = mint ()
 
                 if not (Job.isHandle handle) then
-                    Error $"the host minted '{handle}', which is not a handle"
+                    evicted, Error $"the host minted '{handle}', which is not a handle"
                 elif jobs.ContainsKey handle then
-                    Error "the host minted a handle it already holds"
+                    evicted, Error "the host minted a handle it already holds"
                 else
                     let held = HeldJob<'Principal>(owner, d, handle)
                     jobs.[handle] <- held
-                    Ok held)
+                    evicted, Ok held)
+
+        releaseAll evicted
 
         match created with
         | Error reason -> Error reason
@@ -483,7 +608,7 @@ type JobStore<'Principal when 'Principal: equality>(mint: unit -> string, schedu
             schedule (fun () ->
                 Async.StartImmediate(
                     async {
-                        held.Move(JobState.Running None)
+                        held.Move(JobState.Running None) |> ignore
 
                         let! outcome = async {
                             try
@@ -492,11 +617,7 @@ type JobStore<'Principal when 'Principal: equality>(mint: unit -> string, schedu
                                 return Error(CallError.Rejected(Category.System, "the host failed"))
                         }
 
-                        held.Move(
-                            match outcome with
-                            | Ok result -> JobState.Succeeded result
-                            | Error e -> JobState.Failed e
-                        )
+                        finishJob held outcome
                     }
                 ))
 
@@ -524,29 +645,34 @@ type JobStore<'Principal when 'Principal: equality>(mint: unit -> string, schedu
                 | _ -> None)
 
         match found with
-        | Some held ->
-            held.Move(
-                match outcome with
-                | Ok result -> JobState.Succeeded result
-                | Error e -> JobState.Failed e
-            )
+        | Some held -> finishJob held outcome
         | None -> ()
 
     /// The job held under a handle, for its owner; `None` for a handle the store does not hold and for another
     /// caller's, which are not told apart (section 13.2).
     member _.Find(owner: 'Principal, handle: string) : Job<string option> option =
-        let found =
+        let evicted, found =
             lock sync (fun () ->
-                match jobs.TryGetValue handle with
-                | true, held when held.Owner = owner -> Some held
-                | _ -> None)
+                let evicted = evictLocked (clock ())
 
+                let found =
+                    match jobs.TryGetValue handle with
+                    | true, held when held.Owner = owner -> Some held
+                    | _ -> None
+
+                evicted, found)
+
+        releaseAll evicted
         found |> Option.map _.Job
 
     /// Let a job go: its handle is then answered `notFound`, and any active watch waiting on it wakes and ends.
     member _.Forget(handle: string) : unit =
         let removed =
             lock sync (fun () ->
+                match finishedByHandle.TryGetValue handle with
+                | true, node -> unlinkFinished node
+                | _ -> ()
+
                 match jobs.TryGetValue handle with
                 | true, held ->
                     jobs.Remove handle |> ignore
@@ -558,10 +684,19 @@ type JobStore<'Principal when 'Principal: equality>(mint: unit -> string, schedu
         | None -> ()
 
     member internal _.Held(owner: 'Principal, handle: string) : HeldJob<'Principal> option =
-        lock sync (fun () ->
-            match jobs.TryGetValue handle with
-            | true, held when held.Owner = owner -> Some held
-            | _ -> None)
+        let evicted, found =
+            lock sync (fun () ->
+                let evicted = evictLocked (clock ())
+
+                let found =
+                    match jobs.TryGetValue handle with
+                    | true, held when held.Owner = owner -> Some held
+                    | _ -> None
+
+                evicted, found)
+
+        releaseAll evicted
+        found
 
 /// The server core.
 [<RequireQualifiedAccess>]

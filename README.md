@@ -192,9 +192,14 @@ read-only (`Pure` and `ReadsHost`) calls concurrently up to `host.BatchConcurren
 unregistered) calls as strict serial barriers, and assembles every call's reply in exact request order as `Server.serve`
 answers each (continuing to serve `alone` methods per specification section 11.8); a stream's frames are written as the
 host's function hands its results over;
-a job is started under a `JobStore` the host supplies with a source of handles and a scheduler, handed a progress
+a job is started under a `JobStore` the host supplies with a source of handles and a scheduler (and optionally an
+injected `clock: unit -> TimeSpan`, finished-job `holdDuration: TimeSpan`, and `maxFinished: int`; the two-argument
+constructor defaults to an elapsed clock, `JobStore.DefaultFinishedHold` = 15 minutes, and
+`JobStore.DefaultMaxFinished` = 1024), handed a progress
 reporter `(float -> unit)` built for that job alone (with `JobStore.Progress` and `JobStore.Complete` for work that runs
-out of process), and answered 202 with its handle, and `$watch` streams its state once admitted. Cancelling a watch's
+out of process), and answered 202 with its handle, and `$watch` streams its state once admitted. Finished jobs past
+either `holdDuration` or `maxFinished` are evicted oldest-first while queued and running jobs are never evicted, and a
+`$watch` on an evicted handle answers `notFound` as an unknown handle does. Cancelling a watch's
 workflow removes its waiter at once while the job runs on, and `JobStore.Forget` drops the handle and wakes any active
 watch (ending a watched non-terminal job with an `error` frame, `notFound`). The store keeps a job's owner, and a watch
 by another principal is answered `rejected`, category `notFound`, as one of a handle the store does not hold, without
@@ -209,8 +214,8 @@ no stream frames handed to the hook); whether to keep keys is the host's to deci
 `Server.register` keep their signatures.
 
 `ServerTable`, `Server.serve`, `Server.serveBinary`, `Server.serveProfiles` and `JobStore` are safe to call from any
-number of threads (and pay no lock cost under single-threaded Fable): `JobStore` runs `mint` under its lock, and runs
-`schedule`, the job's work and woken watch continuations outside every lock. A host's `mint` must therefore not block
+number of threads (and pay no lock cost under single-threaded Fable): `JobStore` runs `mint` and `clock` under its lock, and runs
+`schedule`, the job's work and woken watch continuations outside every lock. A host's `mint` and `clock` must therefore not block
 waiting on another thread to enter the store, and `ServerHost.Admit`, `ServerHost.Complete` and the methods' handlers
 must synchronise any shared host state of their own.
 

@@ -98,9 +98,22 @@ changes `ServerHost.Admit` to return
 and stops cancelled calls, batches, and streams as cancelled without invoking `OnFault`, adds
 `ServerHost.BatchConcurrency` (and the `ServerHost` module) to overlap contiguous read-only `$batch` calls across
 `WritesHost` barriers, renders `Server.errorReply` in a single pass, and changes `JobStore.Start`,
-`Server.registerProfiles`, and `RegistrationFault` while making `JobStore` thread-safe and cleaning up disconnected or
-forgotten `$watch` waiters (DECISIONS D60, D61, D62, D63, D64, D65, D66, D67). No specification pin or corpus-pinned wire
+`Server.registerProfiles`, and `RegistrationFault` while making `JobStore` thread-safe, cleaning up disconnected or
+forgotten `$watch` waiters, and bounding finished jobs in `JobStore` by hold duration and maximum count on an injected
+clock (DECISIONS D60, D61, D62, D63, D64, D65, D66, D67, D68). No specification pin or corpus-pinned wire
 text moves.
+
+- **`Fuaran.RPC.Server` — bounded finished-job hold duration and count on `JobStore`** (`fuaran-core#966`, DECISIONS
+  D68, amending D39 and D60). Additive (source- and binary-compatible with existing 2-argument callers):
+  `JobStore<'Principal>` gains a 5-argument constructor
+  `(mint: unit -> string, schedule: (unit -> unit) -> unit, clock: unit -> TimeSpan, holdDuration: TimeSpan, maxFinished: int)`
+  and a companion `JobStore` module with `DefaultFinishedHold` (15 minutes) and `DefaultMaxFinished` (`1024`). The
+  existing 2-argument constructor `(mint, schedule)` now delegates to the 5-argument constructor using an elapsed clock
+  from construction and those defaults, so every `JobStore` bounds finished-job retention. Finished (`Job.isTerminal`)
+  jobs past `holdDuration` or exceeding `maxFinished` are evicted oldest-first on `Start`, completion, `Find`, and
+  `$watch` lookup, releasing each evicted `HeldJob` outside the store's lock; queued and running jobs are never
+  evicted; `Forget` stays and frees its finished-count slot immediately; and a `$watch` on an evicted handle answers
+  `404` `Rejected(Category.NotFound, ...)` without calling `ServerHost.Admit`.
 
 - **`Fuaran.RPC.Server` — `$watch` admission through `ServerHost.Admit` and explicit `BodyLimit` on `ServerHost`**
   (`fuaran-core#965`, DECISIONS D67, amending D15, D16, D64, D65 and D66). Breaking on 0.x:

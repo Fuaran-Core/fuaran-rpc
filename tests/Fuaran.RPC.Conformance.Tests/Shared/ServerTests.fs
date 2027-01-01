@@ -4483,6 +4483,328 @@ let private sharedCases: Case list = [
         match now (Server.serveProfiles boundedHost jobs profiles clerk bigWatchReq) with
         | ServerAnswer.Reply r -> equal expect "bounded host refuses oversized $watch with 413" 413 r.Status
         | ServerAnswer.Streaming _ -> expect "oversized $watch must not stream" false
+
+    case "finished job is evicted after its hold time on a virtual clock and watch answers unknown"
+    <| fun expect ->
+        let d = Inventory.Methods.export.Method
+        let mutable clockNow = System.TimeSpan.Zero
+        let mutable seqNo = 0
+
+        let mint () =
+            seqNo <- seqNo + 1
+            $"job-ttl-{seqNo}"
+
+        let jobs =
+            JobStore<Principal>(
+                mint,
+                (fun start -> start ()),
+                (fun () -> clockNow),
+                System.TimeSpan.FromSeconds 30.0,
+                16
+            )
+
+        let admitCalls = ref 0
+
+        let countingHost =
+            ServerHost.defaults BodyLimit.Unbounded (fun p a -> async {
+                admitCalls.Value <- admitCalls.Value + 1
+                return! host.Admit p a
+            })
+
+        let profiles =
+            match Server.registerProfiles [] (Inventory.jobs implementation) [] with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        // Start a job that finishes immediately at t = 0, and another that finishes with a failure at t = 10s.
+        let r1 = jobs.Start(clerk, d, fun _ -> async.Return(Ok(Some "\"AQID\"")))
+
+        clockNow <- System.TimeSpan.FromSeconds 10.0
+
+        let r2 =
+            jobs.Start(clerk, d, fun _ -> async.Return(Error(CallError.Declined "nope")))
+
+        match r1, r2 with
+        | Ok j1, Ok j2 ->
+            // At t = 29.999s, j1 is still within its 30s hold time.
+            clockNow <- System.TimeSpan.FromMilliseconds 29999.0
+            expect "j1 still held just before hold duration" (jobs.Find(clerk, j1.Handle).IsSome)
+            expect "j2 still held" (jobs.Find(clerk, j2.Handle).IsSome)
+
+            // At t = 30.0s, j1 has reached its hold duration and is evicted; j2 (finished at 10s) remains.
+            clockNow <- System.TimeSpan.FromSeconds 30.0
+            equal expect "j1 gone at hold duration" None (jobs.Find(clerk, j1.Handle))
+            expect "j2 still held at t=30s" (jobs.Find(clerk, j2.Handle).IsSome)
+
+            // Watching the evicted job answers 404 NotFound without calling host.Admit.
+            let watchReq (handle: string) : ServerRequest = {
+                Method = "POST"
+                Route = Job.WatchRoute
+                Headers = [ "Content-Type", "application/json"; "Accept", Stream.MediaType ]
+                Body = Hash.utf8Bytes ($"""{{"handle":"{handle}"}}""")
+            }
+
+            let beforeAdmit = admitCalls.Value
+
+            match now (Server.serveProfiles countingHost jobs profiles clerk (watchReq j1.Handle)) with
+            | ServerAnswer.Reply r ->
+                equal expect "watch on expired job answers 404" 404 r.Status
+
+                match envelope r with
+                | Ok(CallError.Rejected(Category.NotFound, _)) -> ()
+                | other -> expect (sprintf "expected NotFound envelope, got %A" other) false
+
+                equal expect "watch on expired job did not call Admit" beforeAdmit admitCalls.Value
+            | ServerAnswer.Streaming _ -> expect "watch on expired job must not stream" false
+
+            // At t = 40.0s, failed job j2 is also evicted.
+            clockNow <- System.TimeSpan.FromSeconds 40.0
+            equal expect "failed job j2 gone after its hold duration" None (jobs.Find(clerk, j2.Handle))
+        | other -> expect (sprintf "jobs did not start: %A" other) false
+
+    case "finished job count bound holds under a burst and Forget frees a slot"
+    <| fun expect ->
+        let d = Inventory.Methods.export.Method
+        let mutable clockNow = System.TimeSpan.Zero
+        let mutable seqNo = 0
+
+        let mint () =
+            seqNo <- seqNo + 1
+            $"job-cap-{seqNo}"
+
+        let jobs =
+            JobStore<Principal>(mint, (fun start -> start ()), (fun () -> clockNow), System.TimeSpan.FromHours 1.0, 3)
+
+        let profiles =
+            match Server.registerProfiles [] (Inventory.jobs implementation) [] with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let handles = ResizeArray<string>()
+
+        for _ in 1..20 do
+            match jobs.Start(clerk, d, fun _ -> async.Return(Ok(Some "\"AQID\""))) with
+            | Ok j -> handles.Add j.Handle
+            | Error e -> expect $"start failed: {e}" false
+
+        // Oldest 17 finished jobs must be evicted; newest 3 must remain.
+        for i in 0..16 do
+            equal expect $"evicted burst job {handles.[i]}" None (jobs.Find(clerk, handles.[i]))
+
+        for i in 17..19 do
+            expect $"retained burst job {handles.[i]}" (jobs.Find(clerk, handles.[i]).IsSome)
+
+        // Watching a count-evicted job answers 404 NotFound.
+        let watchOld: ServerRequest = {
+            Method = "POST"
+            Route = Job.WatchRoute
+            Headers = [ "Content-Type", "application/json"; "Accept", Stream.MediaType ]
+            Body = Hash.utf8Bytes ($"""{{"handle":"{handles.[0]}"}}""")
+        }
+
+        match now (Server.serveProfiles host jobs profiles clerk watchOld) with
+        | ServerAnswer.Reply r ->
+            equal expect "watch on count-evicted job answers 404" 404 r.Status
+
+            match envelope r with
+            | Ok(CallError.Rejected(Category.NotFound, _)) -> ()
+            | other -> expect (sprintf "expected NotFound envelope, got %A" other) false
+        | ServerAnswer.Streaming _ -> expect "watch on count-evicted job must not stream" false
+
+        // Forgetting one of the 3 retained finished jobs frees its slot so starting one more keeps all 3 live ones.
+        jobs.Forget handles.[18]
+        equal expect "forgotten job is gone" None (jobs.Find(clerk, handles.[18]))
+
+        match jobs.Start(clerk, d, fun _ -> async.Return(Ok(Some "\"AQID\""))) with
+        | Ok j21 ->
+            expect "oldest remaining survives when Forget freed a slot" (jobs.Find(clerk, handles.[17]).IsSome)
+            expect "newest before Forget survives" (jobs.Find(clerk, handles.[19]).IsSome)
+            expect "newly finished job is held" (jobs.Find(clerk, j21.Handle).IsSome)
+        | Error e -> expect $"start failed: {e}" false
+
+    case "queued and running jobs survive both hold time and finished-count bursts"
+    <| fun expect ->
+        let d = Inventory.Methods.export.Method
+        let mutable clockNow = System.TimeSpan.Zero
+        let mutable seqNo = 0
+
+        let mint () =
+            seqNo <- seqNo + 1
+            $"job-live-{seqNo}"
+
+        let pending = ResizeArray<unit -> unit>()
+
+        let jobs =
+            JobStore<Principal>(
+                mint,
+                (fun start -> pending.Add start),
+                (fun () -> clockNow),
+                System.TimeSpan.FromSeconds 10.0,
+                2
+            )
+
+        let finishRunning = ref ignore
+
+        let queuedJob =
+            match jobs.Start(clerk, d, fun _ -> Async.FromContinuations(fun _ -> ())) with
+            | Ok j -> j
+            | Error e -> failwith e
+
+        let runningJob =
+            match
+                jobs.Start(
+                    clerk,
+                    d,
+                    fun _ ->
+                        Async.FromContinuations(fun (resume, _, _) ->
+                            finishRunning.Value <- fun () -> resume (Ok(Some "\"AQID\"")))
+                )
+            with
+            | Ok j -> j
+            | Error e -> failwith e
+
+        // Start only the second job so queuedJob stays Queued and runningJob stays Running.
+        pending.[1] ()
+
+        equal
+            expect
+            "queuedJob is Queued"
+            (Some JobState.Queued)
+            (jobs.Find(clerk, queuedJob.Handle) |> Option.map _.State)
+
+        equal
+            expect
+            "runningJob is Running"
+            (Some(JobState.Running None))
+            (jobs.Find(clerk, runningJob.Handle) |> Option.map _.State)
+
+        // Advance clock far past holdDuration and run a burst of finished jobs exceeding maxFinished.
+        clockNow <- System.TimeSpan.FromHours 2.0
+
+        for _ in 1..10 do
+            match jobs.Start(clerk, d, fun _ -> async.Return(Ok(Some "\"AQID\""))) with
+            | Ok j ->
+                pending.[pending.Count - 1] ()
+                let _ = j
+                ()
+            | Error e -> expect $"burst start failed: {e}" false
+
+        clockNow <- System.TimeSpan.FromHours 3.0
+
+        equal
+            expect
+            "queued job survives time and count eviction"
+            (Some JobState.Queued)
+            (jobs.Find(clerk, queuedJob.Handle) |> Option.map _.State)
+
+        equal
+            expect
+            "running job survives time and count eviction"
+            (Some(JobState.Running None))
+            (jobs.Find(clerk, runningJob.Handle) |> Option.map _.State)
+
+        // Now finish the running job at t = 3h: its hold time starts from finish time (3h), not start time (0).
+        finishRunning.Value()
+
+        let settledRunning =
+            awaitSettled (fun () ->
+                match jobs.Find(clerk, runningJob.Handle) with
+                | Some({ State = JobState.Succeeded _ } as j) -> Some j.State
+                | _ -> None)
+
+        equal expect "running job finished at 3h" (JobState.Succeeded(Some "\"AQID\"")) settledRunning
+        expect "running job is held right after finishing at 3h" (jobs.Find(clerk, runningJob.Handle).IsSome)
+
+        clockNow <- System.TimeSpan.FromHours 3.0 + System.TimeSpan.FromSeconds 9.0
+        expect "finished running job still held 9s after finish" (jobs.Find(clerk, runningJob.Handle).IsSome)
+
+        clockNow <- System.TimeSpan.FromHours 3.0 + System.TimeSpan.FromSeconds 10.0
+        equal expect "finished running job evicted 10s after finish" None (jobs.Find(clerk, runningJob.Handle))
+
+        // Queued job still survives even after runningJob was evicted.
+        equal
+            expect
+            "queued job still survives"
+            (Some JobState.Queued)
+            (jobs.Find(clerk, queuedJob.Handle) |> Option.map _.State)
+
+    case "active watch still receives terminal state and end when maxFinished is zero"
+    <| fun expect ->
+        let d = Inventory.Methods.export.Method
+        let mutable clockNow = System.TimeSpan.Zero
+
+        let jobs =
+            JobStore<Principal>(
+                (fun () -> "job-zero-cap-1"),
+                ignore,
+                (fun () -> clockNow),
+                System.TimeSpan.FromSeconds 30.0,
+                0
+            )
+
+        let entry: JobEntry<string> = {
+            Method = d
+            Read =
+                fun _ ->
+                    Ok {
+                        Arguments = []
+                        Run = fun _ _ -> Async.FromContinuations(fun _ -> ())
+                    }
+        }
+
+        let profiles =
+            match Server.registerProfiles [] [ entry ] [] with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let _ =
+            now (Server.serveProfiles host jobs profiles clerk (request "Inventory/export" "{}"))
+
+        let watchReq: ServerRequest = {
+            Method = "POST"
+            Route = Job.WatchRoute
+            Headers = [ "Content-Type", "application/json"; "Accept", Stream.MediaType ]
+            Body = Hash.utf8Bytes """{"handle":"job-zero-cap-1"}"""
+        }
+
+        match now (Server.serveProfiles host jobs profiles clerk watchReq) with
+        | ServerAnswer.Streaming reply ->
+            let finished = ref false
+            let chunks = ResizeArray<byte[]>()
+
+            Async.StartWithContinuations(
+                reply.Body(fun chunk -> async {
+                    chunks.Add chunk
+                    return true
+                }),
+                (fun () -> finished.Value <- true),
+                ignore,
+                ignore
+            )
+
+            jobs.Complete("job-zero-cap-1", Ok(Some "\"AQID\""))
+            awaitSettled (fun () -> if finished.Value then Some() else None)
+            equal expect "active watch completed cleanly" true finished.Value
+            equal expect "finished job immediately evicted at maxFinished=0" None (jobs.Find(clerk, "job-zero-cap-1"))
+
+            let frames = Stream.read (Job.ofJson d) (Array.concat chunks)
+
+            equal
+                expect
+                "active watch received terminal succeeded frame and Frame.End"
+                (Ok [
+                    Frame.Item {
+                        Handle = "job-zero-cap-1"
+                        State = JobState.Queued
+                    }
+                    Frame.Item {
+                        Handle = "job-zero-cap-1"
+                        State = JobState.Succeeded(Some "\"AQID\"")
+                    }
+                    Frame.End
+                ])
+                frames
+        | ServerAnswer.Reply r -> expect $"expected streaming watch, got {r.Status}" false
 ]
 
 #if FABLE_COMPILER
@@ -5160,6 +5482,84 @@ let private threadedCases: Case list = [
                                 && p.ParameterType.GetGenericTypeDefinition() = typedefof<ServerHost<_, _>>))
 
                     expect $"ServerHost.{m.Name} must require BodyLimit or an existing ServerHost" requiresLimitOrHost
+
+    case "concurrent JobStore bursts respect maxFinished and preserve running jobs"
+    <| fun expect ->
+        let d = Inventory.Methods.export.Method
+        let mutable seqNo = 0
+        let mutable ticksMs = 0L
+
+        let mint () =
+            let n = System.Threading.Interlocked.Increment(&seqNo)
+            $"job-mt-evict-{n}"
+
+        let jobs =
+            JobStore<Principal>(
+                mint,
+                (fun start -> System.Threading.Tasks.Task.Run(fun () -> start ()) |> ignore),
+                (fun () -> System.TimeSpan.FromMilliseconds(float (System.Threading.Volatile.Read(&ticksMs)))),
+                System.TimeSpan.FromSeconds 60.0,
+                5
+            )
+
+        let finishLive = new System.Threading.ManualResetEventSlim(false)
+
+        let liveJob =
+            match
+                jobs.Start(
+                    clerk,
+                    d,
+                    fun _ -> async {
+                        finishLive.Wait()
+                        return Ok(Some "\"AQID\"")
+                    }
+                )
+            with
+            | Ok j -> j
+            | Error e -> failwith e
+
+        let burstHandles = System.Collections.Concurrent.ConcurrentBag<string>()
+
+        let workers =
+            Array.init 8 (fun _ ->
+                System.Threading.Tasks.Task.Run(fun () ->
+                    for _ in 1..25 do
+                        match jobs.Start(clerk, d, fun _ -> async.Return(Ok(Some "\"AQID\""))) with
+                        | Ok j -> burstHandles.Add j.Handle
+                        | Error e -> failwith e
+
+                        let _ = jobs.Find(clerk, liveJob.Handle)
+                        ()))
+
+        let doneOk =
+            System.Threading.Tasks.Task.WaitAll(workers, System.TimeSpan.FromSeconds 10.0)
+
+        expect "concurrent burst workers completed" doneOk
+
+        // Wait until all 200 burst jobs have reached terminal state (at most 5 remain held).
+        awaitSettled (fun () ->
+            let remaining =
+                burstHandles |> Seq.filter (fun h -> jobs.Find(clerk, h).IsSome) |> Seq.length
+
+            if remaining <= 5 then Some() else None)
+
+        let remainingFinished =
+            burstHandles |> Seq.filter (fun h -> jobs.Find(clerk, h).IsSome) |> Seq.length
+
+        expect $"at most 5 finished jobs remain after 200-job burst (got {remainingFinished})" (remainingFinished <= 5)
+        expect "running job survived concurrent burst" (jobs.Find(clerk, liveJob.Handle).IsSome)
+
+        // Advance clock past holdDuration: all finished jobs expire, running job still survives.
+        System.Threading.Interlocked.Add(&ticksMs, 120_000L) |> ignore
+
+        let remainingAfterTtl =
+            burstHandles |> Seq.filter (fun h -> jobs.Find(clerk, h).IsSome) |> Seq.length
+
+        equal expect "all finished jobs evicted past holdDuration" 0 remainingAfterTtl
+        expect "running job still survives past holdDuration" (jobs.Find(clerk, liveJob.Handle).IsSome)
+
+        finishLive.Set()
+        finishLive.Dispose()
 ]
 #endif
 
