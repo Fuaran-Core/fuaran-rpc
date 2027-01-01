@@ -146,12 +146,19 @@ the HTTP method, the media types, the schema version, the body's size, the argum
 the method). A route the table does not hold is refused by name. What the core does not decide, the host supplies
 through `ServerHost`: the largest body it reads, the maximum concurrency of contiguous read-only calls in a `$batch`
 request (`BatchConcurrency`, defaulting to `8` in `ServerHost.defaults`; `1` runs every batch call strictly serially),
-and the admission of each call, where the authority the method
-declares, policy and rate limits are judged:
+the admission of each call (`Admit`, returning `AdmissionResult.Run context`, `AdmissionResult.Refuse error`, or
+`AdmissionResult.Replay reply` to answer a `RecordedReply` from the host's record without running the method), where the
+authority the method declares, policy, replay records and rate limits are judged, and a completion hook (`Complete`,
+defaulting to `ServerHost.noComplete` and set with `ServerHost.withComplete`) handed each admitted call's `CallOutcome`
+(`CallOutcome.Replied reply` or `CallOutcome.StreamOpened`, once per call and once per `$batch` member) and awaited
+before the reply leaves:
 
 ```fsharp
 let table = Server.register (Shop.Contracts.Catalogue.entries implementation) |> Result.defaultWith (failwithf "%A")
-let host = ServerHost.defaults (fun principal admission -> admit principal admission) |> ServerHost.withMaxBodyBytes (Some 65536)
+let host =
+    ServerHost.defaults (fun principal admission -> admit principal admission)
+    |> ServerHost.withMaxBodyBytes (Some 65536)
+    |> ServerHost.withComplete (fun principal admission outcome -> recordOutcome principal admission outcome)
 let! reply = Server.serve host table principal { Method = "POST"; Route = route; Headers = headers; Body = bytes }
 ```
 
@@ -176,14 +183,18 @@ out of process), and answered 202 with its handle, and `$watch` streams its stat
 removes its waiter at once while the job runs on, and `JobStore.Forget` drops the handle and wakes any active watch
 (ending a watched non-terminal job with an `error` frame, `notFound`). The store keeps a job's owner, and a watch by
 another principal is answered `rejected`, category `notFound`, as one of a handle the store does not hold. The host's
-admission is handed each call's idempotency key; whether to keep keys is the host's to decide. `Server.serve` and
-`Server.register` are unchanged.
+admission is handed each call's idempotency key and may return `AdmissionResult.Replay` with a `RecordedReply` (`Result`
+for a call, `Job` for a job start's handle and opening state, or `Error` for an error envelope) so a retried keyed call,
+batch member, or job start runs once and answers byte-identical wire output, while `ServerHost.Complete` receives every
+admitted call's `CallOutcome` before the reply leaves (recording a stream's opening as `CallOutcome.StreamOpened` with
+no stream frames handed to the hook); whether to keep keys is the host's to decide. `Server.serve` and
+`Server.register` keep their signatures.
 
 `ServerTable`, `Server.serve`, `Server.serveBinary`, `Server.serveProfiles` and `JobStore` are safe to call from any
 number of threads (and pay no lock cost under single-threaded Fable): `JobStore` runs `mint` under its lock, and runs
 `schedule`, the job's work and woken watch continuations outside every lock. A host's `mint` must therefore not block
-waiting on another thread to enter the store, and `ServerHost.Admit` and the methods' handlers must synchronise any
-shared host state of their own.
+waiting on another thread to enter the store, and `ServerHost.Admit`, `ServerHost.Complete` and the methods' handlers
+must synchronise any shared host state of their own.
 
 Both packages run on .NET and under Fable.
 
@@ -255,8 +266,8 @@ let interpreter: Interpreter<Msg, Effect, Resource> = {
 - **Threads.** The performer is not synchronised: a host with one thread, such as a browser, needs nothing, and a host
   with several sets `Enter` so that a sender's answer runs under the lock that guards its runtime. On the server,
   `ServerTable` and `JobStore` synchronise their own state across threads (`mint` runs under `JobStore`'s lock;
-  `schedule`, the work and woken watches run outside it), while shared host state reached from `Admit` or a method's
-  handler stays the host's to guard.
+  `schedule`, the work and woken watches run outside it), while shared host state reached from `Admit`, `Complete` or a
+  method's handler stays the host's to guard.
 
 It runs on .NET and under Fable.
 

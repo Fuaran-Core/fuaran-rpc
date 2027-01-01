@@ -25,7 +25,8 @@ The public surface of `Fuaran.RPC.Client` is the records `Client` and `BatchItem
 `Client`. The public surface of `Fuaran.RPC.Server` is the records
 `ServerRequest`, `ServerReply`, `BinaryServerReply`, `Admission` and `StreamingReply`, `ServerHost` (the type and the
 module), the unions
-`RegistrationFault` and `ServerAnswer`, the types `ServerTable` (whose representation is private) and `JobStore`, and
+`RecordedReply`, `AdmissionResult`, `CallOutcome`, `RegistrationFault` and `ServerAnswer`, the types `ServerTable`
+(whose representation is private) and `JobStore`, and
 the module `Server`. What either
 sends or answers on the wire is surface too, under the rule for readers and writers below.
 
@@ -46,7 +47,8 @@ the type `PlanStore` (whose representation is internal) and the abbreviation `Rp
 surface too: stored policy documents and signed approval grants bind to them.
 
 - **A new case of a closed union** (`CallError`, `RefusalReason`, `DecodeSubject`, `Category`, `Author`,
-  `DocumentFault`, `ResultBinding`, `CborItem`, `Encoding`, `Frame`, `JobState`, `RegistrationFault`, `ServerAnswer`,
+  `DocumentFault`, `ResultBinding`, `CborItem`, `Encoding`, `Frame`, `JobState`, `RecordedReply`, `AdmissionResult`,
+  `CallOutcome`, `RegistrationFault`, `ServerAnswer`,
   `PerformerReport`, `AnswerTrust`,
   `CompensationValue`, `ValueExpr`, `PlanStep`, `PlanAction`, `ProjectionFault`, `PlanValidationFault`,
   `PlanUndoPosture`, `PlanGateVerdict`, `PlanRefusal`, `StepFailure`, `PlanOutcome`) breaks every exhaustive match over
@@ -86,11 +88,29 @@ and `JobEntry` binding seam, and bounded linear `Stream` framing (`DefaultMaxFra
 large-payload CBOR encoding, canonical float re-encoding, `"__proto__"` record decoding, and empty
 `serves` handling in `Templates/client-runtime.ts`, `Fuaran.RPC.MVU` changes `Performer.Query` / `Performer.query` so
 a query started while an answer is held within its cache lifetime sends no request (adding `Performer.RefreshQuery` and
-`Performer.refreshQuery` for the opt-in), and `Fuaran.RPC.Server` adds `ServerHost.BatchConcurrency` (and the
+`Performer.refreshQuery` for the opt-in), and `Fuaran.RPC.Server` changes `ServerHost.Admit` to return
+`AdmissionResult<'Context>` (`Run`, `Refuse`, or `Replay` of a `RecordedReply`), adds `ServerHost.Complete` (taking
+`CallOutcome`), `ServerHost.noComplete`, and `ServerHost.withComplete`, adds `ServerHost.BatchConcurrency` (and the
 `ServerHost` module) to overlap contiguous read-only `$batch` calls across `WritesHost` barriers, renders
 `Server.errorReply` in a single pass, and changes `JobStore.Start`,
 `Server.registerProfiles`, and `RegistrationFault` while making `JobStore` thread-safe and cleaning up disconnected or
-forgotten `$watch` waiters (DECISIONS D60, D61, D62, D63, D64). No specification pin or corpus-pinned wire text moves.
+forgotten `$watch` waiters (DECISIONS D60, D61, D62, D63, D64, D65). No specification pin or corpus-pinned wire text
+moves.
+
+- **`Fuaran.RPC.Server` — three-way `AdmissionResult<'Context>`, `RecordedReply`, `CallOutcome`, and `ServerHost.Complete`**
+  (`fuaran-core#963`, DECISIONS D65, amending D15, D16, D34 and D64). Breaking on 0.x (`ServerHost.Admit` changes from
+  `'Principal -> Admission -> Async<Result<'Context, CallError>>` to
+  `'Principal -> Admission -> Async<AdmissionResult<'Context>>`, and `ServerHost` gains
+  `Complete: 'Principal -> Admission -> CallOutcome -> Async<unit>`; additive `RecordedReply`, `AdmissionResult`,
+  `CallOutcome`, `ServerHost.noComplete`, and `ServerHost.withComplete`). Admission can now answer
+  `AdmissionResult.Run context`, `AdmissionResult.Refuse error`, or `AdmissionResult.Replay reply` (`RecordedReply.Result`,
+  `RecordedReply.Job`, or `RecordedReply.Error`), answering byte-identical wire output across single calls (JSON and
+  CBOR), `$batch` members, `202` job starts, and opening error envelopes without re-running the method or minting a
+  second job handle. `ServerHost.Complete` is called once for each call or `$batch` member admitted with `Run` (`Replied`
+  for settled calls, job starts, and opening errors; `StreamOpened` for an opened stream with no stream frames handed to
+  the hook) and completes before the reply leaves; an exception raised by `Complete` answers
+  `CallError.Rejected(Category.System, "the host failed")` (HTTP 500, or isolated to that `$batch` member's slot)
+  without leaking exception text.
 
 - **`Fuaran.RPC.Server` — `ServerHost.BatchConcurrency`, `ServerHost` module, bounded parallel `$batch` read spans across `WritesHost` barriers, and single-pass `Server.errorReply`**
   (`fuaran-core#863`, DECISIONS D64, amending D15). Breaking on 0.x (`ServerHost` gains `BatchConcurrency: int`, and
@@ -196,9 +216,12 @@ query always sending a request on start even while a held answer is within its c
 `<Contract>Query.Refresh` (or call `Performer.RefreshQuery` / `Performer.refreshQuery` directly), and add `Refresh` to
 any hand-written exhaustive match over `<Contract>Query`. On a caller that constructs a `Client`
 record literal directly rather than through `Client.create`, add `MaxFrameBytes = Stream.DefaultMaxFrameBytes` (callers
-using `Client.create` need no change). On a server that constructs a `ServerHost` record literal directly, add
-`BatchConcurrency = ServerHost.DefaultBatchConcurrency` (`8`) or build it with `ServerHost.defaults admit` (set
-`BatchConcurrency = 1` on a host whose read handlers or admission must run strictly one at a time within a batch). On a
+using `Client.create` need no change). On a server, update `ServerHost.Admit` functions to return
+`AdmissionResult.Run context` in place of `Ok context` and `AdmissionResult.Refuse error` in place of `Error error` (or
+`AdmissionResult.Replay reply` to answer a `RecordedReply` without running the method), and on any direct `ServerHost`
+record literal add `BatchConcurrency = ServerHost.DefaultBatchConcurrency` (`8`, or `1` when read handlers or admission
+must run strictly one at a time within a batch) and `Complete = ServerHost.noComplete` (or build the host with
+`ServerHost.defaults admit` and attach a completion hook via `ServerHost.withComplete complete`). On a
 server that implements a contract
 declaring a `job` method, add the `(float -> unit)` progress reporter parameter to each `job` field of
 `<Contract>.Server<'Context>` (calling it with values in `[0.0, 1.0]` to report progress, or ignoring it with `_`),

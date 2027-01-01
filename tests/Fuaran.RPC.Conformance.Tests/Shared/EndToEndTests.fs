@@ -1456,4 +1456,288 @@ let cases (host: Host) : Case list = [
             equal expect "abandoned isolated as Cancelled" (Error CallError.Cancelled) cancelled
             equal expect "good-2 succeeded" (Ok "good-2") (g2 |> Result.bind cOk2.Read |> Result.map _.Sku)
         | other -> expect (sprintf "unexpected fault answers: %A" other) false
+
+    case
+        "end-to-end keyed calls, batches and job starts against a recording server host run once and answer identical values"
+    <| fun expect ->
+        let reserveRuns = ref 0
+        let getRuns = ref 0
+        let exportRuns = ref 0
+        let mintRuns = ref 0
+
+        let dynamicImpl: Inventory.Server<string> = {
+            implementation with
+                get =
+                    fun _ args -> async {
+                        getRuns.Value <- getRuns.Value + 1
+
+                        return
+                            Ok {
+                                line with
+                                    Sku = args.Sku
+                                    OnHand = 50 + getRuns.Value
+                            }
+                    }
+                reserve =
+                    fun caller args -> async {
+                        reserveRuns.Value <- reserveRuns.Value + 1
+
+                        return
+                            Ok {
+                                Reference = $"E2E-{reserveRuns.Value} for {caller}"
+                                Sku = args.Sku
+                                Quantity = args.Quantity
+                                HeldUntil = heldUntil
+                            }
+                    }
+                export =
+                    fun _ () report -> async {
+                        exportRuns.Value <- exportRuns.Value + 1
+                        report 0.5
+                        return Ok [| 7uy; 8uy; 9uy |]
+                    }
+        }
+
+        let callOnlyTable =
+            match Server.register (Inventory.entries dynamicImpl) with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let profileTable =
+            match
+                Server.registerProfiles
+                    (Inventory.entries dynamicImpl)
+                    (Inventory.jobs dynamicImpl)
+                    (Inventory.streams dynamicImpl)
+            with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let jobs =
+            JobStore<Principal>(
+                (fun () ->
+                    mintRuns.Value <- mintRuns.Value + 1
+                    $"e2e-job-{mintRuns.Value}"),
+                (fun start -> start ())
+            )
+
+        let records =
+            System.Collections.Generic.Dictionary<string * string, string * string * RecordedReply>()
+
+        let canonicalArgs (a: Admission) : string =
+            match Request.write a.Method a.Arguments with
+            | Ok text -> text
+            | Error reason -> failwith reason
+
+        let recordingHost =
+            ServerHost.defaults (fun (principal: Principal) (admission: Admission) -> async {
+                let! baseDecision = admit principal admission
+
+                match baseDecision with
+                | AdmissionResult.Refuse err -> return AdmissionResult.Refuse err
+                | AdmissionResult.Replay r -> return AdmissionResult.Replay r
+                | AdmissionResult.Run caller ->
+                    let methodName = MethodDescriptor.name admission.Method
+                    let argsText = canonicalArgs admission
+
+                    match admission.Key with
+                    | None -> return AdmissionResult.Run caller
+                    | Some key ->
+                        match records.TryGetValue((principal.Name, key)) with
+                        | false, _ -> return AdmissionResult.Run caller
+                        | true, (rm, ra, rr) when rm = methodName && ra = argsText -> return AdmissionResult.Replay rr
+                        | true, _ ->
+                            return
+                                AdmissionResult.Refuse(
+                                    CallError.Rejected(Category.User, "key reused with different call")
+                                )
+            })
+            |> ServerHost.withMaxBodyBytes (Some 4096)
+            |> ServerHost.withComplete (fun principal admission outcome -> async {
+                match admission.Key, outcome with
+                | Some key, CallOutcome.Replied reply ->
+                    records.[(principal.Name, key)] <-
+                        (MethodDescriptor.name admission.Method, canonicalArgs admission, reply)
+                | _, CallOutcome.StreamOpened
+                | None, _ -> ()
+            })
+
+        let abandoned = ref false
+
+        let transport: IHttpTransport =
+            { new IHttpTransport with
+                member _.Send request = async {
+                    let! answered =
+                        Server.serveProfiles recordingHost jobs profileTable clerk {
+                            Method = request.Method
+                            Route = request.Url.Substring(Base.Length + 1)
+                            Headers = request.Headers
+                            Body = Hash.utf8Bytes (defaultArg request.Body "")
+                        }
+
+                    return
+                        match answered with
+                        | ServerAnswer.Reply reply -> {
+                            StatusCode = reply.Status
+                            Headers = reply.Headers
+                            Body = defaultArg reply.Body ""
+                          }
+                        | ServerAnswer.Streaming _ -> failwith "unexpected stream on Send"
+                }
+
+                member _.Stream(_, _) = async { return failwith "unused Stream" }
+
+                member _.SendBytes request = async {
+                    let! reply =
+                        Server.serveBinary recordingHost callOnlyTable clerk {
+                            Method = request.Method
+                            Route = request.Url.Substring(Base.Length + 1)
+                            Headers = request.Headers
+                            Body = defaultArg request.Body [||]
+                        }
+
+                    return {
+                        HttpByteResponse.StatusCode = reply.Status
+                        Headers = reply.Headers
+                        Body = defaultArg reply.Body [||]
+                    }
+                }
+
+                member _.StreamBytes request = async {
+                    let! answered =
+                        Server.serveProfiles recordingHost jobs profileTable clerk {
+                            Method = request.Method
+                            Route = request.Url.Substring(Base.Length + 1)
+                            Headers = request.Headers
+                            Body = defaultArg request.Body [||]
+                        }
+
+                    let status, headers, body =
+                        match answered with
+                        | ServerAnswer.Reply reply ->
+                            reply.Status,
+                            reply.Headers,
+                            reply.Body |> Option.map Hash.utf8Bytes |> Option.defaultValue [||]
+                        | ServerAnswer.Streaming reply -> reply.Status, reply.Headers, Subjects.collected reply
+
+                    let media = headers |> Headers.tryFind "Content-Type" |> Option.defaultValue ""
+                    return Subjects.streamResponse status media 8 body abandoned
+                }
+            }
+
+        let client = Client.create Base transport
+
+        // 1. Unary keyed Client.send twice: handler runs once.
+        let keyedClient = {
+            client with
+                Headers = client.Headers @ [ Batch.KeyHeader, "e2e-res-1" ]
+        }
+
+        let reserveCall = Inventory.Calls.reserve { Sku = "A-1"; Quantity = 2 }
+        let res1 = now (Client.send keyedClient reserveCall)
+        let res2 = now (Client.send keyedClient reserveCall)
+
+        equal expect "unary keyed reserve ran once" 1 reserveRuns.Value
+        equal expect "unary keyed reserve answers match" res1 res2
+        equal expect "unary keyed reserve reference" (Ok "E2E-1 for clerk") (res1 |> Result.map _.Reference)
+
+        // 2. Binary keyed Client.sendBinary twice: handler runs once.
+        let binaryKeyedClient = {
+            client with
+                Headers = client.Headers @ [ Batch.KeyHeader, "e2e-bin-1" ]
+        }
+
+        let getCall = Inventory.Calls.get { Sku = "A-1" }
+        let bin1 = now (Client.sendBinary binaryKeyedClient getCall)
+        let bin2 = now (Client.sendBinary binaryKeyedClient getCall)
+
+        equal expect "binary keyed get ran once" 1 getRuns.Value
+        equal expect "binary keyed get answers match" bin1 bin2
+        equal expect "binary keyed get OnHand=51" (Ok 51) (bin1 |> Result.map _.OnHand)
+
+        // 3. Client.sendBatch replays `e2e-res-1` and `e2e-bin-1` without running either while running a fresh sibling get.
+        let bodyOf (c: Call<'R>) : string =
+            match c.Body with
+            | Ok text -> text
+            | Error e -> failwithf "%A" e
+
+        let batchAnswers =
+            now (
+                Client.sendBatch client [
+                    {
+                        Method = reserveCall.Method
+                        Body = bodyOf reserveCall
+                        Key = Some "e2e-res-1"
+                    }
+                    {
+                        Method = getCall.Method
+                        Body = bodyOf getCall
+                        Key = Some "e2e-bin-1"
+                    }
+                    {
+                        Method = getCall.Method
+                        Body = bodyOf getCall
+                        Key = Some "e2e-get-fresh"
+                    }
+                ]
+            )
+
+        equal expect "batch did not re-run reserve" 1 reserveRuns.Value
+        equal expect "batch ran only the one fresh get (total 2)" 2 getRuns.Value
+
+        match batchAnswers with
+        | [ slot0; slot1; slot2 ] ->
+            equal
+                expect
+                "batch slot 0 replayed E2E-1"
+                (Ok "E2E-1 for clerk")
+                (slot0 |> Result.bind reserveCall.Read |> Result.map _.Reference)
+
+            equal
+                expect
+                "batch slot 1 replayed binary-recorded get OnHand=51 in JSON"
+                (Ok 51)
+                (slot1 |> Result.bind getCall.Read |> Result.map _.OnHand)
+
+            equal
+                expect
+                "batch slot 2 ran fresh OnHand=52"
+                (Ok 52)
+                (slot2 |> Result.bind getCall.Read |> Result.map _.OnHand)
+        | other -> expect (sprintf "unexpected batch answers: %A" other) false
+
+        // 4. Client.startJob twice with the same key starts one job and answers one handle, watchable to completion.
+        let exportCall = Inventory.Calls.export ()
+        let job1 = now (Client.startJob client (Some "e2e-job-key-1") exportCall)
+        let job2 = now (Client.startJob client (Some "e2e-job-key-1") exportCall)
+
+        equal expect "keyed startJob minted one handle" 1 mintRuns.Value
+        equal expect "keyed startJob ran export once" 1 exportRuns.Value
+        equal expect "keyed startJob answers identical Job<byte[]> across both attempts" job1 job2
+
+        match job2 with
+        | Error e -> expect (sprintf "expected second startJob to succeed, got %A" e) false
+        | Ok started ->
+            equal expect "replayed job handle" "e2e-job-1" started.Handle
+            let watchedStates = ResizeArray<Job<byte[]>>()
+
+            equal
+                expect
+                "watch over replayed job handle succeeds"
+                (Ok())
+                (now (
+                    Client.watch
+                        client
+                        exportCall.Method
+                        exportCall.Read
+                        started.Handle
+                        (StreamStop())
+                        watchedStates.Add
+                ))
+
+            equal
+                expect
+                "watch delivers terminal Succeeded payload"
+                (Some(JobState.Succeeded [| 7uy; 8uy; 9uy |]))
+                (watchedStates |> Seq.tryLast |> Option.map _.State)
 ]

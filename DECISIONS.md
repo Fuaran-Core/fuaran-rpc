@@ -1385,3 +1385,70 @@ are closed without changing any public signature or wire format:
    `Server.errorReply` validates and renders canonical JSON text in a single pass (degrading unsendable errors to
    `Rejected(Category.System, "")`); and `Batch.writeReplies`, `Stream.writeFrame`, and `Job.toJson` embed the
    validated `JVal` from `Envelope.tryToJson` directly.
+
+## D65 — Admission can answer a recorded reply, and a completion hook receives each admitted call's outcome before the reply leaves; D15, D16, D34 and D64 amended (2027-01-01, fuaran-core#963)
+
+**Decided.** `ServerHost<'Principal, 'Context>` in `Fuaran.RPC.Server` (`src/Fuaran.RPC.Server/Server.fs`) changes
+`Admit`'s return type from `Result<'Context, CallError>` to a three-case `AdmissionResult<'Context>` and gains a
+completion hook `Complete: 'Principal -> Admission -> CallOutcome -> Async<unit>`:
+
+1. **Reversal of the earlier ruling that `Fuaran.RPC.Server` keeps its types unchanged (ruled 2026-12-31).**
+   An earlier architectural ruling held that `Fuaran.RPC.Server` would keep its existing `ServerHost` types and order
+   unchanged while a request host filled `Admit` to decide authority, policy, single-use approval grants, rate limits,
+   and idempotency-key replay records in one place per call (batch members included). On 2026-12-31 that ruling was
+   reversed: when `Admit` can only return a `'Context` to run under or a `CallError` refusal, an admission that finds a
+   recorded reply has no way to answer it without running the method again, and with no completion seam on `ServerHost`
+   nothing hands a produced reply back to the host to record before the answer leaves. `ServerHost` therefore breaks on
+   the `0.4.0` draft minor.
+
+2. **Three-way admission (`AdmissionResult<'Context>`) and `RecordedReply` (amending D15, D34 and D64).**
+   `RecordedReply` is a closed union of three cases:
+   - `RecordedReply.Result of body: string option` — the canonical JSON result of a method of shape `call` (`Some text`
+     for a method declaring a result type, `None` for one declaring `nothing`, sections 5.4 and 11.5);
+   - `RecordedReply.Job of job: Job<string option>` — the opening job document of a method of shape `job` (status 202,
+     carrying the minted `Handle` and initial `State`, section 13.1);
+   - `RecordedReply.Error of error: CallError` — an error envelope ending a call, batch member, job start, or stream
+     opening before its first frame (sections 5.5, 6 and 12.1).
+
+   `AdmissionResult<'Context>` has three cases: `Run of context: 'Context`, `Refuse of error: CallError`, and
+   `Replay of reply: RecordedReply`. No change to the specification (`0.4.0`) or wire format is required: checks 1–7 of
+   section 5.6 (and per-call checks 1–3 of section 11.3 in `$batch`) run strictly before check 8, so by the time `Admit`
+   is called the route, media types, schema version, body limit, and decoded `Arguments` have been validated. At all
+   four call sites (`Server.serve` and `Server.serveBinary`, `Server.batch` members, `job` starts in
+   `Server.serveProfiles`, and `stream` openings in `Server.serveProfiles`), `AdmissionResult.Replay` writes the
+   recorded reply through the same writer as a first answer without invoking the method or minting a second job handle,
+   producing byte-identical wire output across JSON, CBOR (via the bijection between canonical JSON and binary documents
+   in section 10.1), `$batch` items (including cross-route replay between single calls and `$batch` per section 11.7),
+   `202` job documents, and error envelopes. Returning a `RecordedReply` case that does not match the method's shape
+   (`Job` on a `call` or `stream` route, or `Result` on a `job` or `stream` route) is treated as a host fault and
+   answered `Rejected(Category.System, …)` per D16. As under D34, the library holds no replay store of its own: keeping
+   keys per principal, choosing key lifetimes, and refusing a key reused with another method or different arguments
+   (`Rejected(Category.User, …)`, section 11.4) remain the host's.
+
+3. **The completion hook (`ServerHost.Complete` and `CallOutcome`) and what a failed hook answers (amending D15 and D16).**
+   `CallOutcome` has two cases: `CallOutcome.Replied of reply: RecordedReply` (for every settled `call`, `$batch`
+   member, `job` start, or failed `stream` opening) and `CallOutcome.StreamOpened` (for an admitted `stream` whose
+   `200 application/json-seq` response is opening; no stream frame is handed to `Complete`, and because frames are not
+   recorded and section 12.5 defines a retried stream as a new stream from frame 0, `StreamOpened` is excluded from
+   `RecordedReply` by type). `ServerHost.defaults` sets `Complete = ServerHost.noComplete`, and `ServerHost.withComplete`
+   replaces it. `Complete` is called once per call and once per `$batch` member for which `Admit` answered
+   `AdmissionResult.Run` (including runs whose handler raised or internally cancelled, settled to their `CallError`),
+   and is awaited before the reply leaves; it is not called when `Admit` answered `Refuse` or `Replay` (or itself
+   raised), where no work ran and `Admit` itself produced the decision (avoiding overwriting an existing key record on
+   an argument-mismatch refusal, caching transient admission refusals, or re-writing durable records on replay).
+
+   **What a failed hook answers, why, and what it means for a retry.** When `Complete` raises an exception, the method
+   (or `JobStore.Start`) has already run (for a stream opening, `StreamingReply.Body` has not yet been pulled and is
+   not returned). The server catches the exception, keeps its text on the server per D16, and answers
+   `CallError.Rejected(Category.System, "the host failed")` (HTTP 500 in JSON; in `$batch`, isolated to that member's
+   reply slot while sibling members settle normally). Answering 500 rather than swallowing the failure and returning the
+   method's output preserves the durability contract for which `Complete` is awaited before the reply leaves: a host
+   that persists a replay record, consumes a single-use approval grant, or writes a mandatory audit record in `Complete`
+   never delivers a committed success whose record failed to land (a host performing best-effort telemetry catches its
+   own errors inside `Complete`). For retries: on the wire, `Rejected(Category.System, …)` is a definite error envelope
+   rather than `transport` or `cancelled`, so `Fuaran.RPC.Client` (`Client.classify`, section 5.7) classifies it as
+   permanent and does not automatically resend it in the transport retry loop; if an application or restored session
+   sends the call again under the same idempotency key, the first attempt's work has already executed without a
+   completed replay record, so a stateful host's replay store governs the retry under its policy for an uncompleted
+   attempt (refusing while in flight or under an unknown-outcome hold, or running again once overdue, which is safe when
+   the method is idempotent or when the handler's effect and the replay record share one atomic transaction).

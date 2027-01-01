@@ -176,7 +176,8 @@ let private post (route: string) (headers: (string * string) list) (body: byte[]
 let private admitAll: ServerHost<unit, unit> = {
     MaxBodyBytes = None
     BatchConcurrency = ServerHost.DefaultBatchConcurrency
-    Admit = fun () _ -> async { return Ok() }
+    Admit = fun () _ -> async { return AdmissionResult.Run() }
+    Complete = ServerHost.noComplete
 }
 
 /// Every reply of the binding carries `Cache-Control: no-store` (section 5.4), and one with a body says it is JSON.
@@ -202,7 +203,11 @@ let private readBy
         Admit =
             fun () admission ->
                 admitted.Value <- Some admission
-                async { return Error(CallError.Refused(RefusalReason.Policy, "the harness runs nothing")) }
+
+                async {
+                    return AdmissionResult.Refuse(CallError.Refused(RefusalReason.Policy, "the harness runs nothing"))
+                }
+        Complete = ServerHost.noComplete
     }
 
     let table =
@@ -675,7 +680,12 @@ let profileServer (document: ContractDocument) : ProfileSubject =
             Admit =
                 fun () admission ->
                     admissions.Add admission
-                    async { return Error(CallError.Refused(RefusalReason.Policy, "the harness runs nothing")) }
+
+                    async {
+                        return
+                            AdmissionResult.Refuse(CallError.Refused(RefusalReason.Policy, "the harness runs nothing"))
+                    }
+            Complete = ServerHost.noComplete
         }
 
         let answer =
@@ -764,7 +774,8 @@ let profileServer (document: ContractDocument) : ProfileSubject =
                     let host: ServerHost<unit, unit> = {
                         MaxBodyBytes = None
                         BatchConcurrency = 1
-                        Admit = fun () _ -> async { return Ok() }
+                        Admit = fun () _ -> async { return AdmissionResult.Run() }
+                        Complete = ServerHost.noComplete
                     }
 
                     match

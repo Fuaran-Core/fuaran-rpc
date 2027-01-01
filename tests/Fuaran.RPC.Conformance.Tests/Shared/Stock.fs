@@ -68,23 +68,26 @@ type Principal = { Name: string; Holds: string list }
 
 /// The admission a host writes: every authority the method declares must be held (section 3.3), and the method then
 /// runs as the caller's name.
-let admit (principal: Principal) (admission: Admission) : Async<Result<string, CallError>> = async {
+let admit (principal: Principal) (admission: Admission) : Async<AdmissionResult<string>> = async {
     let missing =
         admission.Method.Method.Authority
         |> List.filter (fun a -> not (List.contains a principal.Holds))
 
     return
         if List.isEmpty missing then
-            Ok principal.Name
+            AdmissionResult.Run principal.Name
         else
-            Error(CallError.Rejected(Category.Auth, $"""{principal.Name} lacks {String.concat ", " missing}"""))
+            AdmissionResult.Refuse(
+                CallError.Rejected(Category.Auth, $"""{principal.Name} lacks {String.concat ", " missing}""")
+            )
 }
 
-/// The host's seam, filled: no body over 4096 bytes, default batch concurrency, and the admission above.
+/// The host's seam, filled: no body over 4096 bytes, default batch concurrency, no completion record, and the admission above.
 let host: ServerHost<Principal, string> = {
     MaxBodyBytes = Some 4096
     BatchConcurrency = ServerHost.DefaultBatchConcurrency
     Admit = admit
+    Complete = ServerHost.noComplete
 }
 
 /// The generated entries over the implementation, registered.

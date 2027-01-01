@@ -60,9 +60,43 @@ type Admission = {
     Key: string option
 }
 
+/// A reply a host recorded from an earlier call and can answer at admission in place of running the method
+/// (section 5.6, check 8; section 11.4; section 13.1).
+[<RequireQualifiedAccess>]
+type RecordedReply =
+    /// The result of a method of shape `call` (section 5.4, section 11.5): `Some text` in canonical JSON for a
+    /// method that declares a result type, or `None` for one that declares `nothing`.
+    | Result of body: string option
+    /// The opening job document of a method of shape `job` (section 13.1, status 202), carrying its handle and
+    /// state when started.
+    | Job of job: Job<string option>
+    /// An error envelope ending a call, batch member, job start, or stream opening before its first frame
+    /// (section 5.5, section 6).
+    | Error of error: CallError
+
+/// What a host's admission decides for a call the server core has read (section 5.6, check 8).
+[<RequireQualifiedAccess>]
+type AdmissionResult<'Context> =
+    /// Run the method under `context`.
+    | Run of context: 'Context
+    /// Refuse or reject the call with `error`; the method does not run.
+    | Refuse of error: CallError
+    /// Answer the call with `reply` from the host's record; the method does not run.
+    | Replay of reply: RecordedReply
+
+/// What an admitted call answered, handed to the host's completion hook before the reply leaves.
+[<RequireQualifiedAccess>]
+type CallOutcome =
+    /// A reply that can be recorded and answered at a later admission: a `call` result, a `job` start document, or
+    /// a `CallError` envelope.
+    | Replied of reply: RecordedReply
+    /// A method of shape `stream` opened its frame sequence (section 12.2); frames are written afterwards as the
+    /// body is produced and are not handed to the hook.
+    | StreamOpened
+
 /// The seam the host fills: everything the server core does not decide. The principal, who the caller is, is the
 /// host's to establish from the request before it is served (a credential, a cookie, a client certificate: section
-/// 5.2), and is passed to every admission.
+/// 5.2), and is passed to every admission and completion.
 type ServerHost<'Principal, 'Context> = {
     /// The largest body the host reads, in bytes (section 5.6, check 6). `None` sets no limit of the host's.
     MaxBodyBytes: int option
@@ -71,10 +105,16 @@ type ServerHost<'Principal, 'Context> = {
     /// always act as serial barriers.
     BatchConcurrency: int
     /// Admit a call the server core has read (section 5.6, check 8), before the method runs: enforce the authority
-    /// the method declares, the host's policy, any approval the call needs and the method's rate limit. Answer the
-    /// context the method runs under, or the error that ends the call: `Rejected` with category `Auth` for authority
-    /// the principal does not hold, `Refused` with reason `Policy` or `Approval`, `Rejected` with category `RateLimit`.
-    Admit: 'Principal -> Admission -> Async<Result<'Context, CallError>>
+    /// the method declares, the host's policy, any approval the call needs, the host's replay record and the method's
+    /// rate limit. Answer `Run` with the context the method runs under, `Refuse` with the error that ends the call
+    /// (`Rejected` with category `Auth` for authority the principal does not hold, `Refused` with reason `Policy` or
+    /// `Approval`, `Rejected` with category `User` for a key reused with another method or arguments, `Rejected` with
+    /// category `RateLimit`), or `Replay` with a `RecordedReply` answered without running the method.
+    Admit: 'Principal -> Admission -> Async<AdmissionResult<'Context>>
+    /// Told the outcome of each call `Admit` answered `Run` for, once per call and once per member of a batch, and
+    /// awaited before the reply leaves so a host's record can be durable before any caller sees the answer. If it
+    /// raises, the call is answered `Rejected` with category `System` ("the host failed") without the exception's text.
+    Complete: 'Principal -> Admission -> CallOutcome -> Async<unit>
 }
 
 /// Defaults and builders for `ServerHost`.
@@ -85,15 +125,21 @@ module ServerHost =
     [<Literal>]
     let DefaultBatchConcurrency = 8
 
-    /// Build a `ServerHost` with `MaxBodyBytes = None`, `BatchConcurrency = DefaultBatchConcurrency` (`8`), and the
-    /// admission given.
+    let private completedUnit: Async<unit> = async.Return()
+
+    /// A completion hook that records nothing and completes at once.
+    let noComplete (_: 'Principal) (_: Admission) (_: CallOutcome) : Async<unit> = completedUnit
+
+    /// Build a `ServerHost` with `MaxBodyBytes = None`, `BatchConcurrency = DefaultBatchConcurrency` (`8`),
+    /// `Complete = noComplete`, and the admission given.
     let defaults
-        (admit: 'Principal -> Admission -> Async<Result<'Context, CallError>>)
+        (admit: 'Principal -> Admission -> Async<AdmissionResult<'Context>>)
         : ServerHost<'Principal, 'Context> =
         {
             MaxBodyBytes = None
             BatchConcurrency = DefaultBatchConcurrency
             Admit = admit
+            Complete = noComplete
         }
 
     /// Set `MaxBodyBytes` on a `ServerHost`.
@@ -115,6 +161,13 @@ module ServerHost =
             host with
                 BatchConcurrency = batchConcurrency
         }
+
+    /// Set `Complete` on a `ServerHost`.
+    let withComplete
+        (complete: 'Principal -> Admission -> CallOutcome -> Async<unit>)
+        (host: ServerHost<'Principal, 'Context>)
+        : ServerHost<'Principal, 'Context> =
+        { host with Complete = complete }
 
 /// Why a table does not register an entry (section 5.6, check 1, and section 8.2).
 [<RequireQualifiedAccess>]
@@ -627,6 +680,22 @@ module Server =
                 Headers = reply.Headers @ extra
         }
 
+    let private hostFailed = CallError.Rejected(Category.System, "the host failed")
+
+    let private mismatchError (d: MethodDescriptor) : CallError =
+        CallError.Rejected(
+            Category.System,
+            $"the answer of {MethodDescriptor.name d} does not match what the method declares it answers"
+        )
+
+    let private replyDecodeError =
+        CallError.Rejected(Category.System, "a reply the host relied on could not be read")
+
+    let private settledError (e: CallError) : CallError =
+        match e with
+        | CallError.Decode(DecodeSubject.Reply, _) -> replyDecodeError
+        | _ -> sendable e
+
     /// What a run answered, as a reply carries it (section 5.4). An answer that does not match what the method declares
     /// (a body for a method that answers nothing, none for one that answers a value) is the host's fault, and so is a
     /// `decode` of a reply, which a server never sends (section 6.3): each is `rejected`, category `system`.
@@ -634,22 +703,25 @@ module Server =
         match answer, d.Method.Result with
         | Ok(Some body), Some _ -> Ok(Some body)
         | Ok None, None -> Ok None
-        | Ok _, _ ->
-            Error(
-                CallError.Rejected(
-                    Category.System,
-                    $"the answer of {MethodDescriptor.name d} does not match what the method declares it answers"
-                )
-            )
-        | Error(CallError.Decode(DecodeSubject.Reply, _)), _ ->
-            Error(CallError.Rejected(Category.System, "a reply the host relied on could not be read"))
-        | Error e, _ -> Error(sendable e)
+        | Ok _, _ -> Error(mismatchError d)
+        | Error e, _ -> Error(settledError e)
 
-    /// The reply to a call that ran (section 5.4), or the envelope of a run that ended in an error.
-    let private ran (d: MethodDescriptor) (answer: Result<string option, CallError>) : ServerReply =
+    let private settledRecordedCall (d: MethodDescriptor) (recorded: RecordedReply) : CallReply =
+        match recorded with
+        | RecordedReply.Result body -> settled d (Ok body)
+        | RecordedReply.Error e -> Error(settledError e)
+        | RecordedReply.Job _ -> Error(mismatchError d)
+
+    let private outcomeOfCallReply (reply: CallReply) : CallOutcome =
+        match reply with
+        | Ok body -> CallOutcome.Replied(RecordedReply.Result body)
+        | Error e -> CallOutcome.Replied(RecordedReply.Error e)
+
+    /// The reply to a settled call (section 5.4), or the envelope of a call that ended in an error.
+    let private replyOfCallReply (reply: CallReply) : ServerReply =
         let noStore = "Cache-Control", "no-store"
 
-        match settled d answer with
+        match reply with
         | Ok(Some body) -> {
             Status = 200
             Headers = [ "Content-Type", MediaType; noStore ]
@@ -663,8 +735,7 @@ module Server =
         | Error e -> errorReply e
 
     /// What the host's own code raised is the host's fault, and its text stays on the server.
-    let private failed: ServerReply =
-        errorReply (CallError.Rejected(Category.System, "the host failed"))
+    let private failed: ServerReply = errorReply hostFailed
 
     /// Check 2 of section 5.6: the request is a `POST`.
     let private posted (request: ServerRequest) : Result<unit, ServerReply> =
@@ -694,52 +765,58 @@ module Server =
     let private refusedAt (refusal: DecodeError) : ServerReply =
         errorReply (CallError.Decode(DecodeSubject.Arguments, [ refusal ]))
 
-    /// A reply as a server of the binary profile sends it (section 10.5). `ranIn` is the method of a call that ran in
-    /// the binary encoding: its result is sent as its binary document under `Content-Type: application/cbor`. Every
-    /// other reply is the one already written, as bytes: a 204 has no body, and a call that failed is answered in
-    /// JSON whatever the request's encoding. A result whose text has no binary document is the host's fault.
-    let private inBinary (ranIn: MethodDescriptor option) (reply: ServerReply) : BinaryServerReply =
-        let asText (r: ServerReply) : BinaryServerReply = {
-            Status = r.Status
-            Headers = r.Headers
-            Body = r.Body |> Option.map Text.Encoding.UTF8.GetBytes
-        }
-
-        match ranIn, reply.Status, reply.Body with
-        | Some d, 200, Some text ->
+    let private prepareCallReply
+        (encoding: Encoding)
+        (d: MethodDescriptor)
+        (reply: CallReply)
+        : CallReply * byte[] option =
+        match encoding, reply with
+        | Encoding.Binary, Ok(Some text) ->
             match Reply.binaryOfText d text with
-            | Ok bytes -> {
-                Status = 200
-                Headers = [
-                    "Content-Type", Encoding.mediaType Encoding.Binary
-                    "Cache-Control", "no-store"
-                ]
-                Body = Some bytes
-              }
+            | Ok bytes -> reply, Some bytes
             | Error _ ->
-                asText (
-                    errorReply (
-                        CallError.Rejected(
-                            Category.System,
-                            $"the result of {MethodDescriptor.name d} could not be written in the binary encoding"
-                        )
+                Error(
+                    CallError.Rejected(
+                        Category.System,
+                        $"the result of {MethodDescriptor.name d} could not be written in the binary encoding"
                     )
-                )
-        | _ -> asText reply
+                ),
+                None
+        | _ -> reply, None
+
+    /// A reply as a server of the binary profile sends it (section 10.5). `binaryBody` carries the encoded binary
+    /// document of a call that succeeded with a value in the binary encoding (`Content-Type: application/cbor`). Every
+    /// other reply is the text reply as UTF-8 bytes: a 204 has no body, and a call that failed is answered in JSON
+    /// whatever the request's encoding.
+    let private inBinary (binaryBody: byte[] option) (reply: ServerReply) : BinaryServerReply =
+        match binaryBody with
+        | Some bytes -> {
+            Status = 200
+            Headers = [
+                "Content-Type", Encoding.mediaType Encoding.Binary
+                "Cache-Control", "no-store"
+            ]
+            Body = Some bytes
+          }
+        | None -> {
+            Status = reply.Status
+            Headers = reply.Headers
+            Body = reply.Body |> Option.map Text.Encoding.UTF8.GetBytes
+          }
 
     let private unknown (route: string) : ServerReply =
         errorReply (CallError.Refused(RefusalReason.UnknownMethod, $"no method is registered at {route}"))
 
     /// One request served in the encoding it chooses, by a server that serves the binary profile or does not. The
-    /// reply is the text reply of the core profile, and, for a call that ran in the binary encoding, its method, so that
-    /// the result can be sent as its binary document.
+    /// reply is the text reply of the core profile, and, for a call that answered a value in the binary encoding, its
+    /// encoded binary document.
     let private answer
         (servesBinary: bool)
         (host: ServerHost<'Principal, 'Context>)
         (table: ServerTable<'Context>)
         (principal: 'Principal)
         (request: ServerRequest)
-        : Async<ServerReply * MethodDescriptor option> =
+        : Async<ServerReply * byte[] option> =
         async {
             match tryEntry table request.Route with
             | Some entry ->
@@ -789,21 +866,36 @@ module Server =
                                 match entry.Read text with
                                 | Error refused -> return errorReply refused, None
                                 | Ok call ->
+                                    let admission: Admission = {
+                                        Method = d
+                                        Version = version
+                                        Arguments = call.Arguments
+                                        Key = statedKey request.Headers
+                                    }
+
                                     try
-                                        let! admitted =
-                                            host.Admit principal {
-                                                Method = d
-                                                Version = version
-                                                Arguments = call.Arguments
-                                                Key = statedKey request.Headers
+                                        let! decided = host.Admit principal admission
+
+                                        match decided with
+                                        | AdmissionResult.Refuse refused -> return errorReply refused, None
+                                        | AdmissionResult.Replay recorded ->
+                                            let finalReply, binaryBody =
+                                                settledRecordedCall d recorded |> prepareCallReply encoding d
+
+                                            return replyOfCallReply finalReply, binaryBody
+                                        | AdmissionResult.Run context ->
+                                            let! rawAnswer = async {
+                                                try
+                                                    return! call.Run context
+                                                with _ ->
+                                                    return Error hostFailed
                                             }
 
-                                        match admitted with
-                                        | Error refused -> return errorReply refused, None
-                                        | Ok context ->
-                                            let! answer = call.Run context
+                                            let finalReply, binaryBody =
+                                                settled d rawAnswer |> prepareCallReply encoding d
 
-                                            return ran d answer, (if encoding = Encoding.Binary then Some d else None)
+                                            do! host.Complete principal admission (outcomeOfCallReply finalReply)
+                                            return replyOfCallReply finalReply, binaryBody
                                     with _ ->
                                         return failed, None
             | _ -> return unknown request.Route, None
@@ -859,21 +951,27 @@ module Server =
                 Error(notOfThisBinding 406 [] $"a reply here is {media}, which Accept excludes")
             | Ok _ -> Ok())
 
-    /// The reply that starts a job (section 13.1): status 202 and the job document of the job as it stands.
-    let jobReply (d: MethodDescriptor) (job: Job<string option>) : ServerReply =
+    let private settledJobReply (d: MethodDescriptor) (job: Job<string option>) : RecordedReply * ServerReply =
         match Job.write d job with
-        | Ok body -> {
-            Status = Job.Accepted
-            Headers = [ "Content-Type", MediaType; "Cache-Control", "no-store" ]
-            Body = Some body
-          }
+        | Ok body ->
+            RecordedReply.Job job,
+            ({
+                Status = Job.Accepted
+                Headers = [ "Content-Type", MediaType; "Cache-Control", "no-store" ]
+                Body = Some body
+            }
+            : ServerReply)
         | Error reason ->
-            errorReply (
+            let err =
                 CallError.Rejected(
                     Category.System,
                     $"the job of {MethodDescriptor.name d} could not be written: {reason}"
                 )
-            )
+
+            RecordedReply.Error err, errorReply err
+
+    /// The reply that starts a job (section 13.1): status 202 and the job document of the job as it stands.
+    let jobReply (d: MethodDescriptor) (job: Job<string option>) : ServerReply = snd (settledJobReply d job)
 
     /// A reply of frames (section 12.2): `produce` is handed a function that writes one frame at the next position
     /// and answers `false` once the caller has gone, after which it writes nothing.
@@ -916,59 +1014,6 @@ module Server =
             }
     }
 
-    /// Admit a call read from a request of a call-like route, then hand its context on; whatever the host raises is
-    /// `failed`.
-    let private admitted
-        (host: ServerHost<'Principal, 'Context>)
-        (principal: 'Principal)
-        (admission: Admission)
-        (next: 'Context -> Async<ServerAnswer>)
-        : Async<ServerAnswer> =
-        async {
-            try
-                let! decided = host.Admit principal admission
-
-                match decided with
-                | Error refused -> return ServerAnswer.Reply(errorReply refused)
-                | Ok context -> return! next context
-            with _ ->
-                return ServerAnswer.Reply failed
-        }
-
-    /// One resolved call of a batch, answered as the same call alone would be (section 11.3).
-    let private batchCallEntry
-        (host: ServerHost<'Principal, 'Context>)
-        (principal: 'Principal)
-        (call: BatchCall)
-        (entry: DispatchEntry<'Context>)
-        : Async<CallReply> =
-        async {
-            let d = entry.Method
-
-            match Negotiation.serve d.Method.Serves (Some call.Schema) with
-            | Error unsupported -> return Error unsupported
-            | Ok version ->
-                try
-                    match entry.Read(Canonical.write Rendering.CrossHost call.Arguments) with
-                    | Error refused -> return Error(sendable refused)
-                    | Ok read ->
-                        let! decided =
-                            host.Admit principal {
-                                Method = d
-                                Version = version
-                                Arguments = read.Arguments
-                                Key = call.Key
-                            }
-
-                        match decided with
-                        | Error refused -> return Error(sendable refused)
-                        | Ok context ->
-                            let! answer = read.Run context
-                            return settled d answer
-                with _ ->
-                    return Error(CallError.Rejected(Category.System, "the host failed"))
-        }
-
     /// Run one batch call while isolating per-call exceptions (as `system` rejections) and per-call internal
     /// cancellations (as `Cancelled` envelopes when `ct` itself was not cancelled), propagating cancellation only when
     /// the outer batch request's `CancellationToken` has been cancelled.
@@ -984,7 +1029,7 @@ module Server =
                         if ct.IsCancellationRequested then
                             ccont (OperationCanceledException())
                         else
-                            resume (Error(CallError.Rejected(Category.System, "the host failed")))),
+                            resume (Error hostFailed)),
                     (fun oce ->
                         if ct.IsCancellationRequested then
                             ccont oce
@@ -992,6 +1037,45 @@ module Server =
                             resume (Error CallError.Cancelled)),
                     ct
                 ))
+
+    /// One resolved call of a batch, answered as the same call alone would be (section 11.3).
+    let private batchCallEntry
+        (ct: Threading.CancellationToken)
+        (host: ServerHost<'Principal, 'Context>)
+        (principal: 'Principal)
+        (call: BatchCall)
+        (entry: DispatchEntry<'Context>)
+        : Async<CallReply> =
+        async {
+            let d = entry.Method
+
+            match Negotiation.serve d.Method.Serves (Some call.Schema) with
+            | Error unsupported -> return Error unsupported
+            | Ok version ->
+                try
+                    match entry.Read(Canonical.write Rendering.CrossHost call.Arguments) with
+                    | Error refused -> return Error(sendable refused)
+                    | Ok read ->
+                        let admission: Admission = {
+                            Method = d
+                            Version = version
+                            Arguments = read.Arguments
+                            Key = call.Key
+                        }
+
+                        let! decided = host.Admit principal admission
+
+                        match decided with
+                        | AdmissionResult.Refuse refused -> return Error(sendable refused)
+                        | AdmissionResult.Replay recorded -> return settledRecordedCall d recorded
+                        | AdmissionResult.Run context ->
+                            let! rawAnswer = guardBatchCall ct (read.Run context)
+                            let finalReply = settled d rawAnswer
+                            do! host.Complete principal admission (outcomeOfCallReply finalReply)
+                            return finalReply
+                with _ ->
+                    return Error hostFailed
+        }
 
     let private isReadOnlyEffect (entry: DispatchEntry<'Context>) : bool =
         match entry.Method.Method.Effect.Host with
@@ -1210,11 +1294,12 @@ module Server =
                         | BatchSegment.ReadSpan items ->
                             let span =
                                 items
-                                |> Array.map (fun (idx, call, entry) -> idx, batchCallEntry host principal call entry)
+                                |> Array.map (fun (idx, call, entry) ->
+                                    idx, batchCallEntry ct host principal call entry)
 
                             do! runReadSpan ct limit replies span
                         | BatchSegment.Barrier(idx, call, Some entry) ->
-                            let! reply = guardBatchCall ct (batchCallEntry host principal call entry)
+                            let! reply = guardBatchCall ct (batchCallEntry ct host principal call entry)
                             replies.[idx] <- reply
                         | BatchSegment.Barrier(idx, call, None) ->
                             replies.[idx] <-
@@ -1252,16 +1337,14 @@ module Server =
                 try
                     return! run emit
                 with _ ->
-                    return Error(CallError.Rejected(Category.System, "the host failed"))
+                    return Error hostFailed
             }
 
             let terminal =
                 match outcome with
                 | _ when broken -> Frame.Failed(CallError.Rejected(Category.System, "a result could not be written"))
                 | Ok() -> Frame.End
-                | Error(CallError.Decode(DecodeSubject.Reply, _)) ->
-                    Frame.Failed(CallError.Rejected(Category.System, "a reply the host relied on could not be read"))
-                | Error e -> Frame.Failed(sendable e)
+                | Error e -> Frame.Failed(settledError e)
 
             let! _ = send terminal
             return ()
@@ -1352,21 +1435,39 @@ module Server =
                             match entry.Read text with
                             | Error refused -> return ServerAnswer.Reply(errorReply refused)
                             | Ok job ->
-                                return!
-                                    admitted
-                                        host
-                                        principal
-                                        {
-                                            Method = d
-                                            Version = version
-                                            Arguments = job.Arguments
-                                            Key = statedKey request.Headers
-                                        }
-                                        (fun context -> async {
-                                            match jobs.Start(principal, d, job.Run context) with
-                                            | Ok started -> return ServerAnswer.Reply(jobReply d started)
-                                            | Error _ -> return ServerAnswer.Reply failed
-                                        })
+                                let admission: Admission = {
+                                    Method = d
+                                    Version = version
+                                    Arguments = job.Arguments
+                                    Key = statedKey request.Headers
+                                }
+
+                                try
+                                    let! decided = host.Admit principal admission
+
+                                    match decided with
+                                    | AdmissionResult.Refuse refused -> return ServerAnswer.Reply(errorReply refused)
+                                    | AdmissionResult.Replay(RecordedReply.Job recordedJob) ->
+                                        return ServerAnswer.Reply(jobReply d recordedJob)
+                                    | AdmissionResult.Replay(RecordedReply.Error err) ->
+                                        return ServerAnswer.Reply(errorReply (settledError err))
+                                    | AdmissionResult.Replay(RecordedReply.Result _) ->
+                                        return ServerAnswer.Reply(errorReply (mismatchError d))
+                                    | AdmissionResult.Run context ->
+                                        let outcome, reply =
+                                            try
+                                                match jobs.Start(principal, d, job.Run context) with
+                                                | Ok started ->
+                                                    let recorded, jobStartReply = settledJobReply d started
+                                                    CallOutcome.Replied recorded, jobStartReply
+                                                | Error _ -> CallOutcome.Replied(RecordedReply.Error hostFailed), failed
+                                            with _ ->
+                                                CallOutcome.Replied(RecordedReply.Error hostFailed), failed
+
+                                        do! host.Complete principal admission outcome
+                                        return ServerAnswer.Reply reply
+                                with _ ->
+                                    return ServerAnswer.Reply failed
             | _, _, Some entry ->
                 let d = entry.Method
 
@@ -1382,19 +1483,35 @@ module Server =
                             match entry.Read text with
                             | Error refused -> return ServerAnswer.Reply(errorReply refused)
                             | Ok stream ->
-                                return!
-                                    admitted
-                                        host
-                                        principal
-                                        {
-                                            Method = d
-                                            Version = version
-                                            Arguments = stream.Arguments
-                                            Key = statedKey request.Headers
-                                        }
-                                        (fun context -> async {
-                                            return ServerAnswer.Streaming(streamOf (stream.Run context))
-                                        })
+                                let admission: Admission = {
+                                    Method = d
+                                    Version = version
+                                    Arguments = stream.Arguments
+                                    Key = statedKey request.Headers
+                                }
+
+                                try
+                                    let! decided = host.Admit principal admission
+
+                                    match decided with
+                                    | AdmissionResult.Refuse refused -> return ServerAnswer.Reply(errorReply refused)
+                                    | AdmissionResult.Replay(RecordedReply.Error err) ->
+                                        return ServerAnswer.Reply(errorReply (settledError err))
+                                    | AdmissionResult.Replay(RecordedReply.Result _ | RecordedReply.Job _) ->
+                                        return ServerAnswer.Reply(errorReply (mismatchError d))
+                                    | AdmissionResult.Run context ->
+                                        let outcome, opened =
+                                            try
+                                                let run = stream.Run context
+                                                CallOutcome.StreamOpened, ServerAnswer.Streaming(streamOf run)
+                                            with _ ->
+                                                CallOutcome.Replied(RecordedReply.Error hostFailed),
+                                                ServerAnswer.Reply failed
+
+                                        do! host.Complete principal admission outcome
+                                        return opened
+                                with _ ->
+                                    return ServerAnswer.Reply failed
             | _ ->
                 let! reply = serve host table principal request
                 return ServerAnswer.Reply reply
