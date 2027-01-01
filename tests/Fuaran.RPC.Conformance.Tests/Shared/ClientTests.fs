@@ -514,4 +514,134 @@ let cases: Case list = [
             [ Some "job-1" ]
             (keyed.Sent
              |> List.map (fun r -> r.Headers |> List.tryFind (fun (n, _) -> n = Batch.KeyHeader) |> Option.map snd))
+
+    case
+        "Client.MaxFrameBytes abandons an oversized stream frame immediately without reading further chunks, and admits it when raised"
+    <| fun expect ->
+        let bigLabel = System.String('L', 4096)
+
+        let itemJson =
+            sprintf """{"bins":[],"label":"%s","onHand":1,"sku":"A-1","status":"Available","unitPrice":"1"}""" bigLabel
+
+        let itemFrame =
+            match
+                Stream.itemValue itemJson
+                |> Result.bind (fun v -> Stream.writeFrame 0 (Frame.Item v))
+            with
+            | Ok bytes -> bytes
+            | Error e -> failwith e
+
+        let endFrame =
+            match Stream.writeFrame 1 Frame.End with
+            | Ok bytes -> bytes
+            | Error e -> failwith e
+
+        let firstChunk = Array.sub itemFrame 0 1024
+        let secondChunk = Array.sub itemFrame 1024 1024
+
+        let restChunk =
+            Array.append (Array.sub itemFrame 2048 (itemFrame.Length - 2048)) endFrame
+
+        let makeTransport (pulled: int ref) (abandoned: bool ref) =
+            { new IHttpTransport with
+                member _.Send _ = async { return failwith "stream called Send" }
+                member _.Stream(_, _) = async { return failwith "stream called Stream" }
+                member _.SendBytes _ = async { return failwith "stream called SendBytes" }
+
+                member _.StreamBytes _ = async {
+                    let chunks = [| firstChunk; secondChunk; restChunk |]
+                    let idx = ref 0
+
+                    return {
+                        HttpByteStream.StatusCode = 200
+                        Headers = [ "Content-Type", "application/json-seq" ]
+                        Next =
+                            fun () -> async {
+                                if idx.Value >= chunks.Length then
+                                    return None
+                                else
+                                    let c = chunks.[idx.Value]
+                                    idx.Value <- idx.Value + 1
+                                    pulled.Value <- pulled.Value + 1
+                                    return Some c
+                            }
+                        Abandon = fun () -> abandoned.Value <- true
+                    }
+                }
+            }
+
+        // Default MaxFrameBytes is 4 MB; lowering to 1500 bytes refuses on chunk 2 without pulling chunk 3.
+        let pulledTight = ref 0
+        let abandonedTight = ref false
+
+        let baseClient =
+            Client.create "https://stock.test/rpc" (makeTransport pulledTight abandonedTight)
+
+        equal expect "default Client.MaxFrameBytes" Stream.DefaultMaxFrameBytes baseClient.MaxFrameBytes
+
+        let tightClient = Client.withMaxFrameBytes 1500 baseClient
+        let tightDelivered = ResizeArray<Types.StockLine>()
+
+        match
+            now (
+                Client.stream
+                    tightClient
+                    (Inventory.Calls.watch { Filter = Types.Filter.All })
+                    (StreamStop())
+                    tightDelivered.Add
+            )
+        with
+        | Error(CallError.Decode(DecodeSubject.Reply, [ refusal ])) ->
+            equal expect "refusal code" DecodeCode.LimitExceeded refusal.Code
+            equal expect "refusal path" [ PathSegment.Index 0 ] refusal.Path
+        | other -> expect (sprintf "expected LimitExceeded reply decode error, got %A" other) false
+
+        equal expect "abandoned immediately" true abandonedTight.Value
+        equal expect "stopped pulling chunks as soon as limit was exceeded" 2 pulledTight.Value
+        equal expect "no item delivered" 0 tightDelivered.Count
+
+        // Raising MaxFrameBytes admits the larger frame and completes cleanly.
+        let pulledWide = ref 0
+        let abandonedWide = ref false
+
+        let wideClient = {
+            Client.create "https://stock.test/rpc" (makeTransport pulledWide abandonedWide) with
+                MaxFrameBytes = 8192
+        }
+
+        let wideDelivered = ResizeArray<Types.StockLine>()
+
+        equal
+            expect
+            "stream succeeds when MaxFrameBytes is raised"
+            (Ok())
+            (now (
+                Client.stream
+                    wideClient
+                    (Inventory.Calls.watch { Filter = Types.Filter.All })
+                    (StreamStop())
+                    wideDelivered.Add
+            ))
+
+        equal expect "item delivered" [ Some bigLabel ] (wideDelivered |> Seq.map _.Label |> List.ofSeq)
+        equal expect "not abandoned on success" false abandonedWide.Value
+
+        // Client.watch enforces client.MaxFrameBytes through the same path.
+        let pulledWatch = ref 0
+        let abandonedWatch = ref false
+
+        let tightWatch =
+            Client.withMaxFrameBytes
+                1500
+                (Client.create "https://stock.test/rpc" (makeTransport pulledWatch abandonedWatch))
+
+        let exportCall = Inventory.Calls.export ()
+
+        match now (Client.watch tightWatch exportCall.Method exportCall.Read "job-1" (StreamStop()) ignore) with
+        | Error(CallError.Decode(DecodeSubject.Reply, [ refusal ])) ->
+            equal expect "watch refusal code" DecodeCode.LimitExceeded refusal.Code
+        | other -> expect (sprintf "expected watch LimitExceeded refusal, got %A" other) false
+
+        equal expect "watch abandoned immediately" true abandonedWatch.Value
+        equal expect "watch stopped pulling chunks" 2 pulledWatch.Value
 ]

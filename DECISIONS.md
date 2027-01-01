@@ -1231,3 +1231,44 @@ stays parked. `JobStore.Forget` removes the handle under the store's lock and ma
 and waking any active waiters outside the lock; when a watched non-terminal job is forgotten with no newer state,
 `$watch` ends with an `error` frame (`CallError.Rejected(Category.NotFound, "no job is held under this handle")`,
 specification sections 13.5 and 13.6) rather than hanging.
+
+## D61 — `Stream.feed` is linear and bounded by `MaxFrameBytes`, and the TypeScript client runtime uses `ByteWriter`, canonical `encJson`, `Object.defineProperty`, and an empty-`serves` guard; D36, D41 and D43 amended (2027-01-01, fuaran-core#860)
+
+**Decided.** In `Fuaran.RPC`, `FrameReader` accumulates open RFC 7464 (`application/json-seq`) frames across chunks as
+persistent owned byte slices with incremental UTF-8 JSON container and string depth tracking rather than copying a single
+`byte[]` byte by byte (`Array.append`), and `Stream` enforces a per-frame byte ceiling on the buffered JSON text between
+`1E` and `0A` (`Stream.DefaultMaxFrameBytes = 4_194_304`, 4 MB). `Stream.feedWithMaxBytes` and `Stream.readWithMaxBytes`
+take an explicit ceiling beside `Stream.feed` and `Stream.read` (which use `DefaultMaxFrameBytes`), refusing immediately
+with `DecodeCode.LimitExceeded` at `[PathSegment.Index position]` as soon as a frame's buffered bytes exceed
+`maxFrameBytes` without buffering more. In `Fuaran.RPC.Client`, `Client` gains `MaxFrameBytes: int` (initialised to
+`Stream.DefaultMaxFrameBytes` in `Client.create`), `Client.withMaxFrameBytes`, and `Client.readStreamWithMaxBytes`
+(called by `Client.stream` and `Client.watch`), abandoning the response stream immediately when a frame crosses the
+client's ceiling without draining remaining chunks.
+
+**Worst-case linear framing across embedded newlines.** Because RFC 7464 permits white space including `0A` inside a
+frame's JSON text while canonical `Fuaran.RPC` frames write none, `Stream.feedWithMaxBytes` tracks whether the open
+frame has seen a non-whitespace token, whether it is inside a string or escape, and its brace/bracket nesting depth. An
+embedded `0A` inside leading white space, a string, or an unclosed object or array is buffered in $O(1)$ without
+materialising or parsing the prefix; once a root value at depth `0` fails to parse at `0A`, the frame is marked dead so
+later `0A` bytes cannot trigger repeated $O(N)$ parses before `1E` or `Stream.finish` reports the section 12.4
+`InvalidJson` refusal.
+
+**TypeScript client runtime (`Templates/client-runtime.ts`, amending D41 and D43).** Four defects in the embedded
+TypeScript runtime are corrected and `tests/goldens/inventory/client.ts` is regenerated:
+
+1. **Resizable `Uint8Array` `ByteWriter`.** Binary CBOR encoding (`textItem`, `mapItem`, `writeValue` for `bytes`) and
+   non-200 error stream draining in `readStream` write through `ByteWriter` (`TypedArray.prototype.set`) instead of
+   `out.push(...bytes)` / `pieces.push(...next.value)`, which overflowed the JavaScript call stack (`RangeError`) on
+   single strings, byte payloads, map keys, or stream chunks above ~65–125 KB.
+2. **Canonical `encJson` before `codec.js` decoding.** `binaryResult`, `readBatchReply`, `itemReader`, and `jobAt` now
+   re-serialise decoded values with `encJson` (matching specification section 2's `.NET ToString("R")` float layout and
+   Ordinal member sorting, and replacing the duplicate `orderText` helper) rather than `JSON.stringify`, which wrote
+   18-to-21-digit whole floats in `[10^17, 10^21)` as bare integer tokens that `codec.js` refused as out-of-range
+   integers.
+3. **`Object.defineProperty` in `fieldsOf`.** Record and union-case decoding in `fieldsOf` (and `union` tag attachment)
+   defines own enumerable data properties via `Object.defineProperty` rather than property assignment `out[key] = …`,
+   matching `map` decoding so a declared field named `"__proto__"` is stored as an own property without invoking
+   `Object.prototype.__proto__`.
+4. **Empty `serves` guard.** `negotiated` and `sendBatchOf` select versions via `firstVersion(serves)` rather than
+   `Math.max(...serves)` (which produced `-Infinity` on `[]`), ending a call with an empty `serves` list unsent in
+   `{ ok: false, error: { $type: "versionUnsupported", served: [] } }` to match F# `Client` (`Negotiation.first`).

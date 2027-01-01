@@ -357,18 +357,26 @@ const failure = <T>(status: number, body: string): Reply<T> => {
 
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
+/** The highest schema version a method serves, or `undefined` when it declares none. */
+const firstVersion = (serves: readonly number[]): number | undefined => {
+  let max: number | undefined;
+  for (const v of serves) if (isInteger(v) && v > 0 && (max === undefined || v > max)) max = v;
+  return max;
+};
+
 /**
  * One attempt sequence under the highest schema version the method serves, and after `versionUnsupported` one more
  * under the highest version the envelope says is served and the method serves too, the first request not having
- * run; the answer to that second request is the outcome, whatever it is (section 7.4).
+ * run; the answer to that second request is the outcome, whatever it is (section 7.4). When `serves` holds no
+ * positive schema version, the call ends unsent in `versionUnsupported`.
  */
 const negotiated = async <T>(serves: readonly number[], at: (version: number) => Promise<Reply<T>>): Promise<Reply<T>> => {
-  const version = Math.max(...serves);
+  const version = firstVersion(serves);
+  if (version === undefined) return fail({ $type: "versionUnsupported", served: [] });
   const outcome = await at(version);
   if (outcome.ok || outcome.error.$type !== "versionUnsupported") return outcome;
   const served = outcome.error.served;
-  const common = serves.filter((v) => served.includes(v));
-  const next = common.length > 0 ? Math.max(...common) : undefined;
+  const next = firstVersion(serves.filter((v) => served.includes(v)));
   return next !== undefined && next !== version ? at(next) : outcome;
 };
 
@@ -737,17 +745,99 @@ const durationTicks = (text: string): bigint | undefined => {
 const isInt64Text = (text: string): boolean => /^(0|-?[1-9]\d*)$/.test(text) && BigInt(text) >= int64Min && BigInt(text) <= int64Max;
 const isDecimalText = (text: string): boolean => /^-?(0|[1-9]\d*)(\.\d*[1-9])?$/.test(text) && text !== "-0";
 
-/** The canonical text of a value of an orderable type (section 3.5): a string, an integer, a boolean or a tuple of them. */
-const orderText = (v: unknown): string =>
-  typeof v === "string"
-    ? '"' + v.replace(/["\\\u0000-\u001f]/g, (ch) => (ch === '"' ? '\\"' : ch === "\\" ? "\\\\" : "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"))) + '"'
-    : Array.isArray(v)
-      ? "[" + v.map(orderText).join(",") + "]"
-      : String(v);
+/** A resizable `Uint8Array` sink so large text, byte and stream chunks never spread onto the JS call stack. */
+class ByteWriter {
+  private buf = new Uint8Array(64);
+  private len = 0;
+
+  private ensure(extra: number): void {
+    const needed = this.len + extra;
+    if (needed <= this.buf.length) return;
+    let cap = this.buf.length;
+    while (cap < needed) cap *= 2;
+    const next = new Uint8Array(cap);
+    next.set(this.buf.subarray(0, this.len));
+    this.buf = next;
+  }
+
+  byte(b: number): void {
+    this.ensure(1);
+    this.buf[this.len++] = b;
+  }
+
+  push(...bs: readonly number[]): void {
+    this.ensure(bs.length);
+    for (let i = 0; i < bs.length; i++) this.buf[this.len++] = bs[i]!;
+  }
+
+  append(bytes: Uint8Array): void {
+    this.ensure(bytes.length);
+    this.buf.set(bytes, this.len);
+    this.len += bytes.length;
+  }
+
+  toBytes(): Uint8Array {
+    return this.buf.slice(0, this.len);
+  }
+}
+
+const encStr = (s: string): string => {
+  if (!/["\\\u0000-\u001f]/.test(s)) return '"' + s + '"';
+  let out = '"';
+  for (const ch of s) {
+    const code = ch.codePointAt(0)!;
+    if (ch === '"') out += '\\"';
+    else if (ch === "\\") out += "\\\\";
+    else if (code < 0x20) out += "\\u" + code.toString(16).padStart(4, "0");
+    else out += ch;
+  }
+  return out + '"';
+};
+
+const encFloat = (n: number): string => {
+  if (Number.isNaN(n)) return '"NaN"';
+  if (n === Infinity) return '"Infinity"';
+  if (n === -Infinity) return '"-Infinity"';
+  if (n === 0) return "0";
+  const [mant, e] = Math.abs(n).toExponential().split("e");
+  const digits = mant!.replace(".", "");
+  const exp = Number(e);
+  const out =
+    exp >= -4 && exp <= 16
+      ? exp >= 0
+        ? digits.length <= exp + 1
+          ? digits + "0".repeat(exp + 1 - digits.length)
+          : digits.slice(0, exp + 1) + "." + digits.slice(exp + 1)
+        : "0." + "0".repeat(-exp - 1) + digits
+      : (digits.length === 1 ? digits : digits[0]! + "." + digits.slice(1)) + "E" + (exp >= 0 ? "+" : "-") + String(Math.abs(exp)).padStart(2, "0");
+  return n < 0 ? "-" + out : out;
+};
+
+/** Render a JSON value in canonical text (section 2), preserving canonical float layout past 2^53 and Ordinal member order. */
+const encJson = (v: unknown): string => {
+  if (v === null || v === undefined) return "null";
+  if (typeof v === "string") return encStr(v);
+  if (typeof v === "boolean") return v ? "true" : "false";
+  if (typeof v === "number") return Number.isSafeInteger(v) ? (v === 0 ? "0" : String(v)) : encFloat(v);
+  if (Array.isArray(v)) return "[" + v.map(encJson).join(",") + "]";
+  const o = v as Record<string, unknown>;
+  return (
+    "{" +
+    Object.keys(o)
+      .sort()
+      .map((k) => encStr(k) + ":" + encJson(o[k]))
+      .join(",") +
+    "}"
+  );
+};
+
+const defineField = (target: Record<string, unknown>, key: string, value: unknown): void => {
+  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+};
 
 /** Values in the canonical order of section 4.10, by their texts' UTF-8 bytes: the index of the first not above the one before it, or -1. */
 const outOfOrder = (values: readonly unknown[]): number => {
-  const texts = values.map((v) => utf8(orderText(v)));
+  const texts = values.map((v) => utf8(encJson(v)));
   return texts.findIndex((t, i) => i > 0 && !lessBytes(texts[i - 1]!, t));
 };
 
@@ -792,7 +882,9 @@ const valueOf = (t: IdlType, item: Item, path: Path): unknown => {
       const union = named(idl().unions, t.name);
       const chosen = union.cases.find((c) => c.tag === tag.v);
       if (chosen === undefined) return raise("UnknownTag", [...path, "$type"], "one of " + union.cases.map((c) => c.tag).join(", "), tag.v);
-      return { $type: tag.v, ...fieldsOf(chosen.fields, item.v, path, ["$type"]) };
+      const out = fieldsOf(chosen.fields, item.v, path, ["$type"]);
+      defineField(out, "$type", tag.v);
+      return out;
     }
     case "list":
       return item.k === "array" ? item.v.map((element, i) => valueOf(t.of as IdlType, element, [...path, i])) : wrongKind(path, "an array", item);
@@ -806,7 +898,7 @@ const valueOf = (t: IdlType, item: Item, path: Path): unknown => {
       if (item.k !== "map") return wrongKind(path, "a map", item);
       // Defined, not assigned, so that a key such as `__proto__` is a member like any other.
       const out: Record<string, unknown> = {};
-      for (const [key, value] of item.v) Object.defineProperty(out, key, { value: valueOf(t.values!, value, [...path, key]), enumerable: true, writable: true, configurable: true });
+      for (const [key, value] of item.v) defineField(out, key, valueOf(t.values!, value, [...path, key]));
       return out;
     }
     case "set": {
@@ -837,65 +929,67 @@ const fieldsOf = (fields: readonly IdlField[], entries: readonly (readonly [stri
     if (skip.includes(key)) continue;
     const declared = fields.find((f) => f.name === key);
     if (declared === undefined) return raise("UndeclaredMember", [...path, key], "a declared member", key);
-    out[key] = valueOf(declared.type, value, [...path, key]);
+    defineField(out, key, valueOf(declared.type, value, [...path, key]));
   }
   const missing = fields.find((f) => f.optionality.$type === "required" && !has(out, f.name));
   return missing === undefined ? out : raise("MissingField", [...path, missing.name], "the member " + missing.name, "no such member");
 };
 
 /** The bytes of one item's head (section 10.2): its major type and its argument, in the fewest bytes. */
-const head = (major: number, n: bigint, out: number[]): void => {
+const head = (major: number, n: bigint, out: ByteWriter): void => {
   const m = major << 5;
-  if (n < 24n) out.push(m | Number(n));
+  if (n < 24n) out.byte(m | Number(n));
   else if (n < 0x100n) out.push(m | 24, Number(n));
   else if (n < 0x10000n) out.push(m | 25, Number(n >> 8n), Number(n & 255n));
   else if (n < 0x100000000n) out.push(m | 26, ...[24n, 16n, 8n, 0n].map((s) => Number((n >> s) & 255n)));
   else out.push(m | 27, ...[56n, 48n, 40n, 32n, 24n, 16n, 8n, 0n].map((s) => Number((n >> s) & 255n)));
 };
 
-const integer = (n: bigint, out: number[]): void => (n >= 0n ? head(0, n, out) : head(1, -1n - n, out));
+const integer = (n: bigint, out: ByteWriter): void => (n >= 0n ? head(0, n, out) : head(1, -1n - n, out));
 
-const textItem = (s: string, out: number[]): void => {
+const textItem = (s: string, out: ByteWriter): void => {
   const bytes = utf8(s);
   head(3, BigInt(bytes.length), out);
-  out.push(...bytes);
+  out.append(bytes);
 };
 
-const floatItem = (x: number, out: number[]): void => {
+const floatItem = (x: number, out: ByteWriter): void => {
   const half = halfOf(x);
   if (half !== undefined) {
     out.push(0xf9, half >> 8, half & 255);
   } else if (Math.fround(x) === x) {
     const v = new DataView(new ArrayBuffer(4));
     v.setFloat32(0, x);
-    out.push(0xfa, ...new Uint8Array(v.buffer));
+    out.byte(0xfa);
+    out.append(new Uint8Array(v.buffer));
   } else {
     const v = new DataView(new ArrayBuffer(8));
     v.setFloat64(0, x);
-    out.push(0xfb, ...new Uint8Array(v.buffer));
+    out.byte(0xfb);
+    out.append(new Uint8Array(v.buffer));
   }
 };
 
 const unwritable = (path: Path, what: string): never => raise("WrongKind", path, what, "a value of another kind");
 
 /** A map's entries written in the order of their keys' encoded bytes, head included, so shorter keys first (section 10.2). */
-const mapItem = (entries: readonly (readonly [string, (out: number[]) => void])[], out: number[]): void => {
+const mapItem = (entries: readonly (readonly [string, (out: ByteWriter) => void])[], out: ByteWriter): void => {
   const keyed = entries
     .map(([key, write]) => {
-      const spelling: number[] = [];
+      const spelling = new ByteWriter();
       textItem(key, spelling);
-      return [Uint8Array.from(spelling), write] as const;
+      return [spelling.toBytes(), write] as const;
     })
     .sort((a, b) => (lessBytes(a[0], b[0]) ? -1 : lessBytes(b[0], a[0]) ? 1 : 0));
   head(5, BigInt(keyed.length), out);
   for (const [spelling, write] of keyed) {
-    out.push(...spelling);
+    out.append(spelling);
     write(out);
   }
 };
 
 /** Write the item of a JSON value at a declared type (section 10.3); a value of another kind is refused at its path. */
-const writeValue = (t: IdlType, v: unknown, path: Path, out: number[]): void => {
+const writeValue = (t: IdlType, v: unknown, path: Path, out: ByteWriter): void => {
   switch (t.$type) {
     case "str":
     case "enum":
@@ -907,14 +1001,14 @@ const writeValue = (t: IdlType, v: unknown, path: Path, out: number[]): void => 
       if (v === "NaN" || v === "Infinity" || v === "-Infinity") return floatItem(Number(v), out);
       return typeof v === "number" ? floatItem(v, out) : unwritable(path, "a number");
     case "bool":
-      return typeof v === "boolean" ? void out.push(v ? 0xf5 : 0xf4) : unwritable(path, "true or false");
+      return typeof v === "boolean" ? out.byte(v ? 0xf5 : 0xf4) : unwritable(path, "true or false");
     case "int64":
       return typeof v === "string" && isInt64Text(v) ? integer(BigInt(v), out) : unwritable(path, "a 64-bit integer's text");
     case "bytes": {
       const bytes = typeof v === "string" ? unbase64(v) : undefined;
       if (bytes === undefined) return unwritable(path, "base64");
       head(2, BigInt(bytes.length), out);
-      return void out.push(...bytes);
+      return out.append(bytes);
     }
     case "timeOfDay": {
       const ticks = typeof v === "string" ? timeOfDayTicks(v) : undefined;
@@ -944,7 +1038,7 @@ const writeValue = (t: IdlType, v: unknown, path: Path, out: number[]): void => 
       return v.forEach((element, i) => writeValue(components[i]!, element, [...path, i], out));
     }
     case "map":
-      return isObject(v) ? mapItem(Object.entries(v).map(([key, value]) => [key, (o: number[]) => writeValue(t.values!, value, [...path, key], o)] as const), out) : unwritable(path, "an object");
+      return isObject(v) ? mapItem(Object.entries(v).map(([key, value]) => [key, (o: ByteWriter) => writeValue(t.values!, value, [...path, key], o)] as const), out) : unwritable(path, "an object");
     case "keyedMap":
       if (!Array.isArray(v)) return unwritable(path, "an array");
       head(4, BigInt(v.length), out);
@@ -959,8 +1053,8 @@ const writeValue = (t: IdlType, v: unknown, path: Path, out: number[]): void => 
   }
 };
 
-const writeFields = (fields: readonly IdlField[], v: Record<string, unknown>, path: Path, extra: readonly (readonly [string, (out: number[]) => void])[], out: number[]): void => {
-  const present = fields.filter((f) => has(v, f.name)).map((f) => [f.name, (o: number[]) => writeValue(f.type, v[f.name], [...path, f.name], o)] as const);
+const writeFields = (fields: readonly IdlField[], v: Record<string, unknown>, path: Path, extra: readonly (readonly [string, (out: ByteWriter) => void])[], out: ByteWriter): void => {
+  const present = fields.filter((f) => has(v, f.name)).map((f) => [f.name, (o: ByteWriter) => writeValue(f.type, v[f.name], [...path, f.name], o)] as const);
   mapItem([...extra, ...present], out);
 };
 
@@ -979,16 +1073,16 @@ export const binaryArguments = (call: { readonly contract: string; readonly meth
   if (j === undefined) return invalidText([], "the arguments document");
   const fields = methodOf(call.contract, call.method).arguments;
   return guarded(() => {
-    const out: number[] = [];
+    const out = new ByteWriter();
     if (!isObject(j.value)) unwritable([], "an object");
     writeFields(fields, j.value as Record<string, unknown>, [], [], out);
-    return Uint8Array.from(out);
+    return out.toBytes();
   });
 };
 
 /** The canonical JSON value a binary result stands for, at the method's declared result type (section 10.4), as text for the codec. */
 export const binaryResult = (call: { readonly contract: string; readonly method: string }, bytes: Uint8Array): Read<string> =>
-  guarded(() => JSON.stringify(valueOf(methodOf(call.contract, call.method).result, readItem(bytes), [])));
+  guarded(() => encJson(valueOf(methodOf(call.contract, call.method).result, readItem(bytes), [])));
 
 const cbor = "application/cbor";
 
@@ -1077,7 +1171,7 @@ export const readBatchReply = (readers: readonly ((body: string | null) => Reply
       const inner = required(r.value, at, t.value === "result" ? "value" : "error");
       if (!inner.ok) return inner;
       if (t.value === "result") {
-        const value = read(JSON.stringify(inner.value));
+        const value = read(encJson(inner.value));
         answers.push(value.ok ? { ok: true, value } : { ok: false, refusal: under([...at, "value"], refusalOfReply(value.error)) });
       } else {
         const envelope = envelopeAt(inner.value, [...at, "error"]);
@@ -1124,11 +1218,18 @@ const declaredAlone = (call: Call<unknown>): boolean =>
 const sendBatchOf = async (http: Http, base: string, items: readonly BatchItem<unknown>[]): Promise<Reply<unknown>[]> => {
   if (items.length > MaxCalls) {
     const replies: Reply<unknown>[] = [];
-    for (let i = 0; i < items.length; i += MaxCalls) replies.push(...(await sendBatchOf(http, base, items.slice(i, i + MaxCalls))));
+    for (let i = 0; i < items.length; i += MaxCalls) {
+      for (const reply of await sendBatchOf(http, base, items.slice(i, i + MaxCalls))) replies.push(reply);
+    }
     return replies;
   }
   const outcomes: (Reply<unknown> | undefined)[] = items.map(() => undefined);
-  const sendable = items.map((item, at) => ({ at, item, version: Math.max(...item.call.serves) }));
+  const sendable: { readonly at: number; readonly item: BatchItem<unknown>; readonly version: number }[] = [];
+  items.forEach((item, at) => {
+    const version = firstVersion(item.call.serves);
+    if (version === undefined) outcomes[at] = fail({ $type: "versionUnsupported", served: [] });
+    else sendable.push({ at, item, version });
+  });
   const sendAlone = async (list: typeof sendable, version?: (s: (typeof sendable)[number]) => number) => {
     for (const s of list) outcomes[s.at] = await alone(http, base, s.item.call, s.item.key, version?.(s));
   };
@@ -1147,8 +1248,7 @@ const sendBatchOf = async (http: Http, base: string, items: readonly BatchItem<u
         const outcome = outcomes[s.at];
         if (outcome === undefined || outcome.ok || outcome.error.$type !== "versionUnsupported") return [];
         const served = outcome.error.served;
-        const common = s.item.call.serves.filter((v) => served.includes(v));
-        const next = common.length > 0 ? Math.max(...common) : s.version;
+        const next = firstVersion(s.item.call.serves.filter((v) => served.includes(v))) ?? s.version;
         return next === s.version ? [] : [{ ...s, version: next }];
       });
       if (again.length === 1) await sendAlone(again, (s) => s.version);
@@ -1274,7 +1374,7 @@ export const frameReader = <T>(itemOf: (value: unknown) => Read<T>): FrameReader
 const itemReader =
   <T>(read: (text: string) => Reply<T>) =>
   (value: unknown): Read<T> => {
-    const r = read(JSON.stringify(value));
+    const r = read(encJson(value));
     return r.ok ? r : { ok: false, refusal: refusalOfReply(r.error) };
   };
 
@@ -1296,7 +1396,7 @@ const readStream = async <T>(response: StreamHttpResponse, itemOf: (value: unkno
       close();
       return fail(decodeError("reply", { code: "InvalidJson", path: [], expected: "a stream, application/json-seq", message: "a reply of another media type" }));
     }
-    const pieces: number[] = [];
+    const pieces = new ByteWriter();
     try {
       for (;;) {
         const next = await Promise.race([iterator.next(), stopping.then(() => undefined)]);
@@ -1305,12 +1405,12 @@ const readStream = async <T>(response: StreamHttpResponse, itemOf: (value: unkno
           return cancelled;
         }
         if (next.done) break;
-        pieces.push(...next.value);
+        pieces.append(next.value);
       }
     } catch (e) {
       return stopped() ? cancelled : fail({ $type: "transport", message: message(e) });
     }
-    return failure(response.status, textOf(Uint8Array.from(pieces)) ?? "");
+    return failure(response.status, textOf(pieces.toBytes()) ?? "");
   }
   const reader = frameReader(itemOf);
   let terminal: Reply<void> | undefined;
@@ -1413,7 +1513,7 @@ const jobAt = <T>(reader: JobReader<T>, j: unknown, at: Path): Read<Job<T>> => {
       return job({ $type: "running", progress });
     }
     case "succeeded": {
-      const result = has(o.value, "result") ? reader.readResult(JSON.stringify(o.value["result"])) : reader.readResult(null);
+      const result = has(o.value, "result") ? reader.readResult(encJson(o.value["result"])) : reader.readResult(null);
       if (result.ok) return job({ $type: "succeeded", result: result.value });
       if (!has(o.value, "result")) return refuse("MissingField", [...at, "result"], "the member result", "no such member");
       return { ok: false, refusal: under([...at, "result"], refusalOfReply(result.error)) };
