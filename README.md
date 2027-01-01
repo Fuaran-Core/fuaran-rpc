@@ -351,3 +351,6 @@ npm package, the TypeScript compiler, at the version and integrity hash
 `STABILITY.md` records each version and how a change moves it; `DECISIONS.md` records the design decisions.
 [`docs/request-cost-of-typed-calls.md`](docs/request-cost-of-typed-calls.md) measures what one typed call costs a
 server: the core behind Kestrel, behind a table of 100 patterns, and with its handler a typed function or a program.
+[`docs/page-cost-of-typed-calls.md`](docs/page-cost-of-typed-calls.md) measures what typed calls cost a Fable browser
+page: bundle bytes by package and module (with binary, stream and `Fuaran.RPC.MVU` additions) and module-load startup
+CPU time.
