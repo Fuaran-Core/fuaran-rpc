@@ -8,21 +8,33 @@ open System
 open System.Collections.Concurrent
 open System.Diagnostics
 open System.IO
+open System.IO.Pipelines
+open System.Net
 open System.Net.Http
+open System.Security.Claims
 open System.Text
 open System.Threading
 open System.Threading.Tasks
 open System.Xml.Linq
+open Fuaran.Core
 open Fuaran.RPC
 open Fuaran.RPC.AspNetCore
 open Fuaran.RPC.Tests
 open Fuaran.RPC.Tests.Check
 open Fuaran.Transport
 open Microsoft.AspNetCore.Builder
+open Microsoft.AspNetCore.Hosting
+open Microsoft.AspNetCore.Hosting.Server
+open Microsoft.AspNetCore.Hosting.Server.Features
 open Microsoft.AspNetCore.Http
 open Microsoft.AspNetCore.Http.Features
+open Microsoft.AspNetCore.HttpOverrides
+open Microsoft.AspNetCore.Server.Kestrel.Core
 open Microsoft.AspNetCore.TestHost
+open Microsoft.Extensions.DependencyInjection
+open Microsoft.Extensions.Hosting
 open Microsoft.Extensions.Logging
+open Microsoft.Extensions.Primitives
 open Sample.Stock
 
 type private Principal = { Name: string; Holds: string list }
@@ -312,6 +324,266 @@ let private startRig (configure: WebApplication -> unit) : TestRig =
     app.StartAsync().GetAwaiter().GetResult()
     let http = app.GetTestClient()
     new TestRig(app, http)
+
+type private LogRecord = {
+    Category: string
+    Level: LogLevel
+    Message: string
+    Exception: exn option
+}
+
+type private RecordingLoggerProvider(records: ConcurrentQueue<LogRecord>) =
+    interface ILoggerProvider with
+        member _.CreateLogger(categoryName: string) =
+            { new ILogger with
+                member _.BeginScope<'TState when 'TState: not null>(_state: 'TState) =
+                    { new IDisposable with
+                        member _.Dispose() = ()
+                    }
+
+                member _.IsEnabled(_logLevel: LogLevel) = true
+
+                member _.Log<'TState>
+                    (
+                        logLevel: LogLevel,
+                        _eventId: EventId,
+                        state: 'TState,
+                        ex: exn | null,
+                        formatter: Func<'TState, exn | null, string>
+                    ) =
+                    let msg =
+                        if isNull (box formatter) then
+                            string state
+                        else
+                            formatter.Invoke(state, ex)
+
+                    records.Enqueue {
+                        Category = categoryName
+                        Level = logLevel
+                        Message = msg
+                        Exception = Option.ofObj ex
+                    }
+            }
+
+        member _.Dispose() = ()
+
+let private startRigWithLogging (records: ConcurrentQueue<LogRecord>) (configure: WebApplication -> unit) : TestRig =
+    let builder = WebApplication.CreateBuilder()
+    builder.WebHost.UseTestServer() |> ignore
+    builder.Logging.ClearProviders() |> ignore
+    builder.Logging.AddProvider(new RecordingLoggerProvider(records)) |> ignore
+    builder.Logging.SetMinimumLevel(LogLevel.Trace) |> ignore
+    let app = builder.Build()
+    configure app
+    app.StartAsync().GetAwaiter().GetResult()
+    let http = app.GetTestClient()
+    new TestRig(app, http)
+
+/// Live Kestrel HTTP/1.1 loopback host on an ephemeral `127.0.0.1:0` port.
+type private KestrelRig(app: WebApplication, http: HttpClient, baseUrl: string) =
+    member _.App = app
+    member _.Http = http
+    member _.BaseUrl = baseUrl
+
+    member _.ClientFor(caller: string, ?prefix: string) : Client =
+        let root =
+            match prefix with
+            | Some p when p <> "" -> baseUrl.TrimEnd '/' + "/" + p.Trim '/'
+            | _ -> baseUrl.TrimEnd '/'
+
+        {
+            Client.create root (httpClientTransport http) with
+                Headers = [ "X-Caller", caller ]
+        }
+
+    interface IDisposable with
+        member _.Dispose() =
+            http.Dispose()
+
+            try
+                app.StopAsync().GetAwaiter().GetResult()
+            with _ ->
+                ()
+
+            app.DisposeAsync().AsTask().GetAwaiter().GetResult()
+
+let private startKestrelRig
+    (configureKestrel: KestrelServerOptions -> unit)
+    (records: ConcurrentQueue<LogRecord> option)
+    (configure: WebApplication -> unit)
+    : KestrelRig =
+    let builder = WebApplication.CreateBuilder()
+
+    builder.WebHost.ConfigureKestrel(fun opts ->
+        opts.Listen(IPAddress.Loopback, 0, fun listen -> listen.Protocols <- HttpProtocols.Http1)
+
+        configureKestrel opts)
+    |> ignore
+
+    builder.Logging.ClearProviders() |> ignore
+
+    match records with
+    | Some q ->
+        builder.Logging.AddProvider(new RecordingLoggerProvider(q)) |> ignore
+        builder.Logging.SetMinimumLevel(LogLevel.Trace) |> ignore
+    | None -> ()
+
+    let app = builder.Build()
+    configure app
+    app.StartAsync().GetAwaiter().GetResult()
+
+    let server = app.Services.GetRequiredService<IServer>()
+    let addresses = server.Features.Get<IServerAddressesFeature>()
+
+    let baseUrl =
+        match addresses with
+        | null -> failwith "Kestrel exposed no IServerAddressesFeature"
+        | feat ->
+            feat.Addresses
+            |> Seq.tryHead
+            |> Option.defaultWith (fun () -> failwith "Kestrel bound no addresses")
+
+    let handler = new SocketsHttpHandler(UseProxy = false)
+    let http = new HttpClient(handler)
+    http.DefaultRequestVersion <- HttpVersion.Version11
+    http.DefaultVersionPolicy <- HttpVersionPolicy.RequestVersionExact
+    new KestrelRig(app, http, baseUrl)
+
+/// Stream wrapper counting bytes read, to verify pre-body checks and `ContentLength` fast-fail read zero bytes.
+type private CountingStream(inner: Stream) =
+    inherit Stream()
+    let mutable bytesRead = 0L
+    member _.BytesRead = Volatile.Read(&bytesRead)
+    override _.CanRead = inner.CanRead
+    override _.CanSeek = inner.CanSeek
+    override _.CanWrite = false
+    override _.Length = inner.Length
+
+    override _.Position
+        with get () = inner.Position
+        and set value = inner.Position <- value
+
+    override _.Flush() = inner.Flush()
+
+    override _.Read(buffer, offset, count) =
+        let n = inner.Read(buffer, offset, count)
+        Interlocked.Add(&bytesRead, int64 n) |> ignore
+        n
+
+    override _.ReadAsync(buffer: Memory<byte>, ct: CancellationToken) =
+        ValueTask<int>(
+            task {
+                let! n = inner.ReadAsync(buffer, ct)
+                Interlocked.Add(&bytesRead, int64 n) |> ignore
+                return n
+            }
+        )
+
+    override _.Seek(offset, origin) = inner.Seek(offset, origin)
+    override _.SetLength(value) = inner.SetLength(value)
+    override _.Write(_, _, _) = raise (NotSupportedException())
+
+/// Response body stream that fails with `IOException` on the second non-empty write while `RequestAborted` stays unset.
+type private FailOnNthWriteStream(inner: Stream, failOnWrite: int) =
+    inherit Stream()
+    let mutable writes = 0
+    override _.CanRead = false
+    override _.CanSeek = false
+    override _.CanWrite = true
+    override _.Length = inner.Length
+
+    override _.Position
+        with get () = inner.Position
+        and set value = inner.Position <- value
+
+    override _.Flush() = inner.Flush()
+    override _.FlushAsync(ct) = inner.FlushAsync(ct)
+    override _.Read(_, _, _) = raise (NotSupportedException())
+    override _.Seek(_, _) = raise (NotSupportedException())
+    override _.SetLength(_) = raise (NotSupportedException())
+
+    override _.Write(buffer, offset, count) =
+        if count > 0 && Interlocked.Increment(&writes) >= failOnWrite then
+            raise (IOException("simulated mid-stream transport failure"))
+
+        inner.Write(buffer, offset, count)
+
+    override _.WriteAsync(buffer: ReadOnlyMemory<byte>, ct: CancellationToken) =
+        if buffer.Length > 0 && Interlocked.Increment(&writes) >= failOnWrite then
+            ValueTask.FromException(IOException("simulated mid-stream transport failure"))
+        else
+            inner.WriteAsync(buffer, ct)
+
+type private FailingBodyFeature(inner: IHttpResponseBodyFeature, failingStream: Stream) =
+    let mutable started = false
+    member _.HasStarted = started
+
+    interface IHttpResponseBodyFeature with
+        member _.Stream = failingStream
+        member _.Writer = PipeWriter.Create(failingStream)
+        member _.DisableBuffering() = inner.DisableBuffering()
+
+        member _.StartAsync(ct) =
+            started <- true
+            inner.StartAsync(ct)
+
+        member _.SendFileAsync(path, offset, count, ct) =
+            inner.SendFileAsync(path, offset, count, ct)
+
+        member _.CompleteAsync() = inner.CompleteAsync()
+
+type private ChunkedBytesContent(payload: byte[], mediaType: string) as this =
+    inherit HttpContent()
+
+    do this.Headers.ContentType <- Headers.MediaTypeHeaderValue(mediaType)
+
+    override _.SerializeToStreamAsync(stream: Stream, _context: TransportContext | null) = task {
+        let chunkSize = 1024
+        let mutable offset = 0
+
+        while offset < payload.Length do
+            let count = min chunkSize (payload.Length - offset)
+            do! stream.WriteAsync(payload, offset, count)
+            do! stream.FlushAsync()
+            offset <- offset + count
+    }
+
+    override _.TryComputeLength(length: byref<int64>) =
+        length <- 0L
+        false
+
+let private billingContractText =
+    """{"contracts":[{"methods":[{"arguments":[],"authority":["billing.read"],"effect":{"determinism":"deterministic","host":"readsHost"},"id":"ping","result":{"$type":"str"},"serves":[1]}],"name":"Billing"}],"defaults":[],"enums":[],"harden":{"gatedKind":"","placeholderField":"","placeholderKind":"","textLiteralCase":"","textLiteralField":"","transparentUnions":[],"valueLiteralCase":"","valueLiteralField":""},"kinds":[],"nodeFields":[],"records":[],"unions":[],"version":1}"""
+
+let private billingPingBinding: MethodBinding<unit, string> =
+    let doc =
+        match ContractDocument.read billingContractText with
+        | Ok d -> d
+        | Error err -> failwithf "billing test contract failed to read: %A" err
+
+    let methodDesc =
+        match ContractDocument.tryMethod doc "Billing" "ping" with
+        | Some d -> d
+        | None -> failwith "Billing.ping missing"
+
+    {
+        Method = methodDesc
+        EncodeArguments = fun () -> JObj []
+        DecodeArguments = fun _ -> Ok()
+        Result =
+            ResultBinding.Value(
+                (fun s -> JStr s),
+                (function
+                | JStr s -> Ok s
+                | _ -> Error(DecodeError.make DecodeCode.InvalidJson "a string" "non-string"))
+            )
+    }
+
+let private billingTableOf (reply: string) : ServerTable<string> =
+    let entry =
+        DispatchEntry.ofBinding billingPingBinding (fun _ () -> async { return Ok reply })
+
+    Server.register [ entry ] |> Result.defaultWith (failwithf "%A")
 
 let private runAsync (work: Async<unit>) : unit =
     Async.RunSynchronously(work, timeout = 15000)
@@ -997,8 +1269,15 @@ let adapterCases: Case list = [
     <| fun expect ->
         runAsync (
             async {
-                use bothRunning = new CountdownEvent(2)
-                use releaseBoth = new ManualResetEventSlim(false)
+                let job1Running =
+                    TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                let job2Running =
+                    TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                let releaseBoth =
+                    TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
                 let mutable jobIndex = 0
                 let baseImpl = defaultImplementation ()
 
@@ -1011,13 +1290,20 @@ let adapterCases: Case list = [
                                 let progress = if which = 1 then 0.3 else 0.7
                                 let payload = if which = 1 then [| 10uy; 11uy |] else [| 20uy; 21uy |]
                                 report progress
-                                bothRunning.Signal() |> ignore
-                                let entered = releaseBoth.Wait(TimeSpan.FromSeconds 5.0)
 
-                                if not entered then
-                                    return Error(CallError.Rejected(Category.System, "jobs did not overlap"))
+                                if which = 1 then
+                                    job1Running.TrySetResult() |> ignore
                                 else
+                                    job2Running.TrySetResult() |> ignore
+
+                                let! winner =
+                                    Task.WhenAny(releaseBoth.Task, Task.Delay(TimeSpan.FromSeconds 5.0))
+                                    |> Async.AwaitTask
+
+                                if Object.ReferenceEquals(winner, releaseBoth.Task) then
                                     return Ok payload
+                                else
+                                    return Error(CallError.Rejected(Category.System, "jobs did not overlap"))
                             }
                 }
 
@@ -1047,9 +1333,13 @@ let adapterCases: Case list = [
                 match startA, startB with
                 | Ok jobA, Ok jobB ->
                     expect "distinct handles" (jobA.Handle <> jobB.Handle)
-                    let overlapped = bothRunning.Wait(TimeSpan.FromSeconds 3.0)
+                    let bothTask = Task.WhenAll(job1Running.Task, job2Running.Task)
+
+                    let! winner = Task.WhenAny(bothTask, Task.Delay(TimeSpan.FromSeconds 5.0)) |> Async.AwaitTask
+
+                    let overlapped = Object.ReferenceEquals(winner, bothTask)
                     expect "both jobs ran concurrently" overlapped
-                    releaseBoth.Set()
+                    releaseBoth.TrySetResult() |> ignore
 
                     let statesA = ResizeArray<Job<byte[]>>()
                     let statesB = ResizeArray<Job<byte[]>>()
@@ -1129,11 +1419,11 @@ let adapterCases: Case list = [
                 let jobs = JobMemory.store<Principal> (fun () -> Guid.NewGuid().ToString "N")
                 let table = tableOf impl
 
-                let identify (ctx: HttpContext) : Async<Result<Principal, CallError>> = async {
+                let identify (ctx: HttpContext) : Async<IdentifyResult<Principal>> = async {
                     match ctx.Request.Headers.TryGetValue "X-Caller" with
                     | true, vs when vs.Count > 0 && vs.[0] = "blocked" ->
-                        return Error(CallError.Rejected(Category.Auth, "caller blocked at edge"))
-                    | _ -> return Ok(principalFromHeader ctx)
+                        return IdentifyResult.Refuse(CallError.Rejected(Category.Auth, "caller blocked at edge"))
+                    | _ -> return IdentifyResult.Principal(principalFromHeader ctx)
                 }
 
                 use rig =
@@ -1383,6 +1673,975 @@ let adapterCases: Case list = [
                     match bobWatch with
                     | Error(CallError.Rejected(Category.NotFound, _)) -> ()
                     | other -> expect $"expected NotFound for bob watch, got %A{other}" false
+            }
+        )
+
+    case "BodyLimit.Unbounded preserves Kestrel MaxRequestBodySize on live Kestrel loopback"
+    <| fun expect ->
+        runAsync (
+            async {
+                let impl = defaultImplementation ()
+                let table = tableOf impl
+                let jobs = JobMemory.store<Principal> (fun () -> Guid.NewGuid().ToString "N")
+                let host = ServerHost.defaults BodyLimit.Unbounded admitByHeader
+                let observedLimit = ref (Nullable<int64>())
+
+                use rig =
+                    startKestrelRig (fun opts -> opts.Limits.MaxRequestBodySize <- Nullable 128L) None (fun app ->
+                        app.Use(
+                            Func<HttpContext, RequestDelegate, Task>(fun ctx next -> task {
+                                do! next.Invoke ctx
+
+                                match ctx.Features.Get<IHttpMaxRequestBodySizeFeature>() with
+                                | null -> ()
+                                | feature -> observedLimit.Value <- feature.MaxRequestBodySize
+                            })
+                        )
+                        |> ignore
+
+                        RpcAdapter.map "/rpc" host jobs table principalFromHeader app |> ignore)
+
+                // Small request within Kestrel's 128-byte limit succeeds and leaves MaxRequestBodySize intact.
+                let client = rig.ClientFor("clerk", "rpc")
+                let! okCount = Client.send client (Inventory.Calls.count ())
+                equal expect "small call under Unbounded" (Ok 7) okCount
+                equal expect "Kestrel MaxRequestBodySize preserved" (Nullable 128L) observedLimit.Value
+
+                // Oversized request exceeding Kestrel's 128-byte limit is rejected with 413 rather than buffered.
+                use bigReq =
+                    new HttpRequestMessage(HttpMethod.Post, rig.BaseUrl.TrimEnd '/' + "/rpc/Inventory/put")
+
+                bigReq.Headers.TryAddWithoutValidation("X-Caller", "clerk") |> ignore
+                bigReq.Headers.TryAddWithoutValidation("Fuaran-Rpc-Schema", "2") |> ignore
+
+                let largeLabel = String('x', 512)
+
+                bigReq.Content <-
+                    new StringContent(
+                        $$$"""{"line":{"bins":["A1"],"label":"{{{largeLabel}}}","onHand":3,"sku":"A-1","status":"Available","unitPrice":"12.5"}}""",
+                        Encoding.UTF8,
+                        "application/json"
+                    )
+
+                use! bigResp = rig.Http.SendAsync bigReq |> Async.AwaitTask
+                equal expect "Kestrel ceiling 413 under Unbounded" 413 (int bigResp.StatusCode)
+                equal expect "Kestrel ceiling still intact after 413" (Nullable 128L) observedLimit.Value
+
+                let! followUp = Client.send client (Inventory.Calls.count ())
+                equal expect "subsequent call after Kestrel 413" (Ok 7) followUp
+            }
+        )
+
+    case
+        "BodyLimit.Bytes Int32.MaxValue, negative clamping, pre-body fast-fail, and ContentLength precheck read zero unnecessary bytes"
+    <| fun expect ->
+        runAsync (
+            async {
+                let impl = defaultImplementation ()
+                let table = tableOf impl
+                let jobs = JobMemory.store<Principal> (fun () -> Guid.NewGuid().ToString "N")
+
+                // 1. Int32.MaxValue does not overflow limit + 1 and serves calls cleanly.
+                let maxHost = ServerHost.defaults (BodyLimit.Bytes Int32.MaxValue) admitByHeader
+
+                use maxRig =
+                    startRig (fun app -> RpcAdapter.map "/rpc" maxHost jobs table principalFromHeader app |> ignore)
+
+                let! maxCount = Client.send (maxRig.ClientFor "clerk") (Inventory.Calls.count ())
+                equal expect "Int32.MaxValue limit count" (Ok 7) maxCount
+
+                // 2. Negative BodyLimit.Bytes clamps to 0 without throwing and returns canonical 413 LimitExceeded.
+                let negHost = ServerHost.defaults (BodyLimit.Bytes -5) admitByHeader
+
+                use negRig =
+                    startRig (fun app -> RpcAdapter.map "/rpc" negHost jobs table principalFromHeader app |> ignore)
+
+                use negReq =
+                    new HttpRequestMessage(HttpMethod.Post, "http://localhost/rpc/Inventory/count")
+
+                negReq.Headers.TryAddWithoutValidation("X-Caller", "clerk") |> ignore
+                negReq.Headers.TryAddWithoutValidation("Fuaran-Rpc-Schema", "2") |> ignore
+                negReq.Content <- new StringContent("{}", Encoding.UTF8, "application/json")
+                use! negResp = negRig.Http.SendAsync negReq |> Async.AwaitTask
+                equal expect "negative limit status" 413 (int negResp.StatusCode)
+                let! negText = negResp.Content.ReadAsStringAsync() |> Async.AwaitTask
+
+                match Envelope.read negText with
+                | Ok(CallError.Decode(DecodeSubject.Arguments, [ d ])) ->
+                    equal expect "negative limit decode code" DecodeCode.LimitExceeded d.Code
+                    expect "negative limit reports clamped 0 bytes" (d.Expected.Contains "0 bytes")
+                | other -> expect $"expected LimitExceeded for negative limit, got %A{other}" false
+
+                // 3. Pre-body checks (404/405/415) and ContentLength > limit read zero bytes from Request.Body.
+                let smallHost = ServerHost.defaults (BodyLimit.Bytes 16) admitByHeader
+
+                let runDirect (method: string) (path: string) (contentType: string) (payload: string) = async {
+                    let payloadBytes = Encoding.UTF8.GetBytes payload
+                    use counting = new CountingStream(new MemoryStream(payloadBytes))
+                    let ctx = DefaultHttpContext()
+                    ctx.Request.Method <- method
+                    ctx.Request.Path <- PathString path
+                    ctx.Request.Protocol <- HttpProtocol.Http11
+                    ctx.Request.ContentLength <- Nullable(int64 payloadBytes.Length)
+                    ctx.Request.Headers.["Content-Type"] <- StringValues contentType
+                    ctx.Request.Headers.["Fuaran-Rpc-Schema"] <- StringValues "2"
+                    ctx.Request.Body <- counting
+                    use replyBuf = new MemoryStream()
+                    ctx.Response.Body <- replyBuf
+                    let route = RpcAdapter.tryRoute "/rpc" ctx |> Option.defaultValue ""
+                    do! RpcAdapter.serve smallHost jobs table clerk route ctx
+                    return ctx.Response.StatusCode, counting.BytesRead, ctx.Response.Headers.Connection.ToString()
+                }
+
+                let largePayload = String('a', 512)
+                let! st404, read404, _ = runDirect "POST" "/rpc/Inventory/unknown" "application/json" largePayload
+                equal expect "unknown route 404" 404 st404
+                equal expect "unknown route reads 0 bytes" 0L read404
+
+                let! st405, read405, _ = runDirect "GET" "/rpc/Inventory/count" "application/json" largePayload
+                equal expect "non-POST 405" 405 st405
+                equal expect "non-POST reads 0 bytes" 0L read405
+
+                let! st415, read415, _ = runDirect "POST" "/rpc/Inventory/count" "text/plain" largePayload
+                equal expect "wrong media type 415" 415 st415
+                equal expect "wrong media type reads 0 bytes" 0L read415
+
+                let! st413, read413, conn413 = runDirect "POST" "/rpc/Inventory/count" "application/json" largePayload
+                equal expect "ContentLength fast-fail 413" 413 st413
+                equal expect "ContentLength fast-fail reads 0 bytes" 0L read413
+                equal expect "413 sets Connection: close" "close" conn413
+            }
+        )
+
+    case "live Kestrel HTTP/1.1 keep-alive 413 sets Connection: close and a subsequent valid call succeeds cleanly"
+    <| fun expect ->
+        runAsync (
+            async {
+                let impl = defaultImplementation ()
+                let table = tableOf impl
+                let jobs = JobMemory.store<Principal> (fun () -> Guid.NewGuid().ToString "N")
+                let host = ServerHost.defaults (BodyLimit.Bytes 64) admitByHeader
+
+                use rig =
+                    startKestrelRig ignore None (fun app ->
+                        RpcAdapter.map "/rpc" host jobs table principalFromHeader app |> ignore)
+
+                let client = rig.ClientFor("clerk", "rpc")
+
+                // Prime HTTP/1.1 keep-alive connection.
+                let! firstOk = Client.send client (Inventory.Calls.count ())
+                equal expect "initial HTTP/1.1 call" (Ok 7) firstOk
+
+                // 1. Oversized Content-Length body (128 KB) triggers 413 + Connection: close.
+                let hugeBody = "{\"line\":{\"label\":\"" + String('z', 128 * 1024) + "\"}}"
+
+                use bigReq =
+                    new HttpRequestMessage(HttpMethod.Post, rig.BaseUrl.TrimEnd '/' + "/rpc/Inventory/put")
+
+                bigReq.Headers.TryAddWithoutValidation("X-Caller", "clerk") |> ignore
+                bigReq.Headers.TryAddWithoutValidation("Fuaran-Rpc-Schema", "2") |> ignore
+                bigReq.Content <- new StringContent(hugeBody, Encoding.UTF8, "application/json")
+
+                use! bigResp = rig.Http.SendAsync bigReq |> Async.AwaitTask
+                equal expect "Content-Length 413 status" 413 (int bigResp.StatusCode)
+                expect "Content-Length 413 Connection: close" (bigResp.Headers.ConnectionClose = Nullable true)
+                let! bigText = bigResp.Content.ReadAsStringAsync() |> Async.AwaitTask
+
+                match Envelope.read bigText with
+                | Ok(CallError.Decode(DecodeSubject.Arguments, [ d ])) ->
+                    equal expect "Content-Length 413 LimitExceeded" DecodeCode.LimitExceeded d.Code
+                | other -> expect $"expected LimitExceeded, got %A{other}" false
+
+                // Subsequent valid request over the same HttpClient succeeds without framing desynchronisation.
+                let! afterCl = Client.send client (Inventory.Calls.count ())
+                equal expect "valid call after Content-Length 413" (Ok 7) afterCl
+
+                // 2. Chunked streaming body (no Content-Length) exceeding 64 bytes triggers 413 + Connection: close.
+                let chunkedBytes = Encoding.UTF8.GetBytes(String('q', 32 * 1024))
+
+                use chunkedContent = new ChunkedBytesContent(chunkedBytes, "application/json")
+
+                use chunkReq =
+                    new HttpRequestMessage(HttpMethod.Post, rig.BaseUrl.TrimEnd '/' + "/rpc/Inventory/put")
+
+                chunkReq.Headers.TryAddWithoutValidation("X-Caller", "clerk") |> ignore
+                chunkReq.Headers.TryAddWithoutValidation("Fuaran-Rpc-Schema", "2") |> ignore
+                chunkReq.Headers.TransferEncodingChunked <- Nullable true
+                chunkReq.Content <- chunkedContent
+
+                use! chunkResp = rig.Http.SendAsync chunkReq |> Async.AwaitTask
+                equal expect "chunked 413 status" 413 (int chunkResp.StatusCode)
+                expect "chunked 413 Connection: close" (chunkResp.Headers.ConnectionClose = Nullable true)
+                let! chunkText = chunkResp.Content.ReadAsStringAsync() |> Async.AwaitTask
+
+                match Envelope.read chunkText with
+                | Ok(CallError.Decode(DecodeSubject.Arguments, [ d ])) ->
+                    equal expect "chunked 413 LimitExceeded" DecodeCode.LimitExceeded d.Code
+                | other -> expect $"expected chunked LimitExceeded, got %A{other}" false
+
+                // Follow-up valid call succeeds cleanly.
+                let! afterChunked = Client.send client (Inventory.Calls.count ())
+                equal expect "valid call after chunked 413" (Ok 7) afterChunked
+            }
+        )
+
+    case "rawRequestPath strips ? and # before slash inspection and tryRoute handles X-Forwarded-Prefix PathBase"
+    <| fun expect ->
+        runAsync (
+            async {
+                // 1. Absolute-form targets with ?next=https://a/b and #frag/x never misread query/fragment slashes.
+                let absRootCtx = DefaultHttpContext()
+
+                match absRootCtx.Features.Get<IHttpRequestFeature>() with
+                | null -> ()
+                | feat -> feat.RawTarget <- "https://example.com?next=https://a/b"
+
+                equal expect "absolute-form root with ?next=https://a/b" (Some "") (RpcAdapter.tryRoute "/" absRootCtx)
+
+                let absFragCtx = DefaultHttpContext()
+
+                match absFragCtx.Features.Get<IHttpRequestFeature>() with
+                | null -> ()
+                | feat -> feat.RawTarget <- "http://example.com#section/path"
+
+                equal expect "absolute-form root with #section/path" (Some "") (RpcAdapter.tryRoute "/" absFragCtx)
+
+                let absRpcCtx = DefaultHttpContext()
+
+                match absRpcCtx.Features.Get<IHttpRequestFeature>() with
+                | null -> ()
+                | feat -> feat.RawTarget <- "https://example.com/rpc/Inventory/count?next=https://a/b#frag/c"
+
+                equal
+                    expect
+                    "absolute-form rpc path with query URL and fragment"
+                    (Some "Inventory/count")
+                    (RpcAdapter.tryRoute "/rpc" absRpcCtx)
+
+                // 2. X-Forwarded-Prefix via UseForwardedHeaders on TestServer (proxy stripped /ext, sent /rpc/...).
+                let impl = defaultImplementation ()
+                let table = tableOf impl
+                let jobs = JobMemory.store<Principal> (fun () -> Guid.NewGuid().ToString "N")
+                let host = ServerHost.defaults (BodyLimit.Bytes 4096) admitByHeader
+
+                let forwardedOpts () =
+                    let opts = ForwardedHeadersOptions()
+                    opts.ForwardedHeaders <- ForwardedHeaders.XForwardedPrefix
+                    opts.KnownIPNetworks.Clear()
+                    opts.KnownProxies.Clear()
+                    opts
+
+                use fwdRig =
+                    startRig (fun app ->
+                        app.UseForwardedHeaders(forwardedOpts ()) |> ignore
+                        RpcAdapter.map "/rpc" host jobs table principalFromHeader app |> ignore)
+
+                // Valid call with X-Forwarded-Prefix: /ext and ?next=https://a/b succeeds.
+                use fwdReq =
+                    new HttpRequestMessage(HttpMethod.Post, "http://localhost/rpc/Inventory/count?next=https://a/b")
+
+                fwdReq.Headers.TryAddWithoutValidation("X-Forwarded-Prefix", "/ext") |> ignore
+                fwdReq.Headers.TryAddWithoutValidation("X-Caller", "clerk") |> ignore
+                fwdReq.Headers.TryAddWithoutValidation("Fuaran-Rpc-Schema", "2") |> ignore
+                fwdReq.Content <- new StringContent("{}", Encoding.UTF8, "application/json")
+                use! fwdResp = fwdRig.Http.SendAsync fwdReq |> Async.AwaitTask
+                equal expect "X-Forwarded-Prefix + ?next=https://a/b status" 200 (int fwdResp.StatusCode)
+                let! fwdBody = fwdResp.Content.ReadAsStringAsync() |> Async.AwaitTask
+                equal expect "X-Forwarded-Prefix + ?next=https://a/b body" "7" fwdBody
+
+                // Percent-encoded route segment with X-Forwarded-Prefix and ?next=https://a/b still refused 404.
+                use encCtx =
+                    let c = DefaultHttpContext()
+                    c.Request.Method <- "POST"
+                    c.Request.PathBase <- PathString "/ext"
+                    c.Request.Path <- PathString "/rpc/Inventory/count"
+
+                    match c.Features.Get<IHttpRequestFeature>() with
+                    | null -> ()
+                    | f -> f.RawTarget <- "/rpc/Inventory/%63ount?next=https://a/b"
+
+                    equal
+                        expect
+                        "X-Forwarded-Prefix preserves percent-encoding"
+                        (Some "Inventory/%63ount")
+                        (RpcAdapter.tryRoute "/rpc" c)
+
+                    new MemoryStream()
+
+                ignore encCtx
+
+                // 3. X-Forwarded-Prefix matching contract name (/Inventory) on root "/" mount still routes accurately.
+                use rootFwdRig =
+                    startRig (fun app ->
+                        app.UseForwardedHeaders(forwardedOpts ()) |> ignore
+                        RpcAdapter.map "/" host jobs table principalFromHeader app |> ignore)
+
+                use collideReq =
+                    new HttpRequestMessage(HttpMethod.Post, "http://localhost/Inventory/count?next=https://a/b")
+
+                collideReq.Headers.TryAddWithoutValidation("X-Forwarded-Prefix", "/Inventory")
+                |> ignore
+
+                collideReq.Headers.TryAddWithoutValidation("X-Caller", "clerk") |> ignore
+                collideReq.Headers.TryAddWithoutValidation("Fuaran-Rpc-Schema", "2") |> ignore
+                collideReq.Content <- new StringContent("{}", Encoding.UTF8, "application/json")
+                use! collideResp = rootFwdRig.Http.SendAsync collideReq |> Async.AwaitTask
+                equal expect "X-Forwarded-Prefix /Inventory on root mount" 200 (int collideResp.StatusCode)
+                let! collideBody = collideResp.Content.ReadAsStringAsync() |> Async.AwaitTask
+                equal expect "X-Forwarded-Prefix /Inventory body" "7" collideBody
+
+                // 4. Combined X-Forwarded-Prefix: /ext + UsePathBase("/edge") on live Kestrel loopback.
+                use kestrelFwdRig =
+                    startKestrelRig ignore None (fun app ->
+                        app.UseForwardedHeaders(forwardedOpts ()) |> ignore
+                        app.UsePathBase(PathString "/edge") |> ignore
+                        RpcAdapter.map "/rpc" host jobs table principalFromHeader app |> ignore)
+
+                use comboReq =
+                    new HttpRequestMessage(
+                        HttpMethod.Post,
+                        kestrelFwdRig.BaseUrl.TrimEnd '/' + "/edge/rpc/Inventory/count?next=https://a/b"
+                    )
+
+                comboReq.Headers.TryAddWithoutValidation("X-Forwarded-Prefix", "/ext") |> ignore
+                comboReq.Headers.TryAddWithoutValidation("X-Caller", "clerk") |> ignore
+                comboReq.Headers.TryAddWithoutValidation("Fuaran-Rpc-Schema", "2") |> ignore
+                comboReq.Content <- new StringContent("{}", Encoding.UTF8, "application/json")
+                use! comboResp = kestrelFwdRig.Http.SendAsync comboReq |> Async.AwaitTask
+                equal expect "combined X-Forwarded-Prefix + UsePathBase on Kestrel" 200 (int comboResp.StatusCode)
+                let! comboBody = comboResp.Content.ReadAsStringAsync() |> Async.AwaitTask
+                equal expect "combined body" "7" comboBody
+            }
+        )
+
+    case
+        "ClaimsPrincipal default SameOwner supports multi-request $watch by NameIdentifier/sub/Name and refuses cross-user and anonymous watches"
+    <| fun expect ->
+        runAsync (
+            async {
+                // Direct unit assertions on sameClaimsOwner.
+                let anon1 = ClaimsPrincipal()
+                let anon2 = ClaimsPrincipal()
+
+                let unauthWithClaim =
+                    ClaimsPrincipal(ClaimsIdentity([ Claim(ClaimTypes.NameIdentifier, "ghost") ]))
+
+                expect "same anonymous instance never matches" (not (RpcAdapter.sameClaimsOwner anon1 anon1))
+                expect "two anonymous instances never match" (not (RpcAdapter.sameClaimsOwner anon1 anon2))
+
+                expect
+                    "unauthenticated identity with claim never matches"
+                    (not (RpcAdapter.sameClaimsOwner unauthWithClaim unauthWithClaim))
+
+                let impl = defaultImplementation ()
+                let table = tableOf impl
+                let jobs = JobMemory.store<ClaimsPrincipal> (fun () -> Guid.NewGuid().ToString "N")
+
+                let admitClaims (p: ClaimsPrincipal) (_a: Admission) = async {
+                    let name =
+                        RpcAdapter.claimsOwnerKey p |> Option.map snd |> Option.defaultValue "anonymous"
+
+                    return AdmissionResult.Run name
+                }
+
+                // Deliberately use ServerHost.defaults (without calling withSameOwner) so RpcAdapter upgrades
+                // reference-equality SameOwner to sameClaimsOwner automatically.
+                let host = ServerHost.defaults (BodyLimit.Bytes 4096) admitClaims
+
+                use rig =
+                    startRig (fun app ->
+                        app.Use(
+                            Func<HttpContext, RequestDelegate, Task>(fun ctx next -> task {
+                                let headerOf name =
+                                    match ctx.Request.Headers.TryGetValue name with
+                                    | true, vs when vs.Count > 0 -> Option.ofObj vs.[0]
+                                    | _ -> None
+
+                                let user =
+                                    match headerOf "X-Auth-Mode" with
+                                    | Some "nameid" ->
+                                        let id = headerOf "X-User" |> Option.defaultValue ""
+                                        let scheme = headerOf "X-Scheme" |> Option.defaultValue "Cookies"
+
+                                        ClaimsPrincipal(
+                                            ClaimsIdentity([ Claim(ClaimTypes.NameIdentifier, id) ], scheme)
+                                        )
+                                    | Some "sub" ->
+                                        let id = headerOf "X-User" |> Option.defaultValue ""
+                                        ClaimsPrincipal(ClaimsIdentity([ Claim("sub", id) ], "Bearer"))
+                                    | Some "name" ->
+                                        let id = headerOf "X-User" |> Option.defaultValue ""
+                                        ClaimsPrincipal(ClaimsIdentity([ Claim(ClaimTypes.Name, id) ], "Windows"))
+                                    | _ -> ClaimsPrincipal()
+
+                                ctx.User <- user
+                                do! next.Invoke ctx
+                            })
+                        )
+                        |> ignore
+
+                        RpcAdapter.map "/rpc" host jobs table (fun ctx -> ctx.User) app |> ignore)
+
+                let clientWith headers = {
+                    Client.create "http://localhost/rpc" (httpClientTransport rig.Http) with
+                        Headers = headers
+                }
+
+                let exportCall = Inventory.Calls.export ()
+
+                // 1. Authenticated NameIdentifier across fresh per-request ClaimsPrincipals succeeds.
+                let aliceClient =
+                    clientWith [ "X-Auth-Mode", "nameid"; "X-User", "alice"; "X-Scheme", "Cookies" ]
+
+                let bobClient =
+                    clientWith [ "X-Auth-Mode", "nameid"; "X-User", "bob"; "X-Scheme", "Cookies" ]
+
+                let aliceOtherScheme =
+                    clientWith [ "X-Auth-Mode", "nameid"; "X-User", "alice"; "X-Scheme", "ApiKey" ]
+
+                let! aliceJob = Client.startJob aliceClient None exportCall
+
+                match aliceJob with
+                | Error e -> expect $"alice startJob failed: %A{e}" false
+                | Ok job ->
+                    let frames = ResizeArray<Job<byte[]>>()
+
+                    let! aliceWatch =
+                        Client.watch aliceClient exportCall.Method exportCall.Read job.Handle (StreamStop()) frames.Add
+
+                    equal expect "alice NameIdentifier cross-request watch" (Ok()) aliceWatch
+
+                    equal
+                        expect
+                        "alice watch terminal state"
+                        (Some(JobState.Succeeded [| 1uy; 2uy; 3uy |]))
+                        (frames |> Seq.tryLast |> Option.map _.State)
+
+                    let! bobWatch =
+                        Client.watch bobClient exportCall.Method exportCall.Read job.Handle (StreamStop()) ignore
+
+                    match bobWatch with
+                    | Error(CallError.Rejected(Category.NotFound, _)) -> ()
+                    | other -> expect $"expected NotFound for bob watch, got %A{other}" false
+
+                    let! otherSchemeWatch =
+                        Client.watch aliceOtherScheme exportCall.Method exportCall.Read job.Handle (StreamStop()) ignore
+
+                    match otherSchemeWatch with
+                    | Error(CallError.Rejected(Category.NotFound, _)) -> ()
+                    | other -> expect $"expected NotFound for mismatched AuthenticationType, got %A{other}" false
+
+                // 2. "sub" claim fallback across requests succeeds.
+                let subClient = clientWith [ "X-Auth-Mode", "sub"; "X-User", "oidc-42" ]
+                let! subJob = Client.startJob subClient None exportCall
+
+                match subJob with
+                | Error e -> expect $"sub startJob failed: %A{e}" false
+                | Ok job ->
+                    let! subWatch =
+                        Client.watch subClient exportCall.Method exportCall.Read job.Handle (StreamStop()) ignore
+
+                    equal expect "sub claim cross-request watch" (Ok()) subWatch
+
+                // 3. Name claim fallback across requests succeeds.
+                let nameClient = clientWith [ "X-Auth-Mode", "name"; "X-User", "carol" ]
+                let! nameJob = Client.startJob nameClient None exportCall
+
+                match nameJob with
+                | Error e -> expect $"name startJob failed: %A{e}" false
+                | Ok job ->
+                    let! nameWatch =
+                        Client.watch nameClient exportCall.Method exportCall.Read job.Handle (StreamStop()) ignore
+
+                    equal expect "Name claim cross-request watch" (Ok()) nameWatch
+
+                // 4. Unauthenticated / anonymous callers NEVER match as SameOwner on $watch (returns 404).
+                let anonClient = clientWith [ "X-Auth-Mode", "anon" ]
+                let! anonJob = Client.startJob anonClient None exportCall
+
+                match anonJob with
+                | Error e -> expect $"anon startJob failed: %A{e}" false
+                | Ok job ->
+                    let! anonWatch =
+                        Client.watch anonClient exportCall.Method exportCall.Read job.Handle (StreamStop()) ignore
+
+                    match anonWatch with
+                    | Error(CallError.Rejected(Category.NotFound, _)) -> ()
+                    | other -> expect $"expected NotFound for anonymous watch, got %A{other}" false
+
+                // 5. Custom ServerHost.withSameOwner on ClaimsPrincipal is preserved untouched.
+                let mutable customSameCalls = 0
+
+                let customHost =
+                    ServerHost.defaults (BodyLimit.Bytes 4096) admitClaims
+                    |> ServerHost.withSameOwner (fun owner caller ->
+                        Interlocked.Increment(&customSameCalls) |> ignore
+
+                        match owner.FindFirst "tenant", caller.FindFirst "tenant" with
+                        | null, _
+                        | _, null -> false
+                        | a, b -> a.Value = b.Value)
+
+                let customJobs =
+                    JobMemory.store<ClaimsPrincipal> (fun () -> Guid.NewGuid().ToString "N")
+
+                use customRig =
+                    startRig (fun app ->
+                        app.Use(
+                            Func<HttpContext, RequestDelegate, Task>(fun ctx next -> task {
+                                let tenant =
+                                    match ctx.Request.Headers.TryGetValue "X-Tenant" with
+                                    | true, vs when vs.Count > 0 -> Option.ofObj vs.[0] |> Option.defaultValue ""
+                                    | _ -> ""
+
+                                let id =
+                                    match ctx.Request.Headers.TryGetValue "X-User" with
+                                    | true, vs when vs.Count > 0 -> Option.ofObj vs.[0] |> Option.defaultValue ""
+                                    | _ -> ""
+
+                                ctx.User <-
+                                    ClaimsPrincipal(
+                                        ClaimsIdentity(
+                                            [ Claim(ClaimTypes.NameIdentifier, id); Claim("tenant", tenant) ],
+                                            "Cookies"
+                                        )
+                                    )
+
+                                do! next.Invoke ctx
+                            })
+                        )
+                        |> ignore
+
+                        RpcAdapter.map "/rpc" customHost customJobs table (fun ctx -> ctx.User) app
+                        |> ignore)
+
+                let tenantAUser1 = {
+                    Client.create "http://localhost/rpc" (httpClientTransport customRig.Http) with
+                        Headers = [ "X-Tenant", "t1"; "X-User", "u1" ]
+                }
+
+                let tenantAUser2 = {
+                    Client.create "http://localhost/rpc" (httpClientTransport customRig.Http) with
+                        Headers = [ "X-Tenant", "t1"; "X-User", "u2" ]
+                }
+
+                let! customJob = Client.startJob tenantAUser1 None exportCall
+
+                match customJob with
+                | Error e -> expect $"custom SameOwner startJob failed: %A{e}" false
+                | Ok job ->
+                    let! customWatch =
+                        Client.watch tenantAUser2 exportCall.Method exportCall.Read job.Handle (StreamStop()) ignore
+
+                    equal expect "custom tenant SameOwner preserved" (Ok()) customWatch
+                    expect "custom SameOwner was invoked" (Volatile.Read(&customSameCalls) > 0)
+            }
+        )
+
+    case "mapAsync supports typed 401 + WWW-Authenticate challenges and logs unhandled identify exceptions"
+    <| fun expect ->
+        runAsync (
+            async {
+                let impl = defaultImplementation ()
+                let table = tableOf impl
+                let jobs = JobMemory.store<Principal> (fun () -> Guid.NewGuid().ToString "N")
+                let host = ServerHost.defaults (BodyLimit.Bytes 4096) admitByHeader
+                let logs = ConcurrentQueue<LogRecord>()
+
+                let identify (ctx: HttpContext) : Async<IdentifyResult<Principal>> = async {
+                    match ctx.Request.Headers.TryGetValue "X-Caller" with
+                    | true, vs when vs.Count > 0 && vs.[0] = "unauth-challenge" ->
+                        return
+                            IdentifyResult.Unauthenticated(
+                                "bearer token required",
+                                Some "Bearer realm=\"inventory\", error=\"invalid_token\""
+                            )
+                    | true, vs when vs.Count > 0 && vs.[0] = "unauth-plain" ->
+                        return IdentifyResult.Unauthenticated("credentials missing", None)
+                    | true, vs when vs.Count > 0 && vs.[0] = "forbidden" ->
+                        return IdentifyResult.Refuse(CallError.Rejected(Category.Auth, "account suspended"))
+                    | true, vs when vs.Count > 0 && vs.[0] = "bad-decode-reply" ->
+                        return
+                            IdentifyResult.Refuse(
+                                CallError.Decode(
+                                    DecodeSubject.Reply,
+                                    [ DecodeError.make DecodeCode.InvalidJson "a" "b" ]
+                                )
+                            )
+                    | true, vs when vs.Count > 0 && vs.[0] = "explode" -> return failwith "secret identity provider key"
+                    | _ -> return IdentifyResult.Principal(principalFromHeader ctx)
+                }
+
+                use rig =
+                    startRigWithLogging logs (fun app ->
+                        RpcAdapter.mapAsync "/rpc" host jobs table identify app |> ignore)
+
+                // 1. 401 with WWW-Authenticate challenge header and canonical Auth JSON envelope.
+                use challengeReq =
+                    new HttpRequestMessage(HttpMethod.Post, "http://localhost/rpc/Inventory/count")
+
+                challengeReq.Headers.TryAddWithoutValidation("X-Caller", "unauth-challenge")
+                |> ignore
+
+                challengeReq.Headers.TryAddWithoutValidation("Fuaran-Rpc-Schema", "2") |> ignore
+                challengeReq.Content <- new StringContent("{}", Encoding.UTF8, "application/json")
+                use! challengeResp = rig.Http.SendAsync challengeReq |> Async.AwaitTask
+                equal expect "401 challenge status" 401 (int challengeResp.StatusCode)
+
+                equal
+                    expect
+                    "WWW-Authenticate header"
+                    "Bearer realm=\"inventory\", error=\"invalid_token\""
+                    (challengeResp.Headers.WwwAuthenticate.ToString())
+
+                let! challengeBody = challengeResp.Content.ReadAsStringAsync() |> Async.AwaitTask
+
+                equal
+                    expect
+                    "401 challenge envelope"
+                    (Ok(CallError.Rejected(Category.Auth, "bearer token required")))
+                    (Envelope.read challengeBody)
+
+                // 2. 401 without WWW-Authenticate challenge header.
+                use plainReq =
+                    new HttpRequestMessage(HttpMethod.Post, "http://localhost/rpc/Inventory/count")
+
+                plainReq.Headers.TryAddWithoutValidation("X-Caller", "unauth-plain") |> ignore
+                plainReq.Headers.TryAddWithoutValidation("Fuaran-Rpc-Schema", "2") |> ignore
+                plainReq.Content <- new StringContent("{}", Encoding.UTF8, "application/json")
+                use! plainResp = rig.Http.SendAsync plainReq |> Async.AwaitTask
+                equal expect "401 plain status" 401 (int plainResp.StatusCode)
+                equal expect "no WWW-Authenticate when None" 0 plainResp.Headers.WwwAuthenticate.Count
+
+                // 3. 403 Refuse.
+                use forbReq =
+                    new HttpRequestMessage(HttpMethod.Post, "http://localhost/rpc/Inventory/count")
+
+                forbReq.Headers.TryAddWithoutValidation("X-Caller", "forbidden") |> ignore
+                forbReq.Headers.TryAddWithoutValidation("Fuaran-Rpc-Schema", "2") |> ignore
+                forbReq.Content <- new StringContent("{}", Encoding.UTF8, "application/json")
+                use! forbResp = rig.Http.SendAsync forbReq |> Async.AwaitTask
+                equal expect "403 refuse status" 403 (int forbResp.StatusCode)
+
+                // 4. Forbidden Decode(Reply, _) sanitised to 500 System.
+                use badReplyReq =
+                    new HttpRequestMessage(HttpMethod.Post, "http://localhost/rpc/Inventory/count")
+
+                badReplyReq.Headers.TryAddWithoutValidation("X-Caller", "bad-decode-reply")
+                |> ignore
+
+                badReplyReq.Headers.TryAddWithoutValidation("Fuaran-Rpc-Schema", "2") |> ignore
+                badReplyReq.Content <- new StringContent("{}", Encoding.UTF8, "application/json")
+                use! badReplyResp = rig.Http.SendAsync badReplyReq |> Async.AwaitTask
+                equal expect "sanitised Decode(Reply) status" 500 (int badReplyResp.StatusCode)
+
+                // 5. Unhandled identify exception logs to ILoggerFactory and hides secret text from wire.
+                let! explodeOutcome = Client.send (rig.ClientFor "explode") (Inventory.Calls.count ())
+
+                equal
+                    expect
+                    "exploding identify canonical 500"
+                    (Error(CallError.Rejected(Category.System, "the host failed")))
+                    explodeOutcome
+
+                let identifyErrorLogged =
+                    logs
+                    |> Seq.exists (fun r ->
+                        r.Category = "Fuaran.RPC.AspNetCore.RpcAdapter"
+                        && r.Level = LogLevel.Error
+                        && (match r.Exception with
+                            | Some ex -> ex.Message.Contains "secret identity provider key"
+                            | None -> false))
+
+                expect "unhandled identify exception logged via ILoggerFactory" identifyErrorLogged
+            }
+        )
+
+    case
+        "IHostApplicationLifetime.ApplicationStopping emits Frame.Failed CallError.Cancelled on active stream and $watch and exits Kestrel cleanly"
+    <| fun expect ->
+        runAsync (
+            async {
+                let firstStreamItem =
+                    TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                let firstWatchFrame =
+                    TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                let allowJobFinish =
+                    TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                let jobCompleted =
+                    TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                let faults = ConcurrentQueue<string>()
+
+                let baseImpl = defaultImplementation ()
+
+                let impl = {
+                    baseImpl with
+                        watch =
+                            fun _ _ ->
+                                fun emit -> async {
+                                    let! _ = emit stockLine
+                                    let! ct = Async.CancellationToken
+                                    do! Task.Delay(Timeout.Infinite, ct) |> Async.AwaitTask
+                                    return Ok()
+                                }
+                        export =
+                            fun _ () report -> async {
+                                report 0.25
+                                do! allowJobFinish.Task |> Async.AwaitTask
+                                report 1.0
+                                jobCompleted.TrySetResult() |> ignore
+                                return Ok [| 9uy; 8uy |]
+                            }
+                }
+
+                let table = tableOf impl
+                let jobs = JobMemory.store<Principal> (fun () -> Guid.NewGuid().ToString "N")
+
+                let host =
+                    ServerHost.defaults (BodyLimit.Bytes 4096) admitByHeader
+                    |> ServerHost.withOnFault (fun m _ _ ex -> faults.Enqueue $"{m}: {ex.Message}")
+
+                use rig =
+                    startKestrelRig ignore None (fun app ->
+                        RpcAdapter.map "/rpc" host jobs table principalFromHeader app |> ignore)
+
+                let client = rig.ClientFor("clerk", "rpc")
+                let exportCall = Inventory.Calls.export ()
+
+                // Start the background job first.
+                let! started = Client.startJob client None exportCall
+
+                let jobHandle =
+                    match started with
+                    | Ok j -> j.Handle
+                    | Error e -> failwithf "startJob failed: %A" e
+
+                // Open both an active stream and an active $watch on live Kestrel loopback.
+                let streamItems = ConcurrentQueue<Types.StockLine>()
+                let watchSnapshots = ConcurrentQueue<Job<byte[]>>()
+
+                let streamTask =
+                    Async.StartAsTask(
+                        Client.stream
+                            client
+                            (Inventory.Calls.watch { Filter = Types.Filter.All })
+                            (StreamStop())
+                            (fun item ->
+                                streamItems.Enqueue item
+                                firstStreamItem.TrySetResult() |> ignore)
+                    )
+
+                let watchTask =
+                    Async.StartAsTask(
+                        Client.watch client exportCall.Method exportCall.Read jobHandle (StreamStop()) (fun snap ->
+                            watchSnapshots.Enqueue snap
+                            firstWatchFrame.TrySetResult() |> ignore)
+                    )
+
+                // Wait until both streams have delivered initial data over TCP.
+                let! _ = Task.WhenAll(firstStreamItem.Task, firstWatchFrame.Task) |> Async.AwaitTask
+
+                // Trigger graceful host shutdown while both clients stay connected.
+                let stopTask = rig.App.StopAsync()
+
+                let! streamResult = streamTask |> Async.AwaitTask
+                let! watchResult = watchTask |> Async.AwaitTask
+                do! stopTask |> Async.AwaitTask
+
+                equal expect "stream received initial item before shutdown" 1 streamItems.Count
+                equal expect "stream closed with CallError.Cancelled" (Error CallError.Cancelled) streamResult
+                expect "watch received initial snapshot before shutdown" (watchSnapshots.Count >= 1)
+                equal expect "watch closed with CallError.Cancelled" (Error CallError.Cancelled) watchResult
+                equal expect "ApplicationStopping triggered zero OnFault calls" [] (List.ofSeq faults)
+
+                // Watched background job stayed alive across watch abandonment and can still finish.
+                allowJobFinish.TrySetResult() |> ignore
+                do! jobCompleted.Task |> Async.AwaitTask
+            }
+        )
+
+    case
+        "mid-stream write failure and post-start streaming exceptions guard Response.HasStarted and log via ILoggerFactory"
+    <| fun expect ->
+        runAsync (
+            async {
+                let baseImpl = defaultImplementation ()
+
+                let streamStopped =
+                    TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+                let streamingImpl = {
+                    baseImpl with
+                        watch =
+                            fun _ _ ->
+                                fun emit -> async {
+                                    let! _ = emit stockLine
+                                    let! _ = emit { stockLine with Sku = "A-2" }
+                                    streamStopped.TrySetResult() |> ignore
+                                    return Ok()
+                                }
+                }
+
+                let table = tableOf streamingImpl
+                let jobs = JobMemory.store<Principal> (fun () -> Guid.NewGuid().ToString "N")
+                let host = ServerHost.defaults (BodyLimit.Bytes 4096) admitByHeader
+                let logs = ConcurrentQueue<LogRecord>()
+                let mutable observedInvalidOp = false
+
+                use rig =
+                    startRigWithLogging logs (fun app ->
+                        app.Use(
+                            Func<HttpContext, RequestDelegate, Task>(fun ctx next -> task {
+                                match ctx.Features.Get<IHttpResponseBodyFeature>() with
+                                | null -> do! next.Invoke ctx
+                                | original ->
+                                    use failing = new FailOnNthWriteStream(original.Stream, 2)
+                                    ctx.Features.Set<IHttpResponseBodyFeature>(FailingBodyFeature(original, failing))
+
+                                    try
+                                        do! next.Invoke ctx
+                                    with :? InvalidOperationException ->
+                                        observedInvalidOp <- true
+                            })
+                        )
+                        |> ignore
+
+                        RpcAdapter.map "/rpc" host jobs table principalFromHeader app |> ignore)
+
+                use req =
+                    new HttpRequestMessage(HttpMethod.Post, "http://localhost/rpc/Inventory/watch")
+
+                req.Headers.TryAddWithoutValidation("X-Caller", "clerk") |> ignore
+                req.Headers.TryAddWithoutValidation("Fuaran-Rpc-Schema", "2") |> ignore
+                req.Headers.TryAddWithoutValidation("Accept", Stream.MediaType) |> ignore
+                req.Content <- new StringContent("""{"filter":{"$type":"All"}}""", Encoding.UTF8, "application/json")
+
+                use! resp = rig.Http.SendAsync req |> Async.AwaitTask
+                equal expect "started streaming status stayed 200" 200 (int resp.StatusCode)
+                do! streamStopped.Task |> Async.AwaitTask
+                expect "no InvalidOperationException from double-writing started response" (not observedInvalidOp)
+
+                let frameWriteLogged =
+                    logs
+                    |> Seq.exists (fun r ->
+                        r.Category = "Fuaran.RPC.AspNetCore.RpcAdapter"
+                        && r.Level = LogLevel.Error
+                        && (match r.Exception with
+                            | Some ex -> ex.Message.Contains "simulated mid-stream transport failure"
+                            | None -> false))
+
+                expect "mid-stream write failure logged via ILoggerFactory" frameWriteLogged
+
+                // Also test direct writeStreamingReply when BodyWithServerAbandon throws after headSent.
+                let directLogs = ConcurrentQueue<LogRecord>()
+                let services = ServiceCollection()
+
+                services.AddLogging(fun b -> b.AddProvider(new RecordingLoggerProvider(directLogs)) |> ignore)
+                |> ignore
+
+                use sp = services.BuildServiceProvider()
+                let ctx = DefaultHttpContext()
+                ctx.RequestServices <- sp
+                use memBody = new MemoryStream()
+                ctx.Response.Body <- memBody
+
+                let throwingReply: StreamingReply = {
+                    Status = 200
+                    Headers = [ "Content-Type", Stream.MediaType ]
+                    Body = fun _ -> async { return failwith "boom mid-stream" }
+                    BodyWithServerAbandon = fun _ _ -> async { return failwith "boom mid-stream" }
+                }
+
+                do! RpcAdapter.writeStreamingReply ctx throwingReply
+
+                let directLogged =
+                    directLogs
+                    |> Seq.exists (fun r ->
+                        r.Category = "Fuaran.RPC.AspNetCore.RpcAdapter"
+                        && r.Level = LogLevel.Error
+                        && (match r.Exception with
+                            | Some ex -> ex.Message.Contains "boom mid-stream"
+                            | None -> false))
+
+                expect "post-start BodyWithServerAbandon exception logged via ILoggerFactory" directLogged
+            }
+        )
+
+    case "two RpcAdapter.map tables mounted at root '/' compose with sibling endpoints without AmbiguousMatchException"
+    <| fun expect ->
+        runAsync (
+            async {
+                let inventoryTable = tableOf (defaultImplementation ())
+                let billingTable = billingTableOf "pong"
+
+                equal expect "Server.contracts inventoryTable" [ "Inventory" ] (Server.contracts inventoryTable)
+                equal expect "Server.contracts billingTable" [ "Billing" ] (Server.contracts billingTable)
+                equal expect "Server.routes billingTable" [ "Billing/ping" ] (Server.routes billingTable)
+
+                let admitAll (p: Principal) (_a: Admission) = async { return AdmissionResult.Run p.Name }
+                let hostA = ServerHost.defaults (BodyLimit.Bytes 4096) admitAll
+                let hostB = ServerHost.defaults (BodyLimit.Bytes 4096) admitAll
+                let jobsA = JobMemory.store<Principal> (fun () -> Guid.NewGuid().ToString "N")
+                let jobsB = JobMemory.store<Principal> (fun () -> Guid.NewGuid().ToString "N")
+
+                use rig =
+                    startRig (fun app ->
+                        RpcAdapter.map "/" hostA jobsA inventoryTable principalFromHeader app |> ignore
+                        RpcAdapter.map "/" hostB jobsB billingTable principalFromHeader app |> ignore
+                        app.MapGet("/health", Func<string>(fun () -> "ok")) |> ignore)
+
+                let rootClient = {
+                    Client.create "http://localhost" (httpClientTransport rig.Http) with
+                        Headers = [ "X-Caller", "clerk" ]
+                }
+
+                // 1. Contract 1 (Inventory) routes cleanly with zero AmbiguousMatchException.
+                let! invCount = Client.send rootClient (Inventory.Calls.count ())
+                equal expect "root table 1 Inventory.count" (Ok 7) invCount
+
+                // 2. Contract 2 (Billing) routes cleanly with zero AmbiguousMatchException.
+                let! billPing = Client.send rootClient (Call.ofBinding billingPingBinding ())
+                equal expect "root table 2 Billing.ping" (Ok "pong") billPing
+
+                // 3. Unknown method under Inventory still produces canonical 404 unknownMethod.
+                use unkReq =
+                    new HttpRequestMessage(HttpMethod.Post, "http://localhost/Inventory/noSuchMethod")
+
+                unkReq.Headers.TryAddWithoutValidation("X-Caller", "clerk") |> ignore
+                unkReq.Headers.TryAddWithoutValidation("Fuaran-Rpc-Schema", "2") |> ignore
+                unkReq.Content <- new StringContent("{}", Encoding.UTF8, "application/json")
+                use! unkResp = rig.Http.SendAsync unkReq |> Async.AwaitTask
+                equal expect "unknown method under root contract 404" 404 (int unkResp.StatusCode)
+                let! unkBody = unkResp.Content.ReadAsStringAsync() |> Async.AwaitTask
+
+                match Envelope.read unkBody with
+                | Ok(CallError.Refused(RefusalReason.UnknownMethod, _)) -> ()
+                | other -> expect $"expected unknownMethod, got %A{other}" false
+
+                // 4. Non-RPC sibling endpoint (/health) routes cleanly without colliding with RPC routes.
+                use! healthResp = rig.Http.GetAsync "http://localhost/health" |> Async.AwaitTask
+                equal expect "sibling /health status" 200 (int healthResp.StatusCode)
+                let! healthBody = healthResp.Content.ReadAsStringAsync() |> Async.AwaitTask
+                equal expect "sibling /health body" "ok" healthBody
+
+                // 5. Root /$batch does not throw AmbiguousMatchException when two tables mount at "/".
+                let countCall = Inventory.Calls.count ()
+
+                let! batchReplies =
+                    Client.sendBatch rootClient [
+                        {
+                            BatchItem.Method = countCall.Method
+                            Body = "{}"
+                            Key = None
+                        }
+                    ]
+
+                equal expect "root /$batch reply count" 1 batchReplies.Length
+                equal expect "root /$batch Inventory.count" (Ok 7) (batchReplies.[0] |> Result.bind countCall.Read)
             }
         )
 ]

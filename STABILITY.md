@@ -111,13 +111,39 @@ sanitising forbidden `Decode(DecodeSubject.Reply, _)` errors, replacing `'Princi
 `ServerHost.SameOwner` (`defaultsWithSameOwner`, `withSameOwner`, `structuralOwner`, `ownerBy`), adding
 server-abandonment `Frame.Failed CallError.Cancelled` stream termination (`ServerHost.ServerAbandon`,
 `ServerHost.withServerAbandon`, `StreamingReply.BodyWithServerAbandon`, `StreamingReply.write`), exposing
-`BinaryServerAnswer` and `Server.serveAll`, updating `Server.registerProfiles` and `RegistrationFault`, and adds the `.NET`-only
-`Fuaran.RPC.AspNetCore` HTTP adapter package (`RpcAdapter`, including `writeBinaryAnswer`) over `Fuaran.RPC.Server`, and raises the specification pin
+`BinaryServerAnswer`, `Server.serveAll`, `Server.contracts`, and `Server.routes`, updating `Server.registerProfiles` and `RegistrationFault`, and adds the `.NET`-only
+`Fuaran.RPC.AspNetCore` HTTP adapter package (`IdentifyResult`, `RpcAdapter`, including `writeBinaryAnswer`,
+`claimsOwnerKey`, `sameClaimsOwner`, Kestrel `Unbounded` body-limit preservation, `int64`/negative `BodyLimit.Bytes`
+handling, pre-body checks and `ContentLength` fast-fail, `Connection: close` on unread `413`, query/fragment-safe
+`rawRequestPath` and `X-Forwarded-Prefix` `PathBase` routing, `ClaimsPrincipal` `$watch` identity, `ApplicationStopping`
+graceful stream termination, `Response.HasStarted` guards, `ILoggerFactory` logging, and root `"/"` contract-prefix
+route scoping) over `Fuaran.RPC.Server`, and raises the specification pin
 to `0.6.0` with closed parameterised `records` and `unions` (`Option<T>`, `Page<T>`), RFC 9110 `Accept` / `Content-Type`
 grammar and CBOR depth-513 check-order alignment, `request/traceparent` corpus certification, and strict wire-subset
 validation at `ContractDocument.read`
-(DECISIONS D60, D61, D62, D63, D64, D65, D66, D67, D68, D69, D70, D71, D72, D73). No existing monomorphic method or
+(DECISIONS D60, D61, D62, D63, D64, D65, D66, D67, D68, D69, D70, D71, D72, D73, D74). No existing monomorphic method or
 corpus-pinned wire value changes its bytes.
+
+- **`Fuaran.RPC.AspNetCore` and `Fuaran.RPC.Server` — Kestrel body-limit safety, raw-path `?`/`#` and `X-Forwarded-Prefix` routing, `ClaimsPrincipal` `$watch` identity, `401` + `WWW-Authenticate` challenges, `ApplicationStopping` graceful streaming, `Response.HasStarted` / `ILoggerFactory` hardening, and root `"/"` multi-table route scoping**
+  (`fuaran-core#1031`, DECISIONS D74, amending D71 and D73). Breaking on the untagged `0.4.0` draft:
+  `RpcAdapter.mapAsync`'s `identify` callback changes from `HttpContext -> Async<Result<'Principal, CallError>>` to
+  `HttpContext -> Async<IdentifyResult<'Principal>>` (`IdentifyResult.Principal`,
+  `IdentifyResult.Unauthenticated of message: string * challenge: string option` answering HTTP `401` with a canonical
+  `Auth` envelope and optional `WWW-Authenticate` header, and `IdentifyResult.Refuse of CallError` sanitising forbidden
+  `Decode(DecodeSubject.Reply, _)`). Under `BodyLimit.Unbounded`, `IHttpMaxRequestBodySizeFeature.MaxRequestBodySize`
+  is preserved intact (catching Kestrel `BadHttpRequestException` `413` as canonical `413 LimitExceeded` +
+  `Connection: close` on HTTP/1.x); under `BodyLimit.Bytes limit`, negative values clamp to `0`, cap arithmetic widens
+  to `int64` (`int64 (max 0 limit) + 1L` for `Int32.MaxValue`), checks 1 to 5 and
+  `Request.ContentLength > Nullable(int64 limit)` fast-fail before buffering, and unread `413` replies set
+  `Connection: close` on HTTP/1.x. `rawRequestPath` strips `?` and `#` before scanning authority slashes, and
+  `RpcAdapter.tryRoute` handles both `UsePathBase` and reverse-proxy `X-Forwarded-Prefix` `PathBase`. Additive:
+  `RpcAdapter.claimsOwnerKey` and `RpcAdapter.sameClaimsOwner` (auto-upgraded on `ClaimsPrincipal` hosts carrying
+  reference-equality `SameOwner`, never matching unauthenticated/anonymous principals), `IHostApplicationLifetime.ApplicationStopping`
+  wired into `StreamingReply.write` (`BodyWithServerAbandon`) so graceful shutdown emits `Frame.Failed CallError.Cancelled`,
+  `Response.HasStarted` fallback guards and `ILoggerFactory` error logging for unhandled `identify`, response-write, and
+  mid-stream write exceptions, `Server.contracts` and `Server.routes` in `Fuaran.RPC.Server`, and root `"/"` endpoint
+  scoping to `/<Contract>/{**route}` (plus single root `/$batch` and `/$watch` registration per `IEndpointRouteBuilder`)
+  so multiple `RpcAdapter.map*` tables and sibling endpoints compose without `AmbiguousMatchException`.
 
 - **`Fuaran.RPC.Server` and `Fuaran.RPC.AspNetCore` — job durability ordering, off-thread `ExecutionContext` isolation, total reply/replay validation, `ServerHost.SameOwner`, server-abandonment `cancelled` frames, `Server.serveAll`, and `JobMemory` hardening**
   (`fuaran-core#1030`, DECISIONS D73, amending D15, D16, D65, D66, D67, D68, D70 and D71). Breaking on 0.x:
@@ -397,7 +423,9 @@ to `Server.serveProfiles` (for single-process memory storage, replace `JobStore<
 `JobMemory.store mint` — or `JobMemory<'Principal>(mint)` / `JobMemory<'Principal>(mint, clock, holdDuration, maxFinished)`
 when `memory.Forget` or custom retention bounds are used — and pass any custom scheduler via
 `ServerHost.withScheduleJob schedule`; replace direct `JobStore.Find`, `Progress`, and `Complete` calls with
-`jobs.Read` and conditional `jobs.Move`).
+`jobs.Read` and conditional `jobs.Move`). On an ASP.NET Core host calling `RpcAdapter.mapAsync`, update the `identify`
+callback to return `IdentifyResult.Principal`, `IdentifyResult.Unauthenticated(message, challenge)`, or
+`IdentifyResult.Refuse error` in place of `Ok` / `Error`.
 
 ## 0.3.0
 

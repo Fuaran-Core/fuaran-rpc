@@ -62,7 +62,10 @@ straight to the reader.
 ## Move from JSON to a call
 
 On the server, use `Fuaran.RPC.Server` to route a request to a handler and
-return a typed error when the handler declines it. With `Fuaran.RPC.Client`,
+return a typed error when the handler declines it, or mount a registered
+`ServerTable` in ASP.NET Core with `Fuaran.RPC.AspNetCore` (`RpcAdapter.map`
+or `RpcAdapter.mapAsync` for asynchronous authentication and `401`
+`WWW-Authenticate` challenges). With `Fuaran.RPC.Client`,
 pass the client and a generated call to `Client.send`. Match the returned
 `Result` to handle a success or a `CallError`.
 That path also handles transport failures. Calling `Envelope.read` directly

@@ -1921,3 +1921,77 @@ renderability, principal-equality, streaming, and dispatch gaps on the open `0.4
 - Keeping `'Principal: equality` on `Server.serveProfiles` while adding an optional `SameOwner`: rejected — reference
   types such as `ClaimsPrincipal` satisfy `'Principal: equality` via `Object.Equals`, which is the silent cross-request
   `$watch` `404` trap, and `[<NoEquality>]` principal wrappers could not use `serveProfiles` or `serveAll` at all.
+
+## D74 — `Fuaran.RPC.AspNetCore` preserves Kestrel body limits under `Unbounded`, hardens raw-target and `X-Forwarded-Prefix` routing, defaults `ClaimsPrincipal` `$watch` ownership by authenticated claims, wires `ApplicationStopping` and `ILoggerFactory`, adds typed `401` challenges, and scopes root `"/"` routes by contract; D71 and D73 amended (2027-01-02, fuaran-core#1031)
+
+**Decided.** `Fuaran.RPC.AspNetCore` (`src/Fuaran.RPC.AspNetCore/Adapter.fs`) and `Fuaran.RPC.Server`
+(`src/Fuaran.RPC.Server/Server.fs`) close eight ASP.NET Core deployment, proxy-routing, authentication, shutdown,
+diagnostics, and multi-table composition gaps on the open `0.4.0` draft slot:
+
+1. **Kestrel body-limit preservation, `int64` bounded reads, pre-body fast-fail, and HTTP/1.1 `413` framing (amending D71).**
+   - Under `BodyLimit.Unbounded`, `RpcAdapter` leaves `IHttpMaxRequestBodySizeFeature.MaxRequestBodySize` untouched so
+     Kestrel's default 30 MB (or host-configured) body ceiling remains active against unbounded-memory DoS. If Kestrel
+     enforces that limit with `BadHttpRequestException` (`413`), the adapter answers with the canonical `413`
+     `LimitExceeded` JSON envelope and closes HTTP/1.x connections cleanly rather than answering `500`.
+   - Under `BodyLimit.Bytes limit`, negative values clamp to `0` on both the adapter reader and the `ServerHost` handed
+     to `Fuaran.RPC.Server`, cap arithmetic uses `int64` (`int64 (max 0 limit) + 1L`) so `Int32.MaxValue` never
+     overflows or falls through to unbounded buffering, and Kestrel's raw transport throw is cleared only when
+     `BodyLimit.Bytes` is active so section 5.6 checks 1 to 6 still run in order.
+   - Before reading any request body byte, `RpcAdapter` verifies section 5.6 checks 1 to 5 (route registration, `POST`,
+     `Content-Type`, `Accept`, and `Fuaran-Rpc-Schema` for the route's profile) and fast-fails `413` when
+     `Request.ContentLength > Nullable(int64 effectiveLimit)` without allocating or reading from `Request.Body`.
+   - Whenever `413` is returned with unread request body bytes (fast-failed `ContentLength`, capped chunked reads, or
+     Kestrel `413`), `Response.Headers.Connection` is set to `"close"` on HTTP/1.x (omitted on HTTP/2 and HTTP/3) and
+     the body is flushed so HTTP/1.1 keep-alive connections never desynchronise on subsequent requests.
+
+2. **Query/fragment-stripped `rawRequestPath` and `X-Forwarded-Prefix` (`PathBase`) routing (amending D71).**
+   - `rawRequestPath` strips `?` and `#` *before* scanning for `/` after `http://` or `https://` in absolute-form
+     request targets, so query URLs such as `?next=https://a/b` or `#section/path` are never misread as path segments.
+   - `RpcAdapter.tryRoute` strips segment-aligned suffixes of `Request.PathBase` from `IHttpRequestFeature.RawTarget`
+     validated against `Request.Path`, supporting `UsePathBase` (where `RawTarget` includes `PathBase`), reverse-proxy
+     `UseForwardedHeaders` (`X-Forwarded-Prefix`, where `PathBase` holds a proxy-stripped prefix absent from
+     `RawTarget`), both combined, and root mounts where `X-Forwarded-Prefix` coincides with a contract name, while
+     preserving exact raw case, percent-encoding, and trailing solidi.
+
+3. **`ClaimsPrincipal` `$watch` ownership and typed `401` + `WWW-Authenticate` identification (amending D71 and D73).**
+   - `RpcAdapter.claimsOwnerKey` and `RpcAdapter.sameClaimsOwner` compare authenticated `ClaimsPrincipal` identities by
+     `(AuthenticationType, subject)` taking the first non-empty claim among `ClaimTypes.NameIdentifier`, `"sub"`,
+     `ClaimTypes.Name`, and `ClaimsIdentity.Name`. Unauthenticated, anonymous, or claim-less principals never match —
+     even when compared against themselves.
+   - `RpcAdapter.map`, `mapAsync`, `mapProfiles`, `mapBinary`, `mapCore`, and `serve` automatically upgrade a
+     `ServerHost<ClaimsPrincipal, _>` carrying reference-equality `SameOwner` (from `ServerHost.defaults` or
+     `ServerHost.structuralOwner`) to `RpcAdapter.sameClaimsOwner` while leaving any custom `SameOwner` predicate
+     untouched.
+   - `IdentifyResult<'Principal>` (`Principal of 'Principal | Unauthenticated of message: string * challenge: string option | Refuse of error: CallError`)
+     replaces `Result<'Principal, CallError>` as the return type of `RpcAdapter.mapAsync`'s `identify` function, letting
+     hosts answer HTTP `401` with a canonical `Auth` rejection envelope and optional `WWW-Authenticate` challenge header
+     (specification section 6.8), or refuse with any canonical `CallError` (sanitising forbidden
+     `CallError.Decode(DecodeSubject.Reply, _)`).
+
+4. **Graceful `ApplicationStopping` streaming, `Response.HasStarted` guards, `ILoggerFactory` diagnostics, and root `"/"` contract route scoping (amending D71 and D73).**
+   - `RpcAdapter.writeStreamingReply` (and all streaming endpoints) resolves `IHostApplicationLifetime.ApplicationStopping`
+     from `HttpContext.RequestServices` and invokes `StreamingReply.write` (`BodyWithServerAbandon`) so graceful host
+     shutdown emits a terminal `Frame.Failed CallError.Cancelled` frame without invoking `ServerHost.OnFault`, closes
+     the response cleanly without stalling Kestrel shutdown, and leaves watched jobs running.
+   - Fallback error writes guard on `not context.Response.HasStarted`, calling `context.Abort()` instead of throwing
+     `InvalidOperationException` on already-started responses; unhandled `identify`, response-write, and mid-stream
+     frame-write exceptions log to ASP.NET Core's `ILoggerFactory` (category `"Fuaran.RPC.AspNetCore.RpcAdapter"`) when
+     `RequestAborted` is not cancelled.
+   - `Fuaran.RPC.Server` adds pure Fable-portable `Server.contracts` and `Server.routes` accessors over `ServerTable`.
+     When `RpcAdapter.map*` is mounted at root `"/"`, it registers `/<Contract>/{**route}` per declared contract in the
+     table (plus one root `/$batch` and `/$watch` registration per `IEndpointRouteBuilder` for profile-serving maps,
+     returning a composite `IEndpointConventionBuilder`) instead of catch-all `/{**route}`, so multiple `RpcAdapter.map*`
+     tables and sibling ASP.NET Core endpoints compose at `"/"` without `AmbiguousMatchException`.
+
+**Considered.**
+- Adding a second `RpcAdapter.mapIdentify` function beside `RpcAdapter.mapAsync`: rejected — `Fuaran.RPC.AspNetCore` is
+  on the untagged `0.4.0` draft, and shipping two nearly identical async-identify entry points where one cannot return
+  `401` + `WWW-Authenticate` would be avoidable day-one API debt; refining `mapAsync` to `IdentifyResult<'Principal>`
+  parallels D65's `AdmissionResult<'Context>`.
+- Registering duplicate `/$batch` and `/$watch` endpoints for every root-mounted `RpcAdapter.map` table: rejected —
+  two tables mounted at `"/"` would throw `AmbiguousMatchException` on `/$batch` and `/$watch`; claiming root `/$batch`
+  and `/$watch` once per `IEndpointRouteBuilder` keeps multi-table root mounts ambiguity-free (hosts needing shared
+  cross-contract `$batch` or `$watch` register both contracts in one `ServerTable` via `Server.registerProfiles`, or
+  mount each table under its own non-root prefix).
+- Reading `ServerTable` fields via reflection from `Fuaran.RPC.AspNetCore`: rejected — `Server.contracts` and
+  `Server.routes` are clean, pure, Fable-portable public accessors in `Fuaran.RPC.Server` with zero reflection fragility.

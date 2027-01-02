@@ -496,6 +496,32 @@ module Server =
     let tryStream (table: ServerTable<'Context>) (route: string) : StreamEntry<'Context> option =
         Map.tryFind route table.Streams
 
+    /// The sorted distinct routes (`<contract>/<method>`) registered in `table` across calls, jobs, and streams.
+    let routes (table: ServerTable<'Context>) : string list =
+        [
+            for KeyValue(route, _) in table.Entries do
+                yield route
+            for KeyValue(route, _) in table.Jobs do
+                yield route
+            for KeyValue(route, _) in table.Streams do
+                yield route
+        ]
+        |> List.distinct
+        |> List.sort
+
+    /// The sorted distinct contract names declared by the methods registered in `table`.
+    let contracts (table: ServerTable<'Context>) : string list =
+        [
+            for KeyValue(_, entry) in table.Entries do
+                yield entry.Method.Contract
+            for KeyValue(_, entry) in table.Jobs do
+                yield entry.Method.Contract
+            for KeyValue(_, entry) in table.Streams do
+                yield entry.Method.Contract
+        ]
+        |> List.distinct
+        |> List.sort
+
     /// The schema version a request states (section 7.2): its `Fuaran-Rpc-Schema` field, when it carries exactly one.
     let statedVersion (headers: (string * string) list) : int option =
         match fields Negotiation.Header headers with

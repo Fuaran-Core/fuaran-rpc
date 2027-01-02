@@ -255,9 +255,14 @@ Both packages run on .NET and under Fable.
 **`Fuaran.RPC.AspNetCore`** is the thin ASP.NET Core HTTP adapter for `Fuaran.RPC.Server` (.NET only, over
 `Microsoft.AspNetCore.App`; `Fuaran.RPC.Server` itself references no web framework). One call maps a route prefix onto a
 registered `ServerTable` across every profile (core JSON, binary CBOR, `$batch`, `stream`, `job` start, and `$watch`),
-disabling response buffering and flushing each stream or watch frame as it is produced while propagating
-`HttpContext.RequestAborted` when a reader disconnects; who the caller is, authority, policy, audit, rate limits,
-replay records, and job storage stay with the host:
+preserving Kestrel's body ceiling under `BodyLimit.Unbounded`, closing HTTP/1.x connections cleanly on unread `413`
+bodies, handling `UsePathBase` and reverse-proxy `X-Forwarded-Prefix` mounts, comparing `ClaimsPrincipal` `$watch`
+owners by authenticated claims (`RpcAdapter.sameClaimsOwner`), disabling response buffering and flushing each stream
+or watch frame as it is produced while propagating `HttpContext.RequestAborted` on reader disconnects and
+`IHostApplicationLifetime.ApplicationStopping` as a terminal `cancelled` frame on graceful shutdown, logging unhandled
+adapter exceptions to `ILoggerFactory`, and scoping root `"/"` mounts by each table's declared contract prefixes
+(`Server.contracts`) so multiple tables compose without route ambiguity; who the caller is, authority, policy, audit,
+rate limits, replay records, and job storage stay with the host:
 
 ```fsharp
 open Fuaran.RPC
@@ -275,10 +280,12 @@ RpcAdapter.map "/rpc" host jobs table principalOf app |> ignore
 ```
 
 `RpcAdapter.mapAsync` accepts an asynchronous or pre-route-refusing caller identifier
-(`HttpContext -> Async<Result<'Principal, CallError>>`), `RpcAdapter.mapCore`, `mapBinary`, and `mapProfiles` mount a
-subset of profiles, and `RpcAdapter.tryRoute`, `readHeaders`, `readRequest`, `writeReply`, `writeBinaryReply`,
-`writeStreamingReply`, `writeAnswer`, `writeBinaryAnswer`, and `serve` expose the `HttpContext` mapping primitives directly for custom
-middleware.
+(`HttpContext -> Async<IdentifyResult<'Principal>>`, supporting `IdentifyResult.Unauthenticated` for `401` with an
+optional `WWW-Authenticate` challenge as well as `IdentifyResult.Refuse`), `RpcAdapter.mapCore`, `mapBinary`, and
+`mapProfiles` mount a subset of profiles, `RpcAdapter.claimsOwnerKey` and `RpcAdapter.sameClaimsOwner` expose the
+authenticated `ClaimsPrincipal` owner rule, and `RpcAdapter.tryRoute`, `readHeaders`, `readRequest`, `writeReply`,
+`writeBinaryReply`, `writeStreamingReply`, `writeAnswer`, `writeBinaryAnswer`, and `serve` expose the `HttpContext`
+mapping primitives directly for custom middleware.
 
 **`Fuaran.RPC.MVU`** makes a contract's calls effects of a [`Fuaran.MVU`](https://www.nuget.org/packages/Fuaran.MVU)
 application. The generator writes the types (`Effects.fs`, above); this package holds the performer behind them. An
@@ -432,8 +439,10 @@ against every corpus vector of its role, each on its own, and the two against ea
 under Fable), the mvu stage (`Fuaran.RPC.MVU` packed, and the generated effects run in a `Fuaran.MVU` runtime
 over a virtual transport, with the batcher's ordering property over listed seeds, on .NET and under Fable), and the
 aspnetcore stage (`Fuaran.RPC.AspNetCore` packed, and the sample contract's generated client run over an in-memory
-ASP.NET Core `TestServer` `HttpClient` across JSON and binary calls, batches, refusals, streams, reader disconnects,
-and concurrent jobs). It needs PowerShell 7, git, the .NET SDK `global.json` pins, Node 22 or
+ASP.NET Core `TestServer` and live Kestrel HTTP/1.1 loopback `HttpClient` across JSON and binary calls, batches,
+refusals, `401` challenges, body-limit and keep-alive framing, `X-Forwarded-Prefix` routing, `ClaimsPrincipal`
+`$watch`, streams, reader disconnects, graceful `ApplicationStopping` shutdown, concurrent jobs, and multi-table root
+composition). It needs PowerShell 7, git, the .NET SDK `global.json` pins, Node 22 or
 later with npm, and a checkout of the specification at the commit `Directory.Build.props` pins in
 `<FuaranRpcSpecificationCommit>`:
 
