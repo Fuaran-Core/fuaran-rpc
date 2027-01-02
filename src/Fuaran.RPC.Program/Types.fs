@@ -250,6 +250,18 @@ type ProjectionFault =
     /// Merged companion `Fuaran.Core.Idl` schema failed `Declare.check`.
     | PlanIdlInvalid of faults: VocabularyFault list
 
+/// Why a canonical `CheckedPlanIdl` JSON plan document could not be decoded into an `RpcPlan`.
+[<RequireQualifiedAccess>]
+type PlanDecodeError =
+    /// Input text is not valid JSON.
+    | InvalidJson of error: DecodeError
+    /// JSON structure violates the `CheckedPlanIdl` `RpcPlan` schema at `path`.
+    | InvalidStructure of path: string * detail: string
+    /// An `RpcCall` case tag does not correspond to any callable method in the projected `ContractVocabulary`.
+    | UnknownCallTag of path: string * caseTag: string
+    /// An `RpcCall` case carries an argument not declared by the target method.
+    | UnknownArgument of path: string * methodName: string * argumentName: string
+
 /// Why a `RpcPlan` is structurally ill-formed before budget or policy evaluation.
 [<RequireQualifiedAccess>]
 type PlanValidationFault =
@@ -456,7 +468,8 @@ type FaultedPlan = {
     FailedMethod: string
     /// Typed mid-plan failure reason.
     Failure: StepFailure
-    /// Identifiers of steps that completed before the fault.
+    /// Identifiers of steps that completed (or committed on the wire as `WritesHost` before reply-decode or
+    /// compensation-preparation failure).
     ExecutedSteps: string list
     /// Reverse-order compensation receipts for all committed `WritesHost` steps in the prefix before the fault.
     Compensations: CompensationReceipt list

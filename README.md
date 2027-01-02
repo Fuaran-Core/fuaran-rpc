@@ -397,14 +397,17 @@ let plan: RpcPlan = {
 let! outcome = ProgramExecutor.execute vocabulary invoker context plan
 ```
 
-- **Closed witness, exact preflight validation, and `Idl` projection.** Callable (`call`) methods project
-  deterministically to `fuaran.rpc/<Contract>.<method>` effect kinds, structural policy classes (`rpc:pure`,
-  `rpc:reads-host`, `rpc:mutates-host`, `rpc:external-egress`, `rpc:party-author` plus declared `Authority`),
-  `AnswerTrust` provenance lowered by the method's `author` (never raised), and a checked `Fuaran.Core.Idl` plan schema
-  with typed `RpcHoleOrLiteral<'T>` holes. Every `ValueExpr.Literal` and `CompensationValue.Literal` is validated
-  directly against `(IdlType, ArgumentConstraint)` and canonical renderability before step 1 runs, and hole/compensation
-  bindings enforce directional optionality subtyping (`T -> T`, `T -> Option<T>`, and `Option<T> -> Option<T>`, refusing
-  `Option<T> -> T`).
+- **Closed witness, exact preflight validation, order-independent projection, and `CheckedPlanIdl` plan codec.**
+  Callable (`call`) methods project deterministically to `fuaran.rpc/<Contract>.<method>` effect kinds, structural
+  policy classes (`rpc:pure`, `rpc:reads-host`, `rpc:mutates-host`, `rpc:external-egress`, `rpc:party-author` plus
+  declared `Authority`), `AnswerTrust` provenance lowered by the method's `author` (never raised), and a checked
+  `Fuaran.Core.Idl` plan schema with typed `RpcHoleOrLiteral<'T>` holes, iterative collision-free `CaseTag`
+  disambiguation, and commutative/associative `ProgramProjector.mergeHardenPolicy` across multi-contract inputs.
+  `ProgramProjector.encodePlan` and `ProgramProjector.decodePlan` (with `PlanDecodeError`) round-trip `RpcPlan` to and
+  from canonical `CheckedPlanIdl` JSON for storage, transport, or cross-process `NeedsApproval` resumption. Every
+  `ValueExpr.Literal` and `CompensationValue.Literal` is validated directly against `(IdlType, ArgumentConstraint)`
+  and canonical renderability before step 1 runs, and hole/compensation bindings enforce directional optionality
+  subtyping (`T -> T`, `T -> Option<T>`, and `Option<T> -> Option<T>`, refusing `Option<T> -> T`).
 - **Transitive provenance taint and zero raw intermediate exposure.** Upstream `Author.Party` (`ForeignParty`) and
   `AnswerTrust.Agent` (`Agent`) provenance propagates transitively across both `ValueExpr.Hole` data dependencies and
   enclosing `PlanStep.Choose` condition holes into `Fuaran.Policy` evaluations (`ProgramAuthors`), `EffectRegistry`
@@ -420,10 +423,14 @@ let! outcome = ProgramExecutor.execute vocabulary invoker context plan
   hole clauses via `ProgramExecutor.executeWithSecondary`), refusing worker keys, tampered digests, replayed nonces and
   self-approvals and reporting `ConsumedGrantNonce` and `UpdatedCounters` across `SettledPlan`, `PausedPlan`, and
   `FaultedPlan`.
-- **Bounded parallel read fan-out and prefix-only reverse-order compensation.** Independent `ReadsHost` branches run
-  concurrently up to `MaxReadConcurrency` and merge in declaration order (`WritesHost` inside `ParallelReads` is
-  statically refused); when a later step faults, committed `WritesHost` steps with a declared `CompensationSpec` run
-  their compensating RPC endpoints in strict reverse completion order.
+- **Fault- and cancellation-total bounded parallel read fan-out and prefix-only reverse-order compensation.**
+  Independent `ReadsHost` branches run concurrently up to `MaxReadConcurrency` under `Async.StartWithContinuations`
+  and `CancellationToken` registration, settling throwing or cancelled branches promptly on `.NET` and Fable / Node
+  and merging in declaration order (`WritesHost` inside `ParallelReads` is statically refused). `RpcInvoker.ofHandlers`
+  and `ProgramExecutor` guard unexpected handler exceptions into typed `CallError` / `FaultedPlan` outcomes; committed
+  `WritesHost` steps are recorded in `ExecutedSteps` immediately on wire `Ok` prior to `prepareCompensation`; and when
+  a later step faults, committed `WritesHost` steps with a declared `CompensationSpec` run their compensating RPC
+  endpoints in strict reverse completion order.
 
 It runs on .NET and under Fable.
 

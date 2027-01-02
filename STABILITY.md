@@ -123,10 +123,27 @@ grammar and CBOR depth-513 check-order alignment, `request/traceparent` corpus c
 validation at `ContractDocument.read`, and hardens `Fuaran.RPC.Program` with transitive data/control-flow provenance
 taint (`PlanAction.Invoke`, `RpcEffect.ProgramAuthors`), direct `(IdlType, ArgumentConstraint)` literal and directional
 optionality validation, `NeedsApproval` and pointwise-max `Choose` `WindowCounters` accounting, UTF-8 `PayloadBytes`,
-dynamic `executeWithSecondary` / `evaluatePolicyWithSecondary` grant verification, and `PausedPlan`,
-`ConsumedGrantNonce`, and partial `FaultedPlan.UpdatedCounters` outcome reporting
-(DECISIONS D60, D61, D62, D63, D64, D65, D66, D67, D68, D69, D70, D71, D72, D73, D74, D75). No existing monomorphic method or
-corpus-pinned wire value changes its bytes.
+dynamic `executeWithSecondary` / `evaluatePolicyWithSecondary` grant verification, `PausedPlan`,
+`ConsumedGrantNonce`, and partial `FaultedPlan.UpdatedCounters` outcome reporting, fault- and cancellation-total
+`runBoundedParallel` and guarded `RpcInvoker` execution, pre-compensation `ExecutedSteps` recording for committed
+`WritesHost` calls, public `CheckedPlanIdl` `ProgramProjector.encodePlan` / `decodePlan` (`PlanDecodeError`),
+iterative `CaseTag` disambiguation, and commutative/associative `ProgramProjector.mergeHardenPolicy`
+(DECISIONS D60, D61, D62, D63, D64, D65, D66, D67, D68, D69, D70, D71, D72, D73, D74, D75, D76). No existing
+monomorphic method or corpus-pinned wire value changes its bytes.
+
+- **`Fuaran.RPC.Program` — fault- and cancellation-total `runBoundedParallel` and `RpcInvoker`, pre-compensation `ExecutedSteps` recording, `ProgramProjector.encodePlan`/`decodePlan`, iterative `CaseTag` disambiguation, and order-independent `HardenPolicy` merging**
+  (`fuaran-core#1033`, DECISIONS D76, amending D59 and D75). Strictly additive on the untagged `0.4.0` draft (zero
+  existing types or signatures broken): `Types.fs` adds `PlanDecodeError`, and `ProgramProjector` adds
+  `encodePlanJson`, `encodePlan`, `decodePlanJson`, `decodePlan` (canonical `CheckedPlanIdl` JSON round-tripping all
+  `PlanStep` and `ValueExpr` constructors for cross-process `NeedsApproval` resumption), and `mergeHardenPolicy`
+  (commutative, associative, idempotent `Fuaran.Core.Idl.HardenPolicy` lattice merge folded across all input documents
+  in `projectWith`, alongside iterative fixed-point `CaseTag` disambiguation and canonically sorted `Defaults`).
+  `ProgramExecutor`'s `runBoundedParallel` is rewritten over `Async.StartWithContinuations` plus
+  `CancellationToken.Register` under one completion latch so throwing or cancelled parallel branches settle promptly
+  on `.NET` and Fable / Node; `RpcInvoker.ofHandlers` and all `ProgramExecutor` invocation sites (including
+  `runCompensations`) guard synchronous/asynchronous throws into typed `CallError.Rejected(Category.System, ...)` and
+  internal branch cancellations into `CallError.Cancelled`; and committed `WritesHost` steps are appended to
+  `ExecutedSteps` immediately on wire `Ok` before reply decoding and `prepareCompensation`.
 
 - **`Fuaran.RPC.Program` — transitive data and `Choose` provenance taint, exact `(IdlType, ArgumentConstraint)` literal and directional optionality validation, `NeedsApproval`/`Choose` `WindowCounters` accounting, UTF-8 `PayloadBytes`, dynamic grant verification, and consumed-nonce / partial-counter outcome reporting**
   (`fuaran-core#1032`, DECISIONS D75, amending D59 and D72). Breaking on the untagged `0.4.0` draft: `RpcEffect` gains

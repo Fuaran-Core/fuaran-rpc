@@ -11,6 +11,8 @@
 ///   (e) reverse-order saga compensation on mid-plan fault.
 module Fuaran.RPC.Tests.ProgramProjectorTests
 
+open System
+open System.Threading
 open Fuaran.Core
 open Fuaran.Core.Idl
 open Fuaran.Policy
@@ -2634,4 +2636,1075 @@ let cases: Case list = [
                     faulted.Compensations
             | other -> expect $"expected Faulted with ConsumedGrantNonce and partial UpdatedCounters, got {other}" false
         | other -> expect $"expected dynamic NeedsApproval pause when qty = 8 and Grant = None, got {other}" false
+
+    case
+        "(l) runBoundedParallel and RpcInvoker settle throwing and cancelled branches without hanging on .NET and Fable/Node"
+    <| fun expect ->
+        let vocab = projectFixture ()
+
+        let parallelPlan: RpcPlan = {
+            Steps = [
+                PlanStep.ParallelReads [
+                    {
+                        StepId = "r1"
+                        Method = "Orders.getOrder"
+                        Arguments = Map.ofList [ "orderId", ValueExpr.Literal(JStr "ORD-1") ]
+                    }
+                    {
+                        StepId = "r2"
+                        Method = "Orders.getPrice"
+                        Arguments = Map.ofList [ "sku", ValueExpr.Literal(JStr "SKU-1") ]
+                    }
+                ]
+            ]
+            Outputs = [ "sku", ValueExpr.Hole("r1", [ "sku" ]) ]
+        }
+
+        // 1. Custom raw RpcInvoker throwing synchronously inside ParallelReads settles as FaultedPlan without hanging
+        let syncThrowingRawInvoker: RpcInvoker =
+            fun descriptor _ ->
+                if MethodDescriptor.name descriptor = "Orders.getOrder" then
+                    failwith "sync raw invoker boom"
+                else
+                    async.Return(Ok(Some """{"sku":"SKU-1","unitCents":500}"""))
+
+        match
+            now (
+                ProgramExecutor.execute
+                    vocab
+                    syncThrowingRawInvoker
+                    (baseExecutionContext (permissivePolicy ()))
+                    parallelPlan
+            )
+        with
+        | PlanOutcome.Faulted faulted ->
+            equal expect "sync throw in ParallelReads names faulting step" "r1" faulted.FailedStepId
+
+            expect
+                "sync throw in ParallelReads maps to System CallError"
+                (match faulted.Failure with
+                 | StepFailure.RpcFailed(CallError.Rejected(Category.System, msg)) ->
+                     msg.Contains "sync raw invoker boom"
+                 | _ -> false)
+        | other -> expect $"expected Faulted for sync-throwing ParallelReads invoker, got {other}" false
+
+        // 2. Custom raw RpcInvoker throwing asynchronously inside ParallelReads settles as FaultedPlan without hanging
+        let asyncThrowingRawInvoker: RpcInvoker =
+            fun descriptor _ -> async {
+                if MethodDescriptor.name descriptor = "Orders.getPrice" then
+                    return failwith "async raw invoker boom"
+                else
+                    return Ok(Some """{"customerId":"C-1","internalSecretNote":"X","quantity":1,"sku":"SKU-1"}""")
+            }
+
+        match
+            now (
+                ProgramExecutor.execute
+                    vocab
+                    asyncThrowingRawInvoker
+                    (baseExecutionContext (permissivePolicy ()))
+                    parallelPlan
+            )
+        with
+        | PlanOutcome.Faulted faulted ->
+            equal expect "async throw in ParallelReads names faulting step" "r2" faulted.FailedStepId
+
+            expect
+                "async throw in ParallelReads maps to System CallError"
+                (match faulted.Failure with
+                 | StepFailure.RpcFailed(CallError.Rejected(Category.System, msg)) ->
+                     msg.Contains "async raw invoker boom"
+                 | _ -> false)
+        | other -> expect $"expected Faulted for async-throwing ParallelReads invoker, got {other}" false
+
+        // 3. RpcInvoker.ofHandlers throwing synchronously and asynchronously settles as typed CallError / FaultedPlan
+        let handlerThrowInvoker =
+            RpcInvoker.ofHandlers (
+                Map.ofList [
+                    "Orders.getOrder", (fun _ -> failwith "sync handler boom")
+                    "Orders.getPrice", (fun _ -> async { return failwith "async handler boom" })
+                ]
+            )
+
+        match
+            now (
+                ProgramExecutor.execute
+                    vocab
+                    handlerThrowInvoker
+                    (baseExecutionContext (permissivePolicy ()))
+                    parallelPlan
+            )
+        with
+        | PlanOutcome.Faulted faulted ->
+            equal expect "ofHandlers sync throw names step r1" "r1" faulted.FailedStepId
+
+            expect
+                "ofHandlers sync throw maps to System CallError"
+                (match faulted.Failure with
+                 | StepFailure.RpcFailed(CallError.Rejected(Category.System, msg)) -> msg.Contains "sync handler boom"
+                 | _ -> false)
+        | other -> expect $"expected Faulted for throwing ofHandlers, got {other}" false
+
+        let singleAsyncThrowPlan: RpcPlan = {
+            Steps = [
+                PlanStep.Call {
+                    StepId = "p1"
+                    Method = "Orders.getPrice"
+                    Arguments = Map.ofList [ "sku", ValueExpr.Literal(JStr "SKU-1") ]
+                }
+            ]
+            Outputs = [ "unitCents", ValueExpr.Hole("p1", [ "unitCents" ]) ]
+        }
+
+        match
+            now (
+                ProgramExecutor.execute
+                    vocab
+                    handlerThrowInvoker
+                    (baseExecutionContext (permissivePolicy ()))
+                    singleAsyncThrowPlan
+            )
+        with
+        | PlanOutcome.Faulted faulted ->
+            equal expect "ofHandlers async throw on Call names step p1" "p1" faulted.FailedStepId
+
+            expect
+                "ofHandlers async throw maps to System CallError"
+                (match faulted.Failure with
+                 | StepFailure.RpcFailed(CallError.Rejected(Category.System, msg)) -> msg.Contains "async handler boom"
+                 | _ -> false)
+        | other -> expect $"expected Faulted for async-throwing Call handler, got {other}" false
+
+        // 4. Internal branch cancellation inside ParallelReads (outer ct NOT cancelled) settles as FaultedPlan(CallError.Cancelled)
+        let internalCancelInvoker: RpcInvoker =
+            fun descriptor _ ->
+                if MethodDescriptor.name descriptor = "Orders.getOrder" then
+                    Async.FromContinuations(fun (_, _, ccont) -> ccont (OperationCanceledException()))
+                else
+                    async.Return(Ok(Some """{"sku":"SKU-1","unitCents":500}"""))
+
+        match
+            now (
+                ProgramExecutor.execute
+                    vocab
+                    internalCancelInvoker
+                    (baseExecutionContext (permissivePolicy ()))
+                    parallelPlan
+            )
+        with
+        | PlanOutcome.Faulted faulted ->
+            equal expect "internally cancelled ParallelReads branch names r1" "r1" faulted.FailedStepId
+
+            equal
+                expect
+                "internally cancelled branch maps to CallError.Cancelled"
+                (StepFailure.RpcFailed CallError.Cancelled)
+                faulted.Failure
+        | other -> expect $"expected Faulted(CallError.Cancelled) for internally cancelled branch, got {other}" false
+
+        // 5. Outer CancellationToken cancellation while ParallelReads branches are suspended settles immediately via ccont
+        let suspendedCalls = ResizeArray<string>()
+
+        let neverResolvingInvoker: RpcInvoker =
+            fun descriptor _ ->
+                suspendedCalls.Add(MethodDescriptor.name descriptor)
+                Async.FromContinuations(fun _ -> ())
+
+        use cts = new CancellationTokenSource()
+        let mutable okOutcome: PlanOutcome option = None
+        let mutable exnOutcome: exn option = None
+        let mutable cancelledOutcome = false
+
+        Async.StartWithContinuations(
+            ProgramExecutor.execute
+                vocab
+                neverResolvingInvoker
+                (baseExecutionContext (permissivePolicy ()))
+                parallelPlan,
+            (fun o -> okOutcome <- Some o),
+            (fun e -> exnOutcome <- Some e),
+            (fun _ -> cancelledOutcome <- true),
+            cts.Token
+        )
+
+        equal
+            expect
+            "both parallel branches started before outer cancel"
+            [ "Orders.getOrder"; "Orders.getPrice" ]
+            (List.ofSeq suspendedCalls)
+
+        equal expect "not yet cancelled before Cancel()" false cancelledOutcome
+        cts.Cancel()
+        equal expect "outer Cancel() settles ParallelReads promptly via ccont" true cancelledOutcome
+        equal expect "outer Cancel() produces no Ok outcome" None okOutcome
+        equal expect "outer Cancel() produces no unhandled exn" None exnOutcome
+
+        // 6. Pre-cancelled token dispatches zero RPCs and settles immediately via ccont
+        let preCancelCalls = ref 0
+
+        let countingInvoker: RpcInvoker =
+            fun _ _ ->
+                preCancelCalls.Value <- preCancelCalls.Value + 1
+                async.Return(Ok None)
+
+        use preCancelled = new CancellationTokenSource()
+        preCancelled.Cancel()
+        let mutable preCancelledFlag = false
+
+        Async.StartWithContinuations(
+            ProgramExecutor.execute vocab countingInvoker (baseExecutionContext (permissivePolicy ())) parallelPlan,
+            (fun _ -> ()),
+            (fun _ -> ()),
+            (fun _ -> preCancelledFlag <- true),
+            preCancelled.Token
+        )
+
+        equal expect "pre-cancelled token settles via ccont" true preCancelledFlag
+        equal expect "pre-cancelled token dispatches zero RPCs" 0 preCancelCalls.Value
+
+        // 7. A throwing compensation handler records a failed CompensationReceipt and still runs earlier compensations
+        let compLog = ResizeArray<string>()
+
+        let throwingCompInvoker =
+            RpcInvoker.ofHandlers (
+                Map.ofList [
+                    "Fulfilment.reserve",
+                    (fun _ -> async.Return(Ok(Some(JObj [ "confirmedQty", JInt 2; "reservationId", JStr "RES-T1" ]))))
+                    "Fulfilment.charge",
+                    (fun _ -> async.Return(Ok(Some(JObj [ "chargeId", JStr "CHG-T1"; "chargedCents", JInt 500 ]))))
+                    "Fulfilment.notifyPartner",
+                    (fun _ -> async.Return(Error(CallError.Transport("webhook fault", None))))
+                    "Fulfilment.refund",
+                    (fun _ ->
+                        compLog.Add "Fulfilment.refund"
+                        failwith "refund gateway crashed")
+                    "Fulfilment.release",
+                    (fun _ ->
+                        compLog.Add "Fulfilment.release"
+                        async.Return(Ok None))
+                ]
+            )
+
+        let sagaPlan: RpcPlan = {
+            Steps = [
+                PlanStep.Call {
+                    StepId = "s1Reserve"
+                    Method = "Fulfilment.reserve"
+                    Arguments = Map.ofList [ "sku", ValueExpr.Literal(JStr "SKU-T1"); "qty", ValueExpr.Literal(JInt 2) ]
+                }
+                PlanStep.Call {
+                    StepId = "s2Charge"
+                    Method = "Fulfilment.charge"
+                    Arguments =
+                        Map.ofList [
+                            "customerId", ValueExpr.Literal(JStr "CUST-T1")
+                            "amountCents", ValueExpr.Literal(JInt 500)
+                            "reservationId", ValueExpr.Hole("s1Reserve", [ "reservationId" ])
+                        ]
+                }
+                PlanStep.Call {
+                    StepId = "s3Webhook"
+                    Method = "Fulfilment.notifyPartner"
+                    Arguments =
+                        Map.ofList [
+                            "reservationId", ValueExpr.Hole("s1Reserve", [ "reservationId" ])
+                            "chargeId", ValueExpr.Hole("s2Charge", [ "chargeId" ])
+                        ]
+                }
+            ]
+            Outputs = [ "chargeId", ValueExpr.Hole("s2Charge", [ "chargeId" ]) ]
+        }
+
+        match
+            now (
+                ProgramExecutor.execute vocab throwingCompInvoker (baseExecutionContext (permissivePolicy ())) sagaPlan
+            )
+        with
+        | PlanOutcome.Faulted faulted ->
+            equal
+                expect
+                "both compensations attempted in reverse order despite first compensation throwing"
+                [ "Fulfilment.refund"; "Fulfilment.release" ]
+                (List.ofSeq compLog)
+
+            equal expect "two compensation receipts recorded" 2 faulted.Compensations.Length
+            equal expect "first receipt is for s2Charge" "s2Charge" faulted.Compensations.[0].ForStepId
+
+            expect
+                "throwing refund compensation captured as System CallError"
+                (match faulted.Compensations.[0].Outcome with
+                 | Error(CallError.Rejected(Category.System, msg)) -> msg.Contains "refund gateway crashed"
+                 | _ -> false)
+
+            equal
+                expect
+                "earlier s1Reserve still compensated cleanly after refund threw"
+                {
+                    ForStepId = "s1Reserve"
+                    CompensatingMethod = "Fulfilment.release"
+                    Outcome = Ok()
+                }
+                faulted.Compensations.[1]
+        | other -> expect $"expected Faulted with captured compensation failure, got {other}" false
+
+    case
+        "(m) committed WritesHost step is recorded in FaultedPlan.ExecutedSteps even when prepareCompensation or reply decode fails"
+    <| fun expect ->
+        // Contract where `Billing.refund` constrains `chargeCode` with `intBetween [100, 999]`, while `Billing.charge`
+        // returns an unconstrained integer `chargeCode`: static projection succeeds, and at runtime if `charge` commits
+        // on the wire returning `chargeCode = 5`, `prepareCompensation` fails `Request.ofJson` AFTER the mutation ran.
+        let strictRefundContractJson =
+            """{
+  "version": 1,
+  "kinds": [],
+  "unions": [],
+  "enums": [],
+  "nodeFields": [],
+  "defaults": [],
+  "records": [
+    {
+      "name": "ReserveOut",
+      "fields": [
+        { "name": "reservationId", "type": { "$type": "str" }, "optionality": { "$type": "required" } }
+      ]
+    },
+    {
+      "name": "ChargeOut",
+      "fields": [
+        { "name": "chargeCode", "type": { "$type": "int" }, "optionality": { "$type": "required" } }
+      ]
+    }
+  ],
+  "contracts": [
+    {
+      "name": "Billing",
+      "methods": [
+        {
+          "id": "reserve",
+          "arguments": [
+            { "name": "sku", "type": { "$type": "str" }, "optionality": { "$type": "required" } }
+          ],
+          "result": { "$type": "record", "name": "ReserveOut" },
+          "authority": [ "billing.write" ],
+          "destination": false,
+          "effect": { "determinism": "network", "host": "writesHost" },
+          "serves": [ 1 ]
+        },
+        {
+          "id": "release",
+          "arguments": [
+            { "name": "reservationId", "type": { "$type": "str" }, "optionality": { "$type": "required" } }
+          ],
+          "result": { "$type": "nothing" },
+          "authority": [ "billing.write" ],
+          "destination": false,
+          "effect": { "determinism": "network", "host": "writesHost" },
+          "serves": [ 1 ]
+        },
+        {
+          "id": "charge",
+          "arguments": [
+            { "name": "reservationId", "type": { "$type": "str" }, "optionality": { "$type": "required" } }
+          ],
+          "result": { "$type": "record", "name": "ChargeOut" },
+          "authority": [ "billing.write" ],
+          "destination": false,
+          "effect": { "determinism": "network", "host": "writesHost" },
+          "serves": [ 1 ]
+        },
+        {
+          "id": "refund",
+          "arguments": [
+            {
+              "name": "chargeCode",
+              "type": { "$type": "int" },
+              "optionality": { "$type": "required" },
+              "constraint": { "$type": "intBetween", "min": 100, "max": 999 }
+            }
+          ],
+          "result": { "$type": "nothing" },
+          "authority": [ "billing.write" ],
+          "destination": false,
+          "effect": { "determinism": "network", "host": "writesHost" },
+          "serves": [ 1 ]
+        }
+      ]
+    }
+  ]
+}"""
+
+        let doc =
+            match ContractDocument.read strictRefundContractJson with
+            | Ok d -> d
+            | Error e -> failwithf "strictRefundContractJson failed: %A" e
+
+        let cfg: ProjectionConfig = {
+            DefaultTrust = AnswerTrust.FirstParty
+            ContractTrust = Map.empty
+            Annotations =
+                Map.ofList [
+                    "Billing.reserve",
+                    {
+                        MethodAnnotation.empty with
+                            Compensation =
+                                Some {
+                                    CompensatingMethod = "Billing.release"
+                                    Arguments =
+                                        Map.ofList [ "reservationId", CompensationValue.FromResult [ "reservationId" ] ]
+                                }
+                    }
+                    "Billing.charge",
+                    {
+                        MethodAnnotation.empty with
+                            Compensation =
+                                Some {
+                                    CompensatingMethod = "Billing.refund"
+                                    Arguments =
+                                        Map.ofList [ "chargeCode", CompensationValue.FromResult [ "chargeCode" ] ]
+                                }
+                    }
+                ]
+        }
+
+        let vocab =
+            match ProgramProjector.projectWith cfg [ doc ] with
+            | Ok v -> v
+            | Error e -> failwithf "projectWith failed: %A" e
+
+        let billingPlan: RpcPlan = {
+            Steps = [
+                PlanStep.Call {
+                    StepId = "step1Reserve"
+                    Method = "Billing.reserve"
+                    Arguments = Map.ofList [ "sku", ValueExpr.Literal(JStr "SKU-9") ]
+                }
+                PlanStep.Call {
+                    StepId = "step2Charge"
+                    Method = "Billing.charge"
+                    Arguments = Map.ofList [ "reservationId", ValueExpr.Hole("step1Reserve", [ "reservationId" ]) ]
+                }
+            ]
+            Outputs = [ "chargeCode", ValueExpr.Hole("step2Charge", [ "chargeCode" ]) ]
+        }
+
+        let openPolicy: PolicyDocument = {
+            FormatVersion = 1
+            PolicyId = "billing-open"
+            PermitUndeclared = false
+            HostCeiling = EffectCeiling.Unbounded
+            RequireApprovalClasses = []
+            PrincipalCeilings = []
+            Egress = {
+                AllowAnyOrigin = false
+                AllowLocal = true
+                AllowNonNetwork = false
+                Rules = []
+            }
+            Actions = [
+                {
+                    ActionId = "Billing.reserve"
+                    Classes = []
+                    RequireApproval = false
+                    Clauses = [ PolicyClause.CountPerWindow("billing-writes", 10, 60) ]
+                }
+                {
+                    ActionId = "Billing.release"
+                    Classes = []
+                    RequireApproval = false
+                    Clauses = []
+                }
+                {
+                    ActionId = "Billing.charge"
+                    Classes = []
+                    RequireApproval = false
+                    Clauses = [ PolicyClause.CountPerWindow("billing-writes", 10, 60) ]
+                }
+                {
+                    ActionId = "Billing.refund"
+                    Classes = []
+                    RequireApproval = false
+                    Clauses = []
+                }
+            ]
+        }
+
+        // 1. step2Charge commits on the wire returning chargeCode = 5 (outside [100, 999] for Billing.refund),
+        //    so prepareCompensation fails: ExecutedSteps MUST still include BOTH step1Reserve and step2Charge,
+        //    and step1Reserve must compensate cleanly.
+        let prepFailInvoker =
+            RpcInvoker.ofHandlers (
+                Map.ofList [
+                    "Billing.reserve", (fun _ -> async.Return(Ok(Some(JObj [ "reservationId", JStr "RES-9" ]))))
+                    "Billing.charge", (fun _ -> async.Return(Ok(Some(JObj [ "chargeCode", JInt 5 ]))))
+                    "Billing.release", (fun _ -> async.Return(Ok None))
+                    "Billing.refund", (fun _ -> async.Return(Ok None))
+                ]
+            )
+
+        match now (ProgramExecutor.execute vocab prepFailInvoker (baseExecutionContext openPolicy) billingPlan) with
+        | PlanOutcome.Faulted faulted ->
+            equal expect "faulted step is step2Charge" "step2Charge" faulted.FailedStepId
+
+            expect
+                "failure is ArgumentBindingFailed from prepareCompensation"
+                (match faulted.Failure with
+                 | StepFailure.ArgumentBindingFailed _ -> true
+                 | _ -> false)
+
+            equal
+                expect
+                "committed step2Charge is present in FaultedPlan.ExecutedSteps"
+                [ "step1Reserve"; "step2Charge" ]
+                faulted.ExecutedSteps
+
+            equal
+                expect
+                "earlier step1Reserve compensated cleanly"
+                [
+                    {
+                        ForStepId = "step1Reserve"
+                        CompensatingMethod = "Billing.release"
+                        Outcome = Ok()
+                    }
+                ]
+                faulted.Compensations
+
+            equal
+                expect
+                "UpdatedCounters accounts for both committed writes"
+                2
+                faulted.UpdatedCounters.["billing-writes"].Count
+        | other -> expect $"expected Faulted with step2Charge in ExecutedSteps, got {other}" false
+
+        // 2. When step2Charge succeeds on the wire with a malformed reply body (failing decodeValidatedReply),
+        //    the committed WritesHost step is still recorded in FaultedPlan.ExecutedSteps.
+        let badReplyInvoker: RpcInvoker =
+            fun descriptor _ ->
+                match MethodDescriptor.name descriptor with
+                | "Billing.reserve" -> async.Return(Ok(Some """{"reservationId":"RES-10"}"""))
+                | "Billing.charge" -> async.Return(Ok(Some """{"wrongField":123}"""))
+                | "Billing.release" -> async.Return(Ok None)
+                | other -> async.Return(Error(CallError.Rejected(Category.NotFound, other)))
+
+        match now (ProgramExecutor.execute vocab badReplyInvoker (baseExecutionContext openPolicy) billingPlan) with
+        | PlanOutcome.Faulted faulted ->
+            equal expect "malformed-reply faulted step is step2Charge" "step2Charge" faulted.FailedStepId
+
+            equal
+                expect
+                "malformed-reply WritesHost step still recorded in ExecutedSteps"
+                [ "step1Reserve"; "step2Charge" ]
+                faulted.ExecutedSteps
+
+            equal
+                expect
+                "earlier step1Reserve compensated cleanly on reply-decode fault"
+                [
+                    {
+                        ForStepId = "step1Reserve"
+                        CompensatingMethod = "Billing.release"
+                        Outcome = Ok()
+                    }
+                ]
+                faulted.Compensations
+        | other -> expect $"expected Faulted on malformed write reply, got {other}" false
+
+        // 3. When prepareCompensation succeeds, step2Charge appears in SettledPlan.ExecutedSteps exactly once
+        let happyInvoker =
+            RpcInvoker.ofHandlers (
+                Map.ofList [
+                    "Billing.reserve", (fun _ -> async.Return(Ok(Some(JObj [ "reservationId", JStr "RES-11" ]))))
+                    "Billing.charge", (fun _ -> async.Return(Ok(Some(JObj [ "chargeCode", JInt 250 ]))))
+                    "Billing.release", (fun _ -> async.Return(Ok None))
+                    "Billing.refund", (fun _ -> async.Return(Ok None))
+                ]
+            )
+
+        match now (ProgramExecutor.execute vocab happyInvoker (baseExecutionContext openPolicy) billingPlan) with
+        | PlanOutcome.Settled settled ->
+            equal
+                expect
+                "happy path records each step once (no duplicate)"
+                [ "step1Reserve"; "step2Charge" ]
+                settled.ExecutedSteps
+        | other -> expect $"expected Settled on valid chargeId, got {other}" false
+
+    case
+        "(n) ProgramProjector.encodePlan and decodePlan round-trip CheckedPlanIdl JSON across all PlanStep and ValueExpr constructors and resume NeedsApproval across processes"
+    <| fun expect ->
+        let vocab = projectFixture ()
+
+        let richPlan: RpcPlan = {
+            Steps = [
+                PlanStep.ParallelReads [
+                    {
+                        StepId = "rOrder"
+                        Method = "Orders.getOrder"
+                        Arguments = Map.ofList [ "orderId", ValueExpr.Literal(JStr "ORD-200") ]
+                    }
+                    {
+                        StepId = "rPrice"
+                        Method = "Orders.getPrice"
+                        Arguments = Map.ofList [ "sku", ValueExpr.Literal(JStr "SKU-200") ]
+                    }
+                ]
+                PlanStep.Choose(
+                    ValueExpr.Literal(JBool true),
+                    [
+                        PlanStep.Call {
+                            StepId = "wReserve"
+                            Method = "Fulfilment.reserve"
+                            Arguments =
+                                Map.ofList [
+                                    "sku", ValueExpr.Hole("rOrder", [ "sku" ])
+                                    "qty", ValueExpr.Hole("rOrder", [ "quantity" ])
+                                ]
+                        }
+                        PlanStep.Choose(
+                            ValueExpr.Literal(JBool false),
+                            [],
+                            [
+                                PlanStep.Call {
+                                    StepId = "wCharge"
+                                    Method = "Fulfilment.charge"
+                                    Arguments =
+                                        Map.ofList [
+                                            "customerId", ValueExpr.Hole("rOrder", [ "customerId" ])
+                                            "amountCents", ValueExpr.Literal(JInt 2500)
+                                            "reservationId", ValueExpr.Hole("wReserve", [ "reservationId" ])
+                                        ]
+                                }
+                            ]
+                        )
+                    ],
+                    [
+                        PlanStep.Call {
+                            StepId = "rFallback"
+                            Method = "Orders.getPrice"
+                            Arguments = Map.ofList [ "sku", ValueExpr.Literal(JStr "FALLBACK") ]
+                        }
+                    ]
+                )
+            ]
+            Outputs = [
+                "wholeOrder", ValueExpr.Hole("rOrder", [])
+                "sku", ValueExpr.Hole("rOrder", [ "sku" ])
+                "literalBool", ValueExpr.Literal(JBool false)
+                "literalStr", ValueExpr.Literal(JStr "hello")
+                "literalFloat", ValueExpr.Literal(JFloat 12.5)
+                "literalArr", ValueExpr.Literal(JArr [ JInt 1; JStr "two"; JBool true ])
+                "literalObj", ValueExpr.Literal(JObj [ "a", JInt 1; "b", JStr "ok" ])
+            ]
+        }
+
+        // 1. Encoded CheckedPlanIdl JSON validates directly against vocab.PlanIdl's RpcPlan record
+        match ProgramProjector.encodePlanJson vocab richPlan with
+        | Error err -> expect $"encodePlanJson failed: {err}" false
+        | Ok encodedJVal ->
+            match Decode.valueStrictDetailed vocab.PlanIdl (TRecord("RpcPlan", [])) encodedJVal with
+            | Error err -> expect $"encoded plan failed CheckedPlanIdl strict decode: {DecodeError.render err}" false
+            | Ok _ -> ()
+
+            equal
+                expect
+                "decodePlanJson(encodePlanJson plan) = Ok plan"
+                (Ok richPlan)
+                (ProgramProjector.decodePlanJson vocab encodedJVal)
+
+        // 2. Canonical string round-trip: decodePlan(encodePlan plan) = Ok plan
+        match ProgramProjector.encodePlan vocab richPlan with
+        | Error err -> expect $"encodePlan failed: {err}" false
+        | Ok canonicalJson ->
+            equal
+                expect
+                "decodePlan(encodePlan plan) = Ok plan"
+                (Ok richPlan)
+                (ProgramProjector.decodePlan vocab canonicalJson)
+
+            // Cross-process NeedsApproval pause -> persist encoded JSON -> decode -> verify identical PlanDigest -> execute with grant
+            let approvalPolicy: PolicyDocument = {
+                permissivePolicy () with
+                    PolicyId = "resume-approval"
+                    RequireApprovalClasses = [ "rpc:mutates-host" ]
+            }
+
+            let invoker =
+                RpcInvoker.ofHandlers (
+                    Map.ofList [
+                        "Orders.getOrder",
+                        (fun _ ->
+                            async.Return(
+                                Ok(
+                                    Some(
+                                        JObj [
+                                            "customerId", JStr "CUST-200"
+                                            "internalSecretNote", JStr "SECRET"
+                                            "quantity", JInt 3
+                                            "sku", JStr "SKU-200"
+                                        ]
+                                    )
+                                )
+                            ))
+                        "Orders.getPrice",
+                        (fun _ -> async.Return(Ok(Some(JObj [ "sku", JStr "SKU-200"; "unitCents", JInt 800 ]))))
+                        "Fulfilment.reserve",
+                        (fun _ ->
+                            async.Return(Ok(Some(JObj [ "confirmedQty", JInt 3; "reservationId", JStr "RES-200" ]))))
+                        "Fulfilment.charge",
+                        (fun _ ->
+                            async.Return(Ok(Some(JObj [ "chargeId", JStr "CHG-200"; "chargedCents", JInt 2500 ]))))
+                    ]
+                )
+
+            let ctx = baseExecutionContext approvalPolicy
+
+            match now (ProgramExecutor.execute vocab invoker ctx richPlan) with
+            | PlanOutcome.NeedsApproval paused ->
+                match ProgramProjector.decodePlan vocab canonicalJson with
+                | Error err -> expect $"decodePlan on resume failed: {err}" false
+                | Ok resumedPlan ->
+                    let resumedDigest =
+                        PlanGate.planDigest vocab paused.PolicyHash ctx.Principal ctx.Resource resumedPlan
+
+                    equal expect "resumed plan reproduces identical PlanDigest" (Ok paused.PlanDigest) resumedDigest
+
+                    let grant =
+                        signGrant
+                            "approver-key-1"
+                            [| 1uy .. 32uy |]
+                            paused.PlanDigest
+                            paused.PolicyHash
+                            "rpc.plan.execute"
+                            "resume-nonce-200"
+
+                    let grantedCtx = {
+                        ctx with
+                            Grant = Some(grant, grantContext Set.empty (fun _ -> Some approverEntity))
+                    }
+
+                    match now (ProgramExecutor.execute vocab invoker grantedCtx resumedPlan) with
+                    | PlanOutcome.Settled settled ->
+                        equal
+                            expect
+                            "resumed execution settles with matching PlanDigest"
+                            paused.PlanDigest
+                            settled.PlanDigest
+
+                        equal
+                            expect
+                            "resumed execution reports ConsumedGrantNonce"
+                            (Some "resume-nonce-200")
+                            settled.ConsumedGrantNonce
+                    | other -> expect $"expected Settled on resumed plan, got {other}" false
+            | other -> expect $"expected NeedsApproval pause before cross-process resume, got {other}" false
+
+        // 3. Total error handling on malformed inputs (no exceptions)
+        expect
+            "invalid JSON returns InvalidJson"
+            (match ProgramProjector.decodePlan vocab "{not-json" with
+             | Error(PlanDecodeError.InvalidJson _) -> true
+             | _ -> false)
+
+        expect
+            "missing outputs key returns InvalidStructure"
+            (match ProgramProjector.decodePlan vocab """{"steps":[]}""" with
+             | Error(PlanDecodeError.InvalidStructure("$", _)) -> true
+             | _ -> false)
+
+        expect
+            "unexpected root field returns InvalidStructure"
+            (match ProgramProjector.decodePlan vocab """{"extra":1,"outputs":[],"steps":[]}""" with
+             | Error(PlanDecodeError.InvalidStructure("$", _)) -> true
+             | _ -> false)
+
+        expect
+            "unknown RpcPlanStep tag returns InvalidStructure"
+            (match ProgramProjector.decodePlan vocab """{"outputs":[],"steps":[{"$type":"Loop"}]}""" with
+             | Error(PlanDecodeError.InvalidStructure("$.steps[0]", _)) -> true
+             | _ -> false)
+
+        expect
+            "unknown RpcCall CaseTag returns UnknownCallTag"
+            (match
+                ProgramProjector.decodePlan
+                    vocab
+                    """{"outputs":[],"steps":[{"$type":"Call","invocation":{"call":{"$type":"NoSuch_call"},"stepId":"s1"}}]}"""
+             with
+             | Error(PlanDecodeError.UnknownCallTag("$.steps[0].invocation.call", "NoSuch_call")) -> true
+             | _ -> false)
+
+        expect
+            "undeclared argument on known RpcCall returns UnknownArgument"
+            (match
+                ProgramProjector.decodePlan
+                    vocab
+                    """{"outputs":[],"steps":[{"$type":"Call","invocation":{"call":{"$type":"Orders_getOrder","bogus":{"$type":"Literal","value":"x"}},"stepId":"s1"}}]}"""
+             with
+             | Error(PlanDecodeError.UnknownArgument("$.steps[0].invocation.call.bogus", "Orders.getOrder", "bogus")) ->
+                 true
+             | _ -> false)
+
+        expect
+            "non-string Hole path segment returns InvalidStructure"
+            (match
+                ProgramProjector.decodePlan
+                    vocab
+                    """{"outputs":[{"name":"o","value":{"$type":"Hole","path":[42],"stepId":"s1"}}],"steps":[]}"""
+             with
+             | Error(PlanDecodeError.InvalidStructure("$.outputs[0].value.path[0]", _)) -> true
+             | _ -> false)
+
+        expect
+            "encodePlan refuses unknown method cleanly"
+            (match
+                ProgramProjector.encodePlan vocab {
+                    Steps = [
+                        PlanStep.Call {
+                            StepId = "s1"
+                            Method = "Missing.op"
+                            Arguments = Map.empty
+                        }
+                    ]
+                    Outputs = []
+                }
+             with
+             | Error _ -> true
+             | Ok _ -> false)
+
+    case
+        "(o) iterative CaseTag disambiguation produces zero duplicates on chained collisions and mergeHardenPolicy is commutative, associative, idempotent, and order-independent"
+    <| fun expect ->
+        // 1. Adversarial multi-round CaseTag collision set:
+        //    - A.B_c and A_B.c both produce raw tag "A_B_c" -> round 1 yields "M1_A_B_c" and "M3_A_B_c"
+        //    - M1_A.B_c has raw tag "M1_A_B_c" -> round 2 collides with A.B_c's pass-1 tag -> yields "M1_A_B_c_1" and "M1_A_B_c_2"
+        //    - M1_A_B.c_1 has raw tag "M1_A_B_c_1" -> round 3 collides with A.B_c's pass-2 tag -> yields distinct tags!
+        let makeSingleMethodDoc (contractName: string) (methodId: string) =
+            let json =
+                sprintf
+                    """{
+  "version": 1,
+  "kinds": [],
+  "unions": [],
+  "enums": [],
+  "nodeFields": [],
+  "defaults": [],
+  "records": [],
+  "contracts": [
+    {
+      "name": "%s",
+      "methods": [
+        {
+          "id": "%s",
+          "arguments": [
+            { "name": "x", "type": { "$type": "str" }, "optionality": { "$type": "required" } }
+          ],
+          "result": { "$type": "str" },
+          "authority": [ "billing.write" ],
+          "destination": false,
+          "effect": { "determinism": "network", "host": "pure" },
+          "serves": [ 1 ]
+        }
+      ]
+    }
+  ]
+}"""
+                    contractName
+                    methodId
+
+            match ContractDocument.read json with
+            | Ok d -> d
+            | Error e -> failwithf "failed reading %s.%s: %A" contractName methodId e
+
+        let d1 = makeSingleMethodDoc "A" "B_c"
+        let d2 = makeSingleMethodDoc "A_B" "c"
+        let d3 = makeSingleMethodDoc "M1_A" "B_c"
+        let d4 = makeSingleMethodDoc "M1_A_B" "c_1"
+
+        match ProgramProjector.project [ d1; d2; d3; d4 ], ProgramProjector.project [ d4; d2; d1; d3 ] with
+        | Ok vocabFwd, Ok vocabPerm ->
+            equal expect "PlanIdl passes Declare.check with zero faults" [] (Declare.errors vocabFwd.PlanIdl)
+
+            let fwdTags = vocabFwd.Methods |> Map.map (fun _ e -> e.CaseTag)
+            let permTags = vocabPerm.Methods |> Map.map (fun _ e -> e.CaseTag)
+
+            let distinctTagCount =
+                fwdTags |> Map.toList |> List.map snd |> Set.ofList |> Set.count
+
+            equal expect "all 4 adversarial CaseTags are strictly distinct" 4 distinctTagCount
+            equal expect "CaseTag assignment is invariant to document ordering" fwdTags permTags
+
+            // Round-trip a plan calling all 4 colliding methods through encodePlan/decodePlan
+            let collidingPlan: RpcPlan = {
+                Steps = [
+                    PlanStep.Call {
+                        StepId = "c1"
+                        Method = "A.B_c"
+                        Arguments = Map.ofList [ "x", ValueExpr.Literal(JStr "1") ]
+                    }
+                    PlanStep.Call {
+                        StepId = "c2"
+                        Method = "A_B.c"
+                        Arguments = Map.ofList [ "x", ValueExpr.Literal(JStr "2") ]
+                    }
+                    PlanStep.Call {
+                        StepId = "c3"
+                        Method = "M1_A.B_c"
+                        Arguments = Map.ofList [ "x", ValueExpr.Literal(JStr "3") ]
+                    }
+                    PlanStep.Call {
+                        StepId = "c4"
+                        Method = "M1_A_B.c_1"
+                        Arguments = Map.ofList [ "x", ValueExpr.Literal(JStr "4") ]
+                    }
+                ]
+                Outputs = [ "last", ValueExpr.Hole("c4", []) ]
+            }
+
+            match ProgramProjector.encodePlan vocabFwd collidingPlan with
+            | Error err -> expect $"encodePlan on colliding tags failed: {err}" false
+            | Ok encoded ->
+                equal
+                    expect
+                    "decodePlan round-trips all 4 disambiguated methods cleanly"
+                    (Ok collidingPlan)
+                    (ProgramProjector.decodePlan vocabFwd encoded)
+        | other ->
+            expect $"expected both permutations of adversarial CaseTag docs to project cleanly, got {other}" false
+
+        // 2. Algebraic laws of ProgramProjector.mergeHardenPolicy (identity, idempotence, commutativity, associativity)
+        let hA: HardenPolicy = {
+            HardenPolicy.Undeclared with
+                GatedKind = "ExternalWidget"
+                PlaceholderKind = "SafeLabel"
+                TransparentUnions = [ "BetaText", "Lit"; "AlphaText", "Raw" ]
+        }
+
+        let hB: HardenPolicy = {
+            HardenPolicy.Undeclared with
+                PlaceholderKind = "SafeLabel"
+                PlaceholderField = "text"
+                TextLiteralCase = "Lit"
+                TransparentUnions = [ "GammaText", "Inline"; "AlphaText", "Raw" ]
+        }
+
+        let hC: HardenPolicy = {
+            HardenPolicy.Undeclared with
+                TextLiteralField = "value"
+                ValueLiteralCase = "ValLit"
+                ValueLiteralField = "raw"
+                TransparentUnions = [ "DeltaText", "Plain" ]
+        }
+
+        let hConflictField: HardenPolicy = {
+            HardenPolicy.Undeclared with
+                GatedKind = "OtherWidget"
+        }
+
+        let hConflictUnion: HardenPolicy = {
+            HardenPolicy.Undeclared with
+                TransparentUnions = [ "AlphaText", "DifferentCase" ]
+        }
+
+        // Identity & idempotence
+        let normA = {
+            hA with
+                TransparentUnions = [ "AlphaText", "Raw"; "BetaText", "Lit" ]
+        }
+
+        equal
+            expect
+            "left identity with HardenPolicy.Undeclared"
+            (Ok normA)
+            (ProgramProjector.mergeHardenPolicy HardenPolicy.Undeclared hA)
+
+        equal
+            expect
+            "right identity with HardenPolicy.Undeclared"
+            (Ok normA)
+            (ProgramProjector.mergeHardenPolicy hA HardenPolicy.Undeclared)
+
+        equal expect "idempotence merge a a = Ok (norm a)" (Ok normA) (ProgramProjector.mergeHardenPolicy hA hA)
+
+        // Commutativity (compatible + conflicting string field + conflicting transparent union)
+        equal
+            expect
+            "commutativity on compatible policies: merge a b = merge b a"
+            (ProgramProjector.mergeHardenPolicy hA hB)
+            (ProgramProjector.mergeHardenPolicy hB hA)
+
+        equal
+            expect
+            "commutativity on conflicting string field"
+            (ProgramProjector.mergeHardenPolicy hA hConflictField)
+            (ProgramProjector.mergeHardenPolicy hConflictField hA)
+
+        equal
+            expect
+            "commutativity on conflicting TransparentUnions"
+            (ProgramProjector.mergeHardenPolicy hA hConflictUnion)
+            (ProgramProjector.mergeHardenPolicy hConflictUnion hA)
+
+        // Associativity across 3 partial policies
+        let leftAssoc =
+            ProgramProjector.mergeHardenPolicy hA hB
+            |> Result.bind (fun ab -> ProgramProjector.mergeHardenPolicy ab hC)
+
+        let rightAssoc =
+            ProgramProjector.mergeHardenPolicy hB hC
+            |> Result.bind (fun bc -> ProgramProjector.mergeHardenPolicy hA bc)
+
+        equal expect "associativity: merge (merge a b) c = merge a (merge b c)" leftAssoc rightAssoc
+
+        // 3. End-to-end order-independent HardenPolicy merging in ProgramProjector.projectWith
+        let withHarden (h: HardenPolicy) (doc: ContractDocument) : ContractDocument = {
+            doc with
+                Declaration = { doc.Declaration with Harden = h }
+        }
+
+        let docH1 =
+            withHarden
+                {
+                    HardenPolicy.Undeclared with
+                        GatedKind = "ExternalWidget"
+                        PlaceholderKind = "SafeLabel"
+                }
+                d1
+
+        let docH2 =
+            withHarden
+                {
+                    HardenPolicy.Undeclared with
+                        PlaceholderField = "text"
+                        TextLiteralCase = "Lit"
+                        TextLiteralField = "value"
+                }
+                d2
+
+        match ProgramProjector.project [ docH1; docH2 ], ProgramProjector.project [ docH2; docH1 ] with
+        | Ok v12, Ok v21 ->
+            equal
+                expect
+                "PlanIdl.Harden is identical regardless of document order"
+                v12.PlanIdl.Harden
+                v21.PlanIdl.Harden
+
+            equal expect "merged GatedKind retained from docH1" "ExternalWidget" v12.PlanIdl.Harden.GatedKind
+            equal expect "merged PlaceholderField retained from docH2" "text" v12.PlanIdl.Harden.PlaceholderField
+
+            equal
+                expect
+                "ContractIdentities identical regardless of order"
+                v12.ContractIdentities
+                v21.ContractIdentities
+        | other -> expect $"expected order-independent projection with merged HardenPolicy, got {other}" false
+
+        let docHConflict = withHarden hConflictField d2
+
+        match ProgramProjector.project [ docH1; docHConflict ] with
+        | Error(ProjectionFault.ConflictingTypeDeclaration "HardenPolicy.GatedKind") -> ()
+        | other -> expect $"expected ConflictingTypeDeclaration HardenPolicy.GatedKind (fwd), got {other}" false
+
+        match ProgramProjector.project [ docHConflict; docH1 ] with
+        | Error(ProjectionFault.ConflictingTypeDeclaration "HardenPolicy.GatedKind") -> ()
+        | other -> expect $"expected ConflictingTypeDeclaration HardenPolicy.GatedKind (rev), got {other}" false
 ]

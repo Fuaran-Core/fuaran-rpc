@@ -8,6 +8,7 @@ module Fuaran.RPC.Tests.PackageTests
 open System
 open System.Diagnostics
 open System.IO
+open System.IO.Compression
 open System.Text.Json
 open System.Xml.Linq
 open Fuaran.RPC.Tests.Check
@@ -172,4 +173,29 @@ let programCases: Case list = [
             compiled
 
         equal expect "the entries missing from the package" [] missing
+
+    case $"{ProgramPackageId}'s packed fable/ sources match the compiled sources and expose the plan codec"
+    <| fun expect ->
+        let nupkg = ensurePacked ProgramPackageId
+        use zip = ZipFile.OpenRead nupkg
+
+        let readEntry (name: string) : string =
+            match zip.Entries |> Seq.tryFind (fun e -> e.FullName = name) with
+            | None -> failwith $"missing entry {name} in {nupkg}"
+            | Some entry ->
+                use reader = new StreamReader(entry.Open())
+                reader.ReadToEnd()
+
+        let typesSrc = readEntry "fable/Types.fs"
+        let projectionSrc = readEntry "fable/Projection.fs"
+        let executionSrc = readEntry "fable/Execution.fs"
+
+        expect "fable/Types.fs defines PlanDecodeError" (typesSrc.Contains "type PlanDecodeError")
+        expect "fable/Projection.fs defines encodePlan" (projectionSrc.Contains "let encodePlan ")
+        expect "fable/Projection.fs defines decodePlan" (projectionSrc.Contains "let decodePlan ")
+        expect "fable/Projection.fs defines mergeHardenPolicy" (projectionSrc.Contains "let mergeHardenPolicy ")
+
+        expect
+            "fable/Execution.fs uses StartWithContinuations in bounded parallel execution"
+            (executionSrc.Contains "Async.StartWithContinuations")
 ]

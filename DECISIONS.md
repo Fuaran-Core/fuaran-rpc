@@ -2061,3 +2061,60 @@ co-signing, type-checking, and policy-accounting gaps on the open `0.4.0` draft 
 - Widening `PlanExecutionContext` with a required `SecondaryGate` field: rejected — keeping `PlanExecutionContext`
   unchanged and adding `PlanGate.evaluatePolicyWithSecondary` and `ProgramExecutor.executeWithSecondary` preserves
   source compatibility for callers constructing `PlanExecutionContext` with primary `PolicyDocument` evaluation alone.
+
+## D76 — `Fuaran.RPC.Program` makes `runBoundedParallel` and `RpcInvoker` fault- and cancellation-total, records committed `WritesHost` steps prior to compensation preparation, exposes `ProgramProjector.encodePlan`/`decodePlan`, and makes `CaseTag` disambiguation and `HardenPolicy` merging order-independent; D59 and D75 amended (2027-01-02, fuaran-core#1033)
+
+**Decided.** `Fuaran.RPC.Program` (`Types.fs`, `Projection.fs`, and `Execution.fs`) closes four execution and
+projection reliability gaps on the open `0.4.0` draft slot without breaking callers of D75:
+
+1. **Fault- and cancellation-total `runBoundedParallel` and guarded `RpcInvoker` (amending D59).**
+   - `ProgramExecutor`'s bounded parallel fan-out (`runBoundedParallel`) replaces `Async.StartImmediate` with
+     `Async.StartWithContinuations` (handling `ok`, `exn`, and `OperationCanceledException` paths uniformly under one
+     locked `settled` completion latch without recursion stack growth) plus `CancellationToken.Register` wakeup
+     disposed on every settlement path, so throwing or cancelled parallel branches never hang on `.NET` or Fable /
+     Node.
+   - `RpcInvoker.guardCall` wraps `RpcInvoker.ofHandlers` and all three `ProgramExecutor` invocation sites
+     (`executeSingleCall`, `ParallelReads`, and `runCompensations`), converting synchronous and asynchronous `RpcInvoker`
+     throws into typed `CallError.Rejected(Category.System, ...)` (`FaultedPlan` or failed `CompensationReceipt`,
+     preserving remaining reverse-order compensations), converting internal branch cancellations into
+     `CallError.Cancelled`, and propagating ambient `Async.CancellationToken` cancellations immediately via `ccont`.
+
+2. **Pre-compensation `ExecutedSteps` audit recording for committed `WritesHost` calls (amending D59 and D75).**
+   - In `executeSingleCall`, as soon as a `WritesHost` wire invocation settles `Ok replyOpt`, `inv.StepId` is appended
+     to `ExecutedSteps` alongside `HasCommittedMutation = true` and updated `WindowCounters` strictly before
+     `decodeValidatedReply` and `prepareCompensation` run, so any `ArgumentBindingFailed` or reply-decode fault after
+     a committed host mutation accurately reports the committed step in `FaultedPlan.ExecutedSteps` while earlier
+     committed `WritesHost` steps compensate in reverse order (and successful steps are recorded once without
+     duplication).
+
+3. **Public canonical `CheckedPlanIdl` plan encoder and total decoder (`ProgramProjector.encodePlan` / `decodePlan`, amending D59).**
+   - `Types.fs` adds `PlanDecodeError` (`InvalidJson`, `InvalidStructure`, `UnknownCallTag`, `UnknownArgument`).
+   - `ProgramProjector` exposes `encodePlanJson`, `encodePlan`, `decodePlanJson`, and `decodePlan` over
+     `ContractVocabulary`, serialising and decoding `RpcPlan` in the exact `CheckedPlanIdl` schema (`RpcPlan`,
+     `RpcPlanStep`, `RpcInvocationNode`, `RpcCall`, `RpcOutputBinding`, `RpcHoleOrLiteral`) validated by
+     `Fuaran.Core.Idl.Decode.valueStrictDetailed`, while leaving internal `PlanSchema.encodePlan` unchanged so
+     `PlanGate.planDigest` bytes stay invariant. Workflows paused with `PlanOutcome.NeedsApproval` can persist the
+     canonical plan JSON and reconstruct the identical `RpcPlan` and `PlanDigest` in another process.
+
+4. **Iterative `CaseTag` disambiguation and commutative, associative `HardenPolicy` merging (amending D59).**
+   - `ProgramProjector.projectWith` assigns `RpcCall` `CaseTag`s iteratively to a fixed point over ordinally sorted
+     descriptors (preserving `<Contract>_<MethodId>` for non-colliding methods, length-prefixed disambiguation on round
+     1, and deterministic ordinal suffixes on subsequent collision rounds) so chained collisions never produce
+     duplicate union tags.
+   - `ProgramProjector.mergeHardenPolicy` merges `Fuaran.Core.Idl.HardenPolicy` declarations commutatively,
+     associatively, and idempotently (empty `""` string fields as identity, distinct non-empty string fields or
+     conflicting `(union, case)` `TransparentUnions` entries refused deterministically via
+     `ProjectionFault.ConflictingTypeDeclaration`, and compatible `TransparentUnions` unioned in ordinal order).
+     `projectWith` orders input documents by `ContractDocument.Identity`, folds `mergeHardenPolicy` across all
+     documents instead of taking `documents.Head.Declaration.Harden`, and sorts merged `Defaults` ordinally so
+     projection is invariant to input document order.
+
+**Considered.**
+- Reusing internal `PlanSchema.encodePlan` (`{"method", "arguments"}`) as `ProgramProjector.encodePlan` instead of the
+  `CheckedPlanIdl` (`{"stepId", "call": {"$type": "<CaseTag>", ...}}`) schema: rejected — `CheckedPlanIdl` is the
+  public constrained-decoding grammar `ContractVocabulary` already emits, so encoding and decoding against
+  `CheckedPlanIdl` directly serves both constrained LLM decoding and cross-process `NeedsApproval` persistence while
+  keeping `PlanGate.planDigest` byte-identical.
+- Widening `ProjectionFault` with a new `ConflictingHardenPolicy` union case: rejected — `HardenPolicy` fields name
+  IDL kind/union declarations, and reporting conflicts through existing `ProjectionFault.ConflictingTypeDeclaration`
+  preserves strict additive compatibility for exhaustive matches on `ProjectionFault`.

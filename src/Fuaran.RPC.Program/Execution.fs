@@ -14,9 +14,144 @@ open Fuaran.RPC
 [<CompilationRepresentation(CompilationRepresentationFlags.ModuleSuffix)>]
 module RpcInvoker =
 
+    let internal toOce (ex: exn) : OperationCanceledException =
+        match ex with
+        | :? OperationCanceledException as oce -> oce
+        | _ -> OperationCanceledException()
+
+    let internal cancelAsync (oce: OperationCanceledException) : Async<'T> =
+        Async.FromContinuations(fun (_, _, ccont) -> ccont oce)
+
+    /// Guard a single invocation producer against synchronous throws, async exceptions, internal cancellations, and
+    /// outer `ct` cancellation on both `.NET` and Fable / Node: outer `ct` cancellation propagates via `ccont`,
+    /// internal cancellation settles as `Error CallError.Cancelled`, and any other exception settles as
+    /// `Error(CallError.Rejected(Category.System, ...))`.
+    let internal guardCall
+        (ct: Threading.CancellationToken)
+        (methodName: string)
+        (act: unit -> Async<Result<'T, CallError>>)
+        : Async<Result<'T, CallError>> =
+        if ct.IsCancellationRequested then
+            cancelAsync (OperationCanceledException())
+        else
+            let callAsync =
+                try
+                    Ok(act ())
+                with
+                | :? OperationCanceledException as oce ->
+                    if ct.IsCancellationRequested then
+                        Error(Choice1Of2 oce)
+                    else
+                        Error(Choice2Of2 CallError.Cancelled)
+                | ex ->
+                    if ct.IsCancellationRequested then
+                        Error(Choice1Of2(toOce ex))
+                    else
+                        Error(
+                            Choice2Of2(
+                                CallError.Rejected(
+                                    Category.System,
+                                    $"invoker failed for method '{methodName}': {ex.Message}"
+                                )
+                            )
+                        )
+
+            match callAsync with
+            | Error(Choice1Of2 oce) -> cancelAsync oce
+            | Error(Choice2Of2 err) -> async.Return(Error err)
+            | Ok work ->
+                Async.FromContinuations(fun (resume, _, ccont) ->
+                    if ct.IsCancellationRequested then
+                        ccont (OperationCanceledException())
+                    else
+                        let sync = obj ()
+                        let mutable settled = false
+                        let mutable registration: IDisposable option = None
+
+                        let disposeReg (reg: IDisposable option) =
+                            match reg with
+                            | Some r -> r.Dispose()
+                            | None -> ()
+
+                        let tryClaim () =
+                            lock sync (fun () ->
+                                if settled then
+                                    ValueNone
+                                else
+                                    settled <- true
+                                    let reg = registration
+                                    registration <- None
+                                    ValueSome reg)
+
+                        let finishCancel (oce: OperationCanceledException) =
+                            match tryClaim () with
+                            | ValueNone -> ()
+                            | ValueSome reg ->
+                                disposeReg reg
+                                ccont oce
+
+                        let finishOk (res: Result<'T, CallError>) =
+                            match tryClaim () with
+                            | ValueNone -> ()
+                            | ValueSome reg ->
+                                disposeReg reg
+
+                                if ct.IsCancellationRequested then
+                                    ccont (OperationCanceledException())
+                                else
+                                    resume res
+
+                        Async.StartWithContinuations(
+                            work,
+                            finishOk,
+                            (fun ex ->
+                                if ct.IsCancellationRequested then
+                                    finishCancel (toOce ex)
+                                else
+                                    match ex with
+                                    | :? OperationCanceledException -> finishOk (Error CallError.Cancelled)
+                                    | _ ->
+                                        finishOk (
+                                            Error(
+                                                CallError.Rejected(
+                                                    Category.System,
+                                                    $"invoker failed for method '{methodName}': {ex.Message}"
+                                                )
+                                            )
+                                        )),
+                            (fun oce ->
+                                if ct.IsCancellationRequested then
+                                    finishCancel oce
+                                else
+                                    finishOk (Error CallError.Cancelled)),
+                            ct
+                        )
+
+                        let stillPending = lock sync (fun () -> not settled)
+
+                        if stillPending then
+                            let onCancel () =
+                                finishCancel (OperationCanceledException())
+
+                            let reg = ct.Register(Action onCancel) :> IDisposable
+
+                            let disposeNow =
+                                lock sync (fun () ->
+                                    if settled then
+                                        true
+                                    else
+                                        registration <- Some reg
+                                        false)
+
+                            if disposeNow then
+                                reg.Dispose()
+                            elif ct.IsCancellationRequested then
+                                onCancel ())
+
     /// Build a schema-enforcing `RpcInvoker` from in-process `JVal` method handlers keyed by `<Contract>.<method>`.
     let ofHandlers (handlers: Map<string, JVal -> Async<Result<JVal option, CallError>>>) : RpcInvoker =
         fun descriptor canonicalRequest -> async {
+            let! ct = Async.CancellationToken
             let methodName = MethodDescriptor.name descriptor
 
             match Canonical.read canonicalRequest with
@@ -35,7 +170,7 @@ module RpcInvoker =
                                 )
                             )
                     | Some handler ->
-                        let! outcome = handler reqJson
+                        let! outcome = guardCall ct methodName (fun () -> handler reqJson)
 
                         match outcome, descriptor.Method.Result with
                         | Error callErr, _ -> return Error callErr
@@ -120,68 +255,177 @@ module ProgramExecutor =
         | DynamicApprovalPause of gatedSteps: string list * stateAtPause: ExecutionState
         | DynamicPreMutationRefusal of refusal: PlanRefusal
 
-    /// Host-neutral (.NET + Fable / Node) bounded concurrent async fan-out without recursion stack growth.
-    let private runBoundedParallel (maxConcurrency: int) (works: Async<'T> list) : Async<'T list> =
-        match works with
-        | [] -> async.Return []
-        | _ ->
-            let limit = max 1 maxConcurrency
-            let items = Array.ofList works
-            let total = items.Length
+    type private ParallelClaim =
+        | Run of index: int
+        | Stop
+        | Cancel
 
-            Async.FromContinuations(fun (resume, _, _) ->
-                let sync = obj ()
-                let answers: 'T option array = Array.create total None
-                let nextIndex = ref 0
-                let active = ref 0
-                let remaining = ref total
-                let pumping = ref false
+    /// Host-neutral (.NET + Fable / Node) fault- and cancellation-total bounded concurrent async fan-out without
+    /// recursion stack growth.
+    let private runBoundedParallel (maxConcurrency: int) (works: Async<'T> list) : Async<'T list> = async {
+        let! ct = Async.CancellationToken
 
-                let rec pump () =
-                    let mutable keepGoing = true
+        if ct.IsCancellationRequested then
+            return! RpcInvoker.cancelAsync (OperationCanceledException())
+        else
+            match works with
+            | [] -> return []
+            | _ ->
+                let limit = max 1 maxConcurrency
+                let items = Array.ofList works
+                let total = items.Length
 
-                    while keepGoing do
-                        let claimed =
-                            lock sync (fun () ->
-                                if active.Value < limit && nextIndex.Value < total then
-                                    let idx = nextIndex.Value
-                                    nextIndex.Value <- idx + 1
-                                    active.Value <- active.Value + 1
-                                    Some idx
-                                else
-                                    pumping.Value <- false
-                                    None)
+                return!
+                    Async.FromContinuations(fun (resume, econt, ccont) ->
+                        if ct.IsCancellationRequested then
+                            ccont (OperationCanceledException())
+                        else
+                            let sync = obj ()
+                            let answers: 'T option array = Array.create total None
+                            let mutable nextIndex = 0
+                            let mutable active = 0
+                            let mutable remaining = total
+                            let mutable pumping = false
+                            let mutable settled = false
+                            let mutable registration: IDisposable option = None
 
-                        match claimed with
-                        | None -> keepGoing <- false
-                        | Some idx ->
-                            Async.StartImmediate(
-                                async {
-                                    let! ans = items.[idx]
+                            let disposeRegistration (reg: IDisposable option) =
+                                match reg with
+                                | Some r -> r.Dispose()
+                                | None -> ()
 
-                                    let postAction =
+                            let cancelOuter (oce: OperationCanceledException) =
+                                let claimedReg =
+                                    lock sync (fun () ->
+                                        if settled then
+                                            ValueNone
+                                        else
+                                            settled <- true
+                                            let reg = registration
+                                            registration <- None
+                                            ValueSome reg)
+
+                                match claimedReg with
+                                | ValueNone -> ()
+                                | ValueSome reg ->
+                                    disposeRegistration reg
+                                    ccont oce
+
+                            let failOuter (ex: exn) =
+                                let claimedReg =
+                                    lock sync (fun () ->
+                                        if settled then
+                                            ValueNone
+                                        else
+                                            settled <- true
+                                            let reg = registration
+                                            registration <- None
+                                            ValueSome reg)
+
+                                match claimedReg with
+                                | ValueNone -> ()
+                                | ValueSome reg ->
+                                    disposeRegistration reg
+
+                                    if ct.IsCancellationRequested then
+                                        ccont (RpcInvoker.toOce ex)
+                                    else
+                                        econt ex
+
+                            let rec pump () =
+                                let mutable keepGoing = true
+
+                                while keepGoing do
+                                    let claim =
                                         lock sync (fun () ->
-                                            answers.[idx] <- Some ans
-                                            active.Value <- active.Value - 1
-                                            remaining.Value <- remaining.Value - 1
-
-                                            if remaining.Value = 0 then
-                                                1
-                                            elif not pumping.Value then
-                                                pumping.Value <- true
-                                                2
+                                            if settled then
+                                                pumping <- false
+                                                ParallelClaim.Stop
+                                            elif ct.IsCancellationRequested then
+                                                pumping <- false
+                                                ParallelClaim.Cancel
+                                            elif active < limit && nextIndex < total then
+                                                let idx = nextIndex
+                                                nextIndex <- idx + 1
+                                                active <- active + 1
+                                                ParallelClaim.Run idx
                                             else
-                                                0)
+                                                pumping <- false
+                                                ParallelClaim.Stop)
 
-                                    if postAction = 1 then
-                                        resume (answers |> Array.choose id |> List.ofArray)
-                                    elif postAction = 2 then
-                                        pump ()
-                                }
-                            )
+                                    match claim with
+                                    | ParallelClaim.Stop -> keepGoing <- false
+                                    | ParallelClaim.Cancel ->
+                                        keepGoing <- false
+                                        cancelOuter (OperationCanceledException())
+                                    | ParallelClaim.Run idx ->
+                                        Async.StartWithContinuations(
+                                            items.[idx],
+                                            (fun ans ->
+                                                let mutable regToDispose: IDisposable option = None
 
-                lock sync (fun () -> pumping.Value <- true)
-                pump ())
+                                                let postAction =
+                                                    lock sync (fun () ->
+                                                        if settled then
+                                                            0
+                                                        elif ct.IsCancellationRequested then
+                                                            settled <- true
+                                                            regToDispose <- registration
+                                                            registration <- None
+                                                            3
+                                                        else
+                                                            answers.[idx] <- Some ans
+                                                            active <- active - 1
+                                                            remaining <- remaining - 1
+
+                                                            if remaining = 0 then
+                                                                settled <- true
+                                                                regToDispose <- registration
+                                                                registration <- None
+                                                                1
+                                                            elif not pumping && nextIndex < total then
+                                                                pumping <- true
+                                                                2
+                                                            else
+                                                                0)
+
+                                                if postAction = 1 then
+                                                    disposeRegistration regToDispose
+                                                    resume (answers |> Array.choose id |> List.ofArray)
+                                                elif postAction = 2 then
+                                                    pump ()
+                                                elif postAction = 3 then
+                                                    disposeRegistration regToDispose
+                                                    ccont (OperationCanceledException())),
+                                            failOuter,
+                                            cancelOuter,
+                                            ct
+                                        )
+
+                            lock sync (fun () -> pumping <- true)
+                            pump ()
+
+                            let stillPending = lock sync (fun () -> not settled)
+
+                            if stillPending then
+                                let onCancel () =
+                                    cancelOuter (OperationCanceledException())
+
+                                let reg = ct.Register(Action onCancel) :> IDisposable
+
+                                let disposeNow =
+                                    lock sync (fun () ->
+                                        if settled then
+                                            true
+                                        else
+                                            registration <- Some reg
+                                            false)
+
+                                if disposeNow then
+                                    reg.Dispose()
+                                elif ct.IsCancellationRequested then
+                                    onCancel ())
+    }
 
     let private resolveRequiredExpr
         (planIdl: Idl)
@@ -640,7 +884,9 @@ module ProgramExecutor =
                 match remaining with
                 | [] -> return List.rev acc
                 | comp :: rest ->
-                    let! reply = invoker comp.Target.Descriptor comp.CanonicalArguments
+                    let! reply =
+                        RpcInvoker.guardCall Threading.CancellationToken.None comp.Target.Name (fun () ->
+                            invoker comp.Target.Descriptor comp.CanonicalArguments)
 
                     let outcome =
                         match reply with
@@ -811,7 +1057,11 @@ module ProgramExecutor =
                                             ConsumedGrantNonce = nextConsumedNonce
                                     }
 
-                                    let! rawReply = invoker entry.Descriptor canonicalReq
+                                    let! ct = Async.CancellationToken
+
+                                    let! rawReply =
+                                        RpcInvoker.guardCall ct entry.Name (fun () ->
+                                            invoker entry.Descriptor canonicalReq)
 
                                     match rawReply with
                                     | Error callErr ->
@@ -825,6 +1075,19 @@ module ProgramExecutor =
                                                 )
                                             )
                                     | Ok replyOpt ->
+                                        let isWrite = entry.HostEffect = HostEffect.WritesHost
+
+                                        let stateOnWireCommit =
+                                            if isWrite then
+                                                {
+                                                    stateWithGrant with
+                                                        WindowCounters = nextCounters
+                                                        HasCommittedMutation = true
+                                                        ExecutedSteps = stateWithGrant.ExecutedSteps @ [ inv.StepId ]
+                                                }
+                                            else
+                                                stateWithGrant
+
                                         match decodeValidatedReply entry replyOpt with
                                         | Error decodeErr ->
                                             return
@@ -833,23 +1096,27 @@ module ProgramExecutor =
                                                         inv.StepId,
                                                         entry.Name,
                                                         StepFailure.RpcFailed decodeErr,
-                                                        stateWithGrant
+                                                        stateOnWireCommit
                                                     )
                                                 )
                                         | Ok decodedOpt ->
-                                            let stateAfterWire = {
-                                                stateWithGrant with
-                                                    WindowCounters = nextCounters
-                                                    HasCommittedMutation =
-                                                        stateWithGrant.HasCommittedMutation
-                                                        || entry.HostEffect = HostEffect.WritesHost
-                                            }
+                                            let stateAfterWire =
+                                                if isWrite then
+                                                    stateOnWireCommit
+                                                else
+                                                    {
+                                                        stateWithGrant with
+                                                            WindowCounters = nextCounters
+                                                            ExecutedSteps =
+                                                                stateWithGrant.ExecutedSteps @ [ inv.StepId ]
+                                                    }
 
                                             match
                                                 prepareCompensation vocabulary entry inv.StepId concreteArgs decodedOpt
                                             with
                                             | Error compBindErr ->
-                                                // The forward mutation already ran; still refuse cleanly without corrupting the journal
+                                                // The forward mutation already ran; stateAfterWire already records
+                                                // inv.StepId in ExecutedSteps while earlier WritesHost steps compensate.
                                                 return
                                                     Error(
                                                         MidRunFault(
@@ -868,8 +1135,7 @@ module ProgramExecutor =
 
                                                 let nextCompensations =
                                                     match preparedCompOpt with
-                                                    | Some comp when entry.HostEffect = HostEffect.WritesHost ->
-                                                        comp :: stateAfterWire.Compensations
+                                                    | Some comp when isWrite -> comp :: stateAfterWire.Compensations
                                                     | _ -> stateAfterWire.Compensations
 
                                                 return
@@ -878,8 +1144,6 @@ module ProgramExecutor =
                                                             Bindings = nextBindings
                                                             StepTaints =
                                                                 Map.add inv.StepId stepTaint stateAfterWire.StepTaints
-                                                            ExecutedSteps =
-                                                                stateAfterWire.ExecutedSteps @ [ inv.StepId ]
                                                             Compensations = nextCompensations
                                                     }
                         }
@@ -890,9 +1154,12 @@ module ProgramExecutor =
                         (steps: PlanStep list)
                         : Async<Result<ExecutionState, StepAbort>> =
                         async {
-                            match steps with
-                            | [] -> return Ok state
-                            | step :: rest ->
+                            let! ct = Async.CancellationToken
+
+                            match ct.IsCancellationRequested, steps with
+                            | true, _ -> return! RpcInvoker.cancelAsync (OperationCanceledException())
+                            | false, [] -> return Ok state
+                            | false, step :: rest ->
                                 match step with
                                 | PlanStep.Call inv ->
                                     let! stepRes = executeSingleCall enclosingTaint state inv
@@ -985,7 +1252,12 @@ module ProgramExecutor =
                                         let tasks =
                                             readyCalls
                                             |> List.map (fun (inv, entry, stepTaint, canonicalReq, itemCounters) -> async {
-                                                let! raw = invoker entry.Descriptor canonicalReq
+                                                let! branchCt = Async.CancellationToken
+
+                                                let! raw =
+                                                    RpcInvoker.guardCall branchCt entry.Name (fun () ->
+                                                        invoker entry.Descriptor canonicalReq)
+
                                                 return inv, entry, stepTaint, itemCounters, raw
                                             })
 

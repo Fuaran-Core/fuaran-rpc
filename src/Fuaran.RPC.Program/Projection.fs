@@ -1371,6 +1371,106 @@ module ProgramProjector =
                 | Some _ -> Error(ProjectionFault.ConflictingTypeDeclaration name))
         |> Result.map (fun m -> m |> Map.toList |> List.map snd)
 
+    /// Merge two `Fuaran.Core.Idl.HardenPolicy` declarations commutatively and associatively: undeclared (`""`)
+    /// string fields act as the identity element, identical non-empty declarations collapse idempotently, conflicting
+    /// non-empty declarations refuse with the field name, and `TransparentUnions` combines as an ordinal-sorted union
+    /// refusing conflicting transparent cases for the same union name.
+    let mergeHardenPolicy (a: HardenPolicy) (b: HardenPolicy) : Result<HardenPolicy, string> =
+        let mergeField (fieldName: string) (x: string) (y: string) : Result<string, string> =
+            if String.IsNullOrEmpty x then Ok y
+            elif String.IsNullOrEmpty y then Ok x
+            elif String.Equals(x, y, StringComparison.Ordinal) then Ok x
+            else Error $"HardenPolicy.{fieldName}"
+
+        let mergeTransparentUnions
+            (xs: (string * string) list)
+            (ys: (string * string) list)
+            : Result<(string * string) list, string> =
+            let combined =
+                (xs @ ys)
+                |> List.sortWith (fun (u1, c1) (u2, c2) ->
+                    let cu = String.CompareOrdinal(u1, u2)
+                    if cu <> 0 then cu else String.CompareOrdinal(c1, c2))
+
+            let rec loop (seen: Map<string, string>) (acc: (string * string) list) (rest: (string * string) list) =
+                match rest with
+                | [] -> Ok(List.rev acc)
+                | (u, c) :: tail ->
+                    match seen |> Map.tryFind u with
+                    | None -> loop (Map.add u c seen) ((u, c) :: acc) tail
+                    | Some prev when String.Equals(prev, c, StringComparison.Ordinal) -> loop seen acc tail
+                    | Some _ -> Error $"HardenPolicy.TransparentUnions:{u}"
+
+            loop Map.empty [] combined
+
+        mergeField "GatedKind" a.GatedKind b.GatedKind
+        |> Result.bind (fun gatedKind ->
+            mergeField "PlaceholderKind" a.PlaceholderKind b.PlaceholderKind
+            |> Result.bind (fun placeholderKind ->
+                mergeField "PlaceholderField" a.PlaceholderField b.PlaceholderField
+                |> Result.bind (fun placeholderField ->
+                    mergeField "TextLiteralCase" a.TextLiteralCase b.TextLiteralCase
+                    |> Result.bind (fun textLiteralCase ->
+                        mergeField "TextLiteralField" a.TextLiteralField b.TextLiteralField
+                        |> Result.bind (fun textLiteralField ->
+                            mergeField "ValueLiteralCase" a.ValueLiteralCase b.ValueLiteralCase
+                            |> Result.bind (fun valueLiteralCase ->
+                                mergeField "ValueLiteralField" a.ValueLiteralField b.ValueLiteralField
+                                |> Result.bind (fun valueLiteralField ->
+                                    mergeTransparentUnions a.TransparentUnions b.TransparentUnions
+                                    |> Result.map (fun transparentUnions -> {
+                                        GatedKind = gatedKind
+                                        PlaceholderKind = placeholderKind
+                                        PlaceholderField = placeholderField
+                                        TextLiteralCase = textLiteralCase
+                                        TextLiteralField = textLiteralField
+                                        ValueLiteralCase = valueLiteralCase
+                                        ValueLiteralField = valueLiteralField
+                                        TransparentUnions = transparentUnions
+                                    }))))))))
+
+    /// Assign unique identifier-safe `CaseTag` values across `descriptors` (sorted ordinally by `(Contract,
+    /// Method.Id)`), iterating until every emitted tag in the `RpcCall` union is strictly distinct.
+    let private assignUniqueCaseTags (descriptors: MethodDescriptor list) : Map<string, string> =
+        let mutable tags =
+            descriptors
+            |> List.map (fun d -> MethodDescriptor.name d, d, d.Contract + "_" + d.Method.Id)
+
+        let mutable round = 0
+        let mutable hasDuplicates = true
+
+        while hasDuplicates do
+            let colliding =
+                tags
+                |> List.countBy (fun (_, _, tag) -> tag)
+                |> List.filter (fun (_, count) -> count > 1)
+                |> List.map fst
+                |> Set.ofList
+
+            if Set.isEmpty colliding then
+                hasDuplicates <- false
+            else
+                round <- round + 1
+
+                let _, nextTags =
+                    ((Map.empty<string, int>, []), tags)
+                    ||> List.fold (fun (groupCounts, acc) (fullName, d, tag) ->
+                        if Set.contains tag colliding then
+                            let nextTag, nextCounts =
+                                if round = 1 then
+                                    "M" + string d.Contract.Length + "_" + d.Contract + "_" + d.Method.Id, groupCounts
+                                else
+                                    let rank = (groupCounts |> Map.tryFind tag |> Option.defaultValue 0) + 1
+                                    tag + "_" + string rank, Map.add tag rank groupCounts
+
+                            nextCounts, (fullName, d, nextTag) :: acc
+                        else
+                            groupCounts, (fullName, d, tag) :: acc)
+
+                tags <- List.rev nextTags
+
+        tags |> List.map (fun (fullName, _, tag) -> fullName, tag) |> Map.ofList
+
     /// Project a list of `Fuaran.RPC` contract documents under `config` into a closed `ContractVocabulary`.
     let projectWith
         (config: ProjectionConfig)
@@ -1379,35 +1479,55 @@ module ProgramProjector =
         if documents.IsEmpty then
             Error ProjectionFault.NoContracts
         else
+            let orderedDocuments =
+                documents
+                |> List.sortWith (fun a b -> String.CompareOrdinal(a.Identity, b.Identity))
+
             let seenContracts = System.Collections.Generic.HashSet<string>()
 
             let duplicateContract =
-                documents
+                orderedDocuments
                 |> List.collect (fun doc -> doc.Declaration.Contracts |> List.map _.Name)
                 |> List.tryFind (fun name -> not (seenContracts.Add name))
 
             match duplicateContract with
             | Some dup -> Error(ProjectionFault.DuplicateContract dup)
             | None ->
-                let baseHarden = documents.Head.Declaration.Harden
-                let allEnums = documents |> List.collect (fun d -> d.Declaration.Enums)
-                let allUnions = documents |> List.collect (fun d -> d.Declaration.Unions)
-                let allRecords = documents |> List.collect (fun d -> d.Declaration.Records)
+                let mergedHardenResult =
+                    (Ok HardenPolicy.Undeclared, orderedDocuments)
+                    ||> List.fold (fun acc doc ->
+                        acc |> Result.bind (fun cur -> mergeHardenPolicy cur doc.Declaration.Harden))
+                    |> Result.mapError ProjectionFault.ConflictingTypeDeclaration
+
+                let allEnums = orderedDocuments |> List.collect (fun d -> d.Declaration.Enums)
+                let allUnions = orderedDocuments |> List.collect (fun d -> d.Declaration.Unions)
+                let allRecords = orderedDocuments |> List.collect (fun d -> d.Declaration.Records)
 
                 let allDefaults =
-                    documents |> List.collect (fun d -> d.Declaration.Defaults) |> List.distinct
+                    orderedDocuments
+                    |> List.collect (fun d -> d.Declaration.Defaults)
+                    |> List.distinct
+                    |> List.sortWith (fun a b ->
+                        let ck = String.CompareOrdinal(a.Kind, b.Kind)
+
+                        if ck <> 0 then
+                            ck
+                        else
+                            String.CompareOrdinal(a.Field, b.Field))
 
                 match
+                    mergedHardenResult,
                     mergeDecls<IdlEnum> _.Name allEnums,
                     mergeDecls<IdlUnion> _.Name allUnions,
                     mergeDecls<IdlRecord> _.Name allRecords
                 with
-                | Error e, _, _
-                | _, Error e, _
-                | _, _, Error e -> Error e
-                | Ok mergedEnums, Ok mergedUnions, Ok mergedRecords ->
+                | Error e, _, _, _
+                | _, Error e, _, _
+                | _, _, Error e, _
+                | _, _, _, Error e -> Error e
+                | Ok baseHarden, Ok mergedEnums, Ok mergedUnions, Ok mergedRecords ->
                     let allDescriptors =
-                        documents
+                        orderedDocuments
                         |> List.collect ContractDocument.methods
                         |> List.sortWith (fun a b ->
                             let c = String.CompareOrdinal(a.Contract, b.Contract)
@@ -1435,19 +1555,11 @@ module ProgramProjector =
                         match unknownAnnotated with
                         | Some unknown -> Error(ProjectionFault.UnknownAnnotatedMethod unknown)
                         | None ->
-                            // Assign unique identifier-safe CaseTags
-                            let rawTagCounts =
-                                callableDescriptors
-                                |> List.countBy (fun d -> d.Contract + "_" + d.Method.Id)
-                                |> Map.ofList
+                            // Assign unique identifier-safe CaseTags iteratively until zero collisions remain
+                            let caseTagsByMethod = assignUniqueCaseTags callableDescriptors
 
                             let caseTagOf (d: MethodDescriptor) : string =
-                                let raw = d.Contract + "_" + d.Method.Id
-
-                                if (rawTagCounts |> Map.tryFind raw |> Option.defaultValue 0) > 1 then
-                                    "M" + string d.Contract.Length + "_" + raw
-                                else
-                                    raw
+                                caseTagsByMethod.[MethodDescriptor.name d]
 
                             let mergedTypeIdl: Idl = {
                                 Kinds = []
@@ -1791,6 +1903,265 @@ module ProgramProjector =
     /// Project a list of `Fuaran.RPC` contract documents under default options (`AnswerTrust.FirstParty`).
     let project (documents: ContractDocument list) : Result<ContractVocabulary, ProjectionFault> =
         projectWith ProjectionConfig.defaults documents
+
+    /// Encode an `RpcPlan` as a `CheckedPlanIdl`-conforming canonical `JVal` using `vocabulary`'s `RpcCall` case tags.
+    let encodePlanJson (vocabulary: ContractVocabulary) (plan: RpcPlan) : Result<JVal, string> =
+        let encodeInvocation (inv: RpcInvocation) : Result<JVal, string> =
+            match vocabulary.Methods |> Map.tryFind inv.Method with
+            | None -> Error $"unknown method '{inv.Method}' in vocabulary on step '{inv.StepId}'"
+            | Some entry ->
+                let declaredArgs =
+                    entry.Descriptor.Method.Arguments |> List.map _.Name |> Set.ofList
+
+                let sortedArgs =
+                    inv.Arguments
+                    |> Map.toList
+                    |> List.sortWith (fun (a, _) (b, _) -> String.CompareOrdinal(a, b))
+
+                let encodedArgsResult =
+                    (Ok [], sortedArgs)
+                    ||> List.fold (fun acc (argName, expr) ->
+                        match acc with
+                        | Error e -> Error e
+                        | Ok fields ->
+                            if argName = "$type" then
+                                Error $"invalid argument name '$type' on step '{inv.StepId}'"
+                            elif not (Set.contains argName declaredArgs) then
+                                Error
+                                    $"undeclared argument '{argName}' for method '{entry.Name}' on step '{inv.StepId}'"
+                            else
+                                Ok((argName, PlanSchema.encodeValueExpr expr) :: fields))
+
+                encodedArgsResult
+                |> Result.map (fun revFields ->
+                    let callObj = Canonical.typed entry.CaseTag (List.rev revFields)
+                    JObj [ "call", callObj; "stepId", JStr inv.StepId ])
+
+        let encodeList (f: 'A -> Result<JVal, string>) (xs: 'A list) : Result<JVal list, string> =
+            (Ok [], xs)
+            ||> List.fold (fun acc x ->
+                match acc with
+                | Error e -> Error e
+                | Ok ys -> f x |> Result.map (fun y -> y :: ys))
+            |> Result.map List.rev
+
+        let rec encodeStep (step: PlanStep) : Result<JVal, string> =
+            match step with
+            | PlanStep.Call inv ->
+                encodeInvocation inv
+                |> Result.map (fun node -> Canonical.typed "Call" [ "invocation", node ])
+            | PlanStep.ParallelReads invs ->
+                encodeList encodeInvocation invs
+                |> Result.map (fun nodes -> Canonical.typed "ParallelReads" [ "invocations", JArr nodes ])
+            | PlanStep.Choose(cond, whenTrue, whenFalse) ->
+                encodeList encodeStep whenTrue
+                |> Result.bind (fun tNodes ->
+                    encodeList encodeStep whenFalse
+                    |> Result.map (fun fNodes ->
+                        Canonical.typed "Choose" [
+                            "condition", PlanSchema.encodeValueExpr cond
+                            "whenFalse", JArr fNodes
+                            "whenTrue", JArr tNodes
+                        ]))
+
+        encodeList encodeStep plan.Steps
+        |> Result.map (fun stepNodes ->
+            let outputNodes =
+                plan.Outputs
+                |> List.map (fun (name, expr) -> JObj [ "name", JStr name; "value", PlanSchema.encodeValueExpr expr ])
+
+            JObj [ "outputs", JArr outputNodes; "steps", JArr stepNodes ])
+
+    /// Encode an `RpcPlan` as canonical `CheckedPlanIdl` JSON text for storage, transport, or cross-process
+    /// `NeedsApproval` resumption.
+    let encodePlan (vocabulary: ContractVocabulary) (plan: RpcPlan) : Result<string, string> =
+        encodePlanJson vocabulary plan
+        |> Result.bind (Canonical.tryWrite Rendering.CrossHost)
+
+    /// Totally decode a `CheckedPlanIdl` `JVal` back into an `RpcPlan` using `vocabulary`'s closed `RpcCall` tag map.
+    let decodePlanJson (vocabulary: ContractVocabulary) (value: JVal) : Result<RpcPlan, PlanDecodeError> =
+        let byCaseTag =
+            vocabulary.Methods
+            |> Map.toList
+            |> List.map (fun (_, entry) -> entry.CaseTag, entry)
+            |> Map.ofList
+
+        let readObjectMap (path: string) (jval: JVal) : Result<Map<string, JVal>, PlanDecodeError> =
+            match jval with
+            | JObj fields ->
+                (Ok Map.empty, fields)
+                ||> List.fold (fun acc (k, v) ->
+                    match acc with
+                    | Error e -> Error e
+                    | Ok m ->
+                        if m.ContainsKey k then
+                            Error(PlanDecodeError.InvalidStructure(path, $"duplicate field '{k}'"))
+                        else
+                            Ok(Map.add k v m))
+            | other -> Error(PlanDecodeError.InvalidStructure(path, $"expected JSON object, got {JVal.kindName other}"))
+
+        let readExactObject
+            (path: string)
+            (requiredKeys: string list)
+            (jval: JVal)
+            : Result<Map<string, JVal>, PlanDecodeError> =
+            readObjectMap path jval
+            |> Result.bind (fun m ->
+                let expectedSet = Set.ofList requiredKeys
+
+                let unexpected =
+                    m
+                    |> Map.toList
+                    |> List.map fst
+                    |> List.tryFind (fun k -> not (Set.contains k expectedSet))
+
+                match unexpected with
+                | Some extra -> Error(PlanDecodeError.InvalidStructure(path, $"unexpected field '{extra}'"))
+                | None ->
+                    match requiredKeys |> List.tryFind (fun k -> not (m.ContainsKey k)) with
+                    | Some missing ->
+                        Error(PlanDecodeError.InvalidStructure(path, $"missing required field '{missing}'"))
+                    | None -> Ok m)
+
+        let readString (path: string) (jval: JVal) : Result<string, PlanDecodeError> =
+            match jval with
+            | JStr s -> Ok s
+            | other -> Error(PlanDecodeError.InvalidStructure(path, $"expected string, got {JVal.kindName other}"))
+
+        let readArrayWith
+            (path: string)
+            (decodeItem: string -> JVal -> Result<'A, PlanDecodeError>)
+            (jval: JVal)
+            : Result<'A list, PlanDecodeError> =
+            match jval with
+            | JArr items ->
+                let rec loop (idx: int) (acc: 'A list) (rest: JVal list) =
+                    match rest with
+                    | [] -> Ok(List.rev acc)
+                    | item :: tail ->
+                        match decodeItem $"{path}[{idx}]" item with
+                        | Error e -> Error e
+                        | Ok decoded -> loop (idx + 1) (decoded :: acc) tail
+
+                loop 0 [] items
+            | other -> Error(PlanDecodeError.InvalidStructure(path, $"expected array, got {JVal.kindName other}"))
+
+        let decodeValueExpr (path: string) (jval: JVal) : Result<ValueExpr, PlanDecodeError> =
+            readObjectMap path jval
+            |> Result.bind (fun m ->
+                match m |> Map.tryFind "$type" with
+                | Some(JStr "Literal") ->
+                    readExactObject path [ "$type"; "value" ] jval
+                    |> Result.map (fun exact -> ValueExpr.Literal exact.["value"])
+                | Some(JStr "Hole") ->
+                    readExactObject path [ "$type"; "path"; "stepId" ] jval
+                    |> Result.bind (fun exact ->
+                        readString (path + ".stepId") exact.["stepId"]
+                        |> Result.bind (fun stepId ->
+                            readArrayWith (path + ".path") readString exact.["path"]
+                            |> Result.map (fun segments -> ValueExpr.Hole(stepId, segments))))
+                | Some(JStr unknownTag) ->
+                    Error(PlanDecodeError.InvalidStructure(path, $"unknown RpcHoleOrLiteral '$type' '{unknownTag}'"))
+                | _ ->
+                    Error(
+                        PlanDecodeError.InvalidStructure(path, "expected RpcHoleOrLiteral object with string '$type'")
+                    ))
+
+        let decodeInvocation (path: string) (jval: JVal) : Result<RpcInvocation, PlanDecodeError> =
+            readExactObject path [ "call"; "stepId" ] jval
+            |> Result.bind (fun nodeMap ->
+                readString (path + ".stepId") nodeMap.["stepId"]
+                |> Result.bind (fun stepId ->
+                    let callPath = path + ".call"
+
+                    readObjectMap callPath nodeMap.["call"]
+                    |> Result.bind (fun callMap ->
+                        match callMap |> Map.tryFind "$type" with
+                        | Some(JStr caseTag) ->
+                            match byCaseTag |> Map.tryFind caseTag with
+                            | None -> Error(PlanDecodeError.UnknownCallTag(callPath, caseTag))
+                            | Some entry ->
+                                let declaredArgs =
+                                    entry.Descriptor.Method.Arguments |> List.map _.Name |> Set.ofList
+
+                                (Ok Map.empty, callMap |> Map.toList)
+                                ||> List.fold (fun acc (argName, argVal) ->
+                                    match acc with
+                                    | Error e -> Error e
+                                    | Ok args ->
+                                        if argName = "$type" then
+                                            Ok args
+                                        elif not (Set.contains argName declaredArgs) then
+                                            Error(
+                                                PlanDecodeError.UnknownArgument(
+                                                    callPath + "." + argName,
+                                                    entry.Name,
+                                                    argName
+                                                )
+                                            )
+                                        else
+                                            decodeValueExpr (callPath + "." + argName) argVal
+                                            |> Result.map (fun expr -> Map.add argName expr args))
+                                |> Result.map (fun args -> {
+                                    StepId = stepId
+                                    Method = entry.Name
+                                    Arguments = args
+                                })
+                        | _ ->
+                            Error(
+                                PlanDecodeError.InvalidStructure(
+                                    callPath,
+                                    "expected RpcCall object with string '$type'"
+                                )
+                            ))))
+
+        let rec decodeStep (path: string) (jval: JVal) : Result<PlanStep, PlanDecodeError> =
+            readObjectMap path jval
+            |> Result.bind (fun m ->
+                match m |> Map.tryFind "$type" with
+                | Some(JStr "Call") ->
+                    readExactObject path [ "$type"; "invocation" ] jval
+                    |> Result.bind (fun exact ->
+                        decodeInvocation (path + ".invocation") exact.["invocation"]
+                        |> Result.map PlanStep.Call)
+                | Some(JStr "ParallelReads") ->
+                    readExactObject path [ "$type"; "invocations" ] jval
+                    |> Result.bind (fun exact ->
+                        readArrayWith (path + ".invocations") decodeInvocation exact.["invocations"]
+                        |> Result.map PlanStep.ParallelReads)
+                | Some(JStr "Choose") ->
+                    readExactObject path [ "$type"; "condition"; "whenFalse"; "whenTrue" ] jval
+                    |> Result.bind (fun exact ->
+                        decodeValueExpr (path + ".condition") exact.["condition"]
+                        |> Result.bind (fun cond ->
+                            readArrayWith (path + ".whenTrue") decodeStep exact.["whenTrue"]
+                            |> Result.bind (fun whenTrue ->
+                                readArrayWith (path + ".whenFalse") decodeStep exact.["whenFalse"]
+                                |> Result.map (fun whenFalse -> PlanStep.Choose(cond, whenTrue, whenFalse)))))
+                | Some(JStr unknownTag) ->
+                    Error(PlanDecodeError.InvalidStructure(path, $"unknown RpcPlanStep '$type' '{unknownTag}'"))
+                | _ -> Error(PlanDecodeError.InvalidStructure(path, "expected RpcPlanStep object with string '$type'")))
+
+        let decodeOutput (path: string) (jval: JVal) : Result<string * ValueExpr, PlanDecodeError> =
+            readExactObject path [ "name"; "value" ] jval
+            |> Result.bind (fun exact ->
+                readString (path + ".name") exact.["name"]
+                |> Result.bind (fun name ->
+                    decodeValueExpr (path + ".value") exact.["value"]
+                    |> Result.map (fun expr -> name, expr)))
+
+        readExactObject "$" [ "outputs"; "steps" ] value
+        |> Result.bind (fun root ->
+            readArrayWith "$.steps" decodeStep root.["steps"]
+            |> Result.bind (fun steps ->
+                readArrayWith "$.outputs" decodeOutput root.["outputs"]
+                |> Result.map (fun outputs -> { Steps = steps; Outputs = outputs })))
+
+    /// Totally decode a canonical `CheckedPlanIdl` JSON string back into an `RpcPlan` using `vocabulary`.
+    let decodePlan (vocabulary: ContractVocabulary) (json: string) : Result<RpcPlan, PlanDecodeError> =
+        Canonical.read json
+        |> Result.mapError PlanDecodeError.InvalidJson
+        |> Result.bind (decodePlanJson vocabulary)
 
     /// Lower a `RpcPlan` into its `Fuaran.Program.Bounded` `PlanAction` tree after structural validation.
     let lowerPlanAction
