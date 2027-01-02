@@ -20,40 +20,313 @@ module internal PlanSchema =
         |> List.ofSeq
         |> List.sortWith (fun a b -> String.CompareOrdinal(a, b))
 
-    /// Navigate a field path through a declared `IdlType` in `idl`, resolving record fields at each segment.
-    let rec resolveTypePath (idl: Idl) (rootType: IdlType) (path: string list) : Result<IdlType, string> =
+    /// Count the exact UTF-8 byte length of `text` on .NET and Fable/Node, saturating at `Int32.MaxValue`.
+    let utf8PayloadBytes (text: string) : int =
+        let count = Hash.utf8ByteCount text
+
+        if count > int64 Int32.MaxValue then
+            Int32.MaxValue
+        else
+            int count
+
+    let compareEntityRef (a: EntityRef) (b: EntityRef) : int =
+        let c = String.CompareOrdinal(a.EntityType, b.EntityType)
+        if c <> 0 then c else String.CompareOrdinal(a.Id, b.Id)
+
+    let sortEntityRefs (items: EntityRef seq) : EntityRef list =
+        items |> Seq.distinct |> List.ofSeq |> List.sortWith compareEntityRef
+
+    let intrinsicAuthors (entry: MethodEntry) : Set<EntityRef> =
+        match AnswerTrust.toProgramAuthor entry.AnswerTrust with
+        | Some author -> Set.singleton author
+        | None -> Set.empty
+
+    let exprHoleSteps (expr: ValueExpr) : Set<string> =
+        match expr with
+        | ValueExpr.Literal _ -> Set.empty
+        | ValueExpr.Hole(sid, _) -> Set.singleton sid
+
+    let invocationHoleSteps (inv: RpcInvocation) : Set<string> =
+        inv.Arguments
+        |> Map.toList
+        |> List.fold (fun acc (_, expr) -> Set.union acc (exprHoleSteps expr)) Set.empty
+
+    let computeExprTaint (inScopeTaint: Map<string, Set<EntityRef>>) (expr: ValueExpr) : Set<EntityRef> =
+        exprHoleSteps expr
+        |> Set.fold
+            (fun acc sid ->
+                match inScopeTaint |> Map.tryFind sid with
+                | Some t -> Set.union acc t
+                | None -> acc)
+            Set.empty
+
+    let computeInvocationTaint
+        (entry: MethodEntry)
+        (enclosingTaint: Set<EntityRef>)
+        (inScopeTaint: Map<string, Set<EntityRef>>)
+        (inv: RpcInvocation)
+        : Set<EntityRef> =
+        let argTaint =
+            invocationHoleSteps inv
+            |> Set.fold
+                (fun acc sid ->
+                    match inScopeTaint |> Map.tryFind sid with
+                    | Some t -> Set.union acc t
+                    | None -> acc)
+                Set.empty
+
+        intrinsicAuthors entry |> Set.union enclosingTaint |> Set.union argTaint
+
+    let allReachableAuthors (methods: Map<string, MethodEntry>) (steps: PlanStep list) : Set<EntityRef> =
+        let rec walk
+            (enclosingTaint: Set<EntityRef>)
+            (inScopeTaint: Map<string, Set<EntityRef>>)
+            (accAll: Set<EntityRef>)
+            (rem: PlanStep list)
+            : Map<string, Set<EntityRef>> * Set<EntityRef> =
+            rem
+            |> List.fold
+                (fun (scope, allSet) step ->
+                    match step with
+                    | PlanStep.Call inv ->
+                        let stepTaint =
+                            match methods |> Map.tryFind inv.Method with
+                            | Some entry -> computeInvocationTaint entry enclosingTaint scope inv
+                            | None -> enclosingTaint
+
+                        Map.add inv.StepId stepTaint scope, Set.union allSet stepTaint
+                    | PlanStep.ParallelReads invs ->
+                        let memberTaints =
+                            invs
+                            |> List.map (fun inv ->
+                                let stepTaint =
+                                    match methods |> Map.tryFind inv.Method with
+                                    | Some entry -> computeInvocationTaint entry enclosingTaint scope inv
+                                    | None -> enclosingTaint
+
+                                inv.StepId, stepTaint)
+
+                        let nextScope = memberTaints |> List.fold (fun s (sid, t) -> Map.add sid t s) scope
+
+                        let nextAll = memberTaints |> List.fold (fun a (_, t) -> Set.union a t) allSet
+
+                        nextScope, nextAll
+                    | PlanStep.Choose(cond, whenTrue, whenFalse) ->
+                        let condTaint = computeExprTaint scope cond
+                        let branchEnclosing = Set.union enclosingTaint condTaint
+
+                        let trueScope, trueAll =
+                            walk branchEnclosing scope (Set.union allSet condTaint) whenTrue
+
+                        let falseScope, falseAll = walk branchEnclosing scope trueAll whenFalse
+
+                        let mergedScope =
+                            trueScope
+                            |> Map.toList
+                            |> List.fold
+                                (fun s (k, tVal) ->
+                                    if scope.ContainsKey k then
+                                        s
+                                    else
+                                        match falseScope |> Map.tryFind k with
+                                        | Some fVal -> Map.add k (Set.union tVal fVal) s
+                                        | None -> s)
+                                scope
+
+                        mergedScope, falseAll)
+                (inScopeTaint, accAll)
+
+        walk Set.empty Map.empty Set.empty steps |> snd
+
+    let renderType (t: IdlType) : string =
+        ContractProjection.typeText t |> Option.defaultValue (sprintf "%A" t)
+
+    /// Recognize an applied `Option<T>` tagged union (`Some { value: T } | None`) declared in `idl.Unions`.
+    let tryUnwrapOptionUnion (idl: Idl) (t: IdlType) : IdlType option =
+        match t with
+        | TUnion("Option", [ inner ]) ->
+            match idl.Unions |> List.tryFind (fun u -> u.Name = "Option") with
+            | Some u when
+                u.Params.Length = 1
+                && u.Discrimination = UnionDiscrimination.Tagged
+                && u.TagRule = UnionTagRule.CaseName
+                && u.Cases.Length = 2
+                ->
+                let paramName = u.Params.Head
+
+                let hasSome =
+                    u.Cases
+                    |> List.exists (fun c ->
+                        u.WireTagOf c.Tag = "Some"
+                        && (match c.Fields with
+                            | [ f ] -> f.Name = "value" && f.Opt = Optionality.Required && f.Type = TVar paramName
+                            | _ -> false))
+
+                let hasNone =
+                    u.Cases |> List.exists (fun c -> u.WireTagOf c.Tag = "None" && c.Fields.IsEmpty)
+
+                if hasSome && hasNone then Some inner else None
+            | _ -> None
+        | _ -> None
+
+    /// Optionality-classified wire shape of a producer field path or consumer parameter.
+    [<RequireQualifiedAccess>]
+    type SlotShape =
+        /// Guaranteed-present non-option wire value of type `inner`.
+        | Required of inner: IdlType
+        /// Wire member with `Optionality.Optional` whose present payload has type `inner` (omitted when absent).
+        | OmittedOptional of inner: IdlType
+        /// Guaranteed-present wire union value encoded as `Option<inner>` (`{"$type":"Some","value":...}` or `{"$type":"None"}`).
+        | TaggedOption of inner: IdlType
+
+    let classifySlot (idl: Idl) (t: IdlType) (opt: Optionality) : SlotShape =
+        match opt with
+        | Optionality.Optional -> SlotShape.OmittedOptional t
+        | Optionality.Required
+        | Optionality.OmitDefault _
+        | Optionality.HostOnly ->
+            match tryUnwrapOptionUnion idl t with
+            | Some inner -> SlotShape.TaggedOption inner
+            | None -> SlotShape.Required t
+
+    let describeSlot (slot: SlotShape) : string =
+        match slot with
+        | SlotShape.Required t -> renderType t
+        | SlotShape.OmittedOptional t -> $"optional {renderType t}"
+        | SlotShape.TaggedOption t -> $"Option<{renderType t}>"
+
+    /// Directional optionality subtyping: admits `T -> T`, `T -> Option<T>`, and `Option<T> -> Option<T>`, while
+    /// refusing `Option<T> -> T`.
+    let slotsCompatible (producer: SlotShape) (consumer: SlotShape) : bool =
+        match producer, consumer with
+        | SlotShape.OmittedOptional _, SlotShape.Required TJson -> false
+        | _, (SlotShape.Required TJson | SlotShape.OmittedOptional TJson | SlotShape.TaggedOption TJson) -> true
+        | SlotShape.Required p, SlotShape.Required c -> p = c
+        | SlotShape.Required p, (SlotShape.OmittedOptional c | SlotShape.TaggedOption c) -> p = c
+        | SlotShape.OmittedOptional p, (SlotShape.OmittedOptional c | SlotShape.TaggedOption c) -> p = c
+        | SlotShape.TaggedOption p, SlotShape.TaggedOption c -> p = c
+        | SlotShape.TaggedOption p, SlotShape.OmittedOptional c -> p = c || TUnion("Option", [ p ]) = c
+        | (SlotShape.OmittedOptional _ | SlotShape.TaggedOption _), SlotShape.Required _ -> false
+
+    /// Navigate a field path through a declared `(IdlType, Optionality)` in `idl`, preserving terminal optionality and
+    /// refusing further dereference past any optional field or `Option<T>` union.
+    let rec resolveSlotPath
+        (idl: Idl)
+        (rootType: IdlType)
+        (rootOpt: Optionality)
+        (path: string list)
+        : Result<SlotShape, string> =
         match path with
-        | [] -> Ok rootType
+        | [] -> Ok(classifySlot idl rootType rootOpt)
         | segment :: rest ->
-            match rootType with
-            | TJson -> Ok TJson
-            | TRecord(recordName, typeArgs) ->
-                match idl.Records |> List.tryFind (fun r -> r.Name = recordName) with
-                | None -> Error $"record '{recordName}' is not declared in the vocabulary"
-                | Some record ->
-                    match TypeParams.bindRecord record typeArgs with
-                    | None ->
-                        Error
-                            $"record '{recordName}' expects {record.Params.Length} type argument(s), got {typeArgs.Length}"
-                    | Some bindings ->
-                        match record.Fields |> List.tryFind (fun f -> f.Name = segment) with
-                        | None -> Error $"record '{recordName}' declares no field '{segment}'"
-                        | Some field ->
-                            let fieldType = TypeParams.substitute bindings field.Type
+            if rootOpt = Optionality.Optional then
+                Error $"cannot select field '{segment}' from an optional value"
+            else
+                match rootType with
+                | TJson -> Ok(SlotShape.Required TJson)
+                | TRecord(recordName, typeArgs) ->
+                    match idl.Records |> List.tryFind (fun r -> r.Name = recordName) with
+                    | None -> Error $"record '{recordName}' is not declared in the vocabulary"
+                    | Some record ->
+                        match TypeParams.bindRecord record typeArgs with
+                        | None ->
+                            Error
+                                $"record '{recordName}' expects {record.Params.Length} type argument(s), got {typeArgs.Length}"
+                        | Some bindings ->
+                            match record.Fields |> List.tryFind (fun f -> f.Name = segment) with
+                            | None -> Error $"record '{recordName}' declares no field '{segment}'"
+                            | Some field ->
+                                let fieldType = TypeParams.substitute bindings field.Type
 
-                            if field.Opt = Optionality.Optional && not rest.IsEmpty then
-                                Error
-                                    $"field '{segment}' of record '{recordName}' is optional and cannot be dereferenced further"
-                            else
-                                resolveTypePath idl fieldType rest
-            | other ->
-                let rendered =
-                    ContractProjection.typeText other |> Option.defaultValue (sprintf "%A" other)
+                                if
+                                    (field.Opt = Optionality.Optional || (tryUnwrapOptionUnion idl fieldType).IsSome)
+                                    && not rest.IsEmpty
+                                then
+                                    Error
+                                        $"field '{segment}' of record '{recordName}' is optional and cannot be dereferenced further"
+                                else
+                                    resolveSlotPath idl fieldType field.Opt rest
+                | other -> Error $"cannot select field '{segment}' from non-record type {renderType other}"
 
-                Error $"cannot select field '{segment}' from non-record type {rendered}"
+    let encodeTypedIdlValue (baseIdl: Idl) (carriedType: IdlType) (v: IdlValue) : Result<JVal, string> =
+        let carrierTag = "$rpc.program.value"
 
-    /// Check whether a producer `IdlType` can flow into a consumer `IdlType`.
-    let typesCompatible (producer: IdlType) (consumer: IdlType) : bool = consumer = TJson || producer = consumer
+        let carrier: IdlKind = {
+            Tag = carrierTag
+            Category = carrierTag
+            Fields = [
+                {
+                    Name = "value"
+                    Type = carriedType
+                    Opt = Optionality.Required
+                    Aliases = []
+                    Presence = None
+                    Annotations = Annotations.Empty
+                    Keyed = false
+                }
+            ]
+            Annotations = Annotations.Empty
+        }
+
+        let vocab = {
+            baseIdl with
+                Kinds = carrier :: baseIdl.Kinds
+                Wire = {
+                    baseIdl.Wire with
+                        NodeEnvelope = NodeEnvelopeShape.NestedKind
+                }
+        }
+
+        match Encode.encodeNode vocab "" carrierTag [ "value", v ] with
+        | Error reason -> Error reason
+        | Ok(JObj node) ->
+            match node |> List.tryFind (fun (k, _) -> k = "kind") with
+            | Some(_, JObj kindFields) ->
+                match kindFields |> List.tryFind (fun (k, _) -> k = "value") with
+                | Some(_, j) ->
+                    match Json.firstRenderFault true j with
+                    | Some fault -> Error(RenderFault.describe fault)
+                    | None -> Ok j
+                | None -> Error "encoded carrier omitted required value field"
+            | _ -> Error "encoded carrier produced unexpected envelope shape"
+        | Ok _ -> Error "encoded carrier produced unexpected non-object node"
+
+    let private insideConstraint (c: ArgumentConstraint) (v: IdlValue) : bool =
+        match c, v with
+        | ArgumentConstraint.IntBetween(lo, hi), VInt i -> lo <= i && i <= hi
+        | ArgumentConstraint.FloatBetween(lo, hi), VFloat f -> lo <= f && f <= hi
+        | ArgumentConstraint.LengthBetween(lo, hi), VStr s -> lo <= s.Length && s.Length <= hi
+        | _ -> false
+
+    let private shownConstraintValue (v: IdlValue) : string =
+        match v with
+        | VInt i -> string i
+        | VFloat f -> string f
+        | VStr s -> $"a string of {s.Length} UTF-16 code units"
+        | _ -> "a value of another type"
+
+    let private describeConstraint (c: ArgumentConstraint) : string =
+        match c with
+        | ArgumentConstraint.IntBetween(lo, hi) -> $"an integer from {lo} to {hi}"
+        | ArgumentConstraint.FloatBetween(lo, hi) -> $"a number from {lo} to {hi}"
+        | ArgumentConstraint.LengthBetween(lo, hi) -> $"a string of {lo} to {hi} UTF-16 code units"
+
+    /// Validate a literal wire value directly against `(arg.Type, arg.Constraint)` and canonical JSON renderability.
+    let validateArgumentLiteral (typeIdl: Idl) (arg: IdlArgument) (literal: JVal) : Result<unit, string> =
+        match Json.firstRenderFault true literal with
+        | Some fault -> Error(RenderFault.describe fault)
+        | None ->
+            match Decode.valueStrictDetailed typeIdl arg.Type literal with
+            | Error decodeErr -> Error(decodeErr |> DecodeError.under (PathSegment.Key arg.Name) |> DecodeError.render)
+            | Ok decoded ->
+                match arg.Constraint with
+                | Some c when not (insideConstraint c decoded) ->
+                    Error(
+                        DecodeError.make DecodeCode.OutOfRange (describeConstraint c) (shownConstraintValue decoded)
+                        |> DecodeError.under (PathSegment.Key arg.Name)
+                        |> DecodeError.render
+                    )
+                | _ -> encodeTypedIdlValue typeIdl arg.Type decoded |> Result.map ignore
 
     /// Navigate a runtime `JVal` along `path`.
     let rec readJsonPath (value: JVal) (path: string list) : Result<JVal, string> =
@@ -119,7 +392,180 @@ module internal PlanSchema =
                 "whenFalse", encodePlanAction f
                 "whenTrue", encodePlanAction t
             ]
-        | PlanAction.Invoke(inv, _) -> Canonical.typed "Invoke" [ "invocation", encodeInvocation inv ]
+        | PlanAction.Invoke(inv, _, authors) ->
+            let fields = [
+                yield "invocation", encodeInvocation inv
+                if not authors.IsEmpty then
+                    yield "programAuthors", JArr(authors |> List.map PolicyCodec.encodeEntityRef)
+            ]
+
+            Canonical.typed "Invoke" fields
+
+    /// Navigate a typed runtime `JVal` along `path`, restoring `OmitDefault` values and returning `None` when a
+    /// terminal `Optionality.Optional` record member is absent.
+    let rec readTypedPath
+        (idl: Idl)
+        (rootType: IdlType)
+        (rootVal: JVal)
+        (path: string list)
+        : Result<SlotShape * JVal option, string> =
+        match path with
+        | [] -> Ok(classifySlot idl rootType Optionality.Required, Some rootVal)
+        | segment :: rest ->
+            match rootType, rootVal with
+            | TRecord(recName, typeArgs), JObj jfields ->
+                match idl.Records |> List.tryFind (fun r -> r.Name = recName) with
+                | None -> Error $"record '{recName}' is not declared in the vocabulary"
+                | Some record ->
+                    match TypeParams.bindRecord record typeArgs with
+                    | None ->
+                        Error
+                            $"record '{recName}' expects {record.Params.Length} type argument(s), got {typeArgs.Length}"
+                    | Some subst ->
+                        match record.Fields |> List.tryFind (fun f -> f.Name = segment) with
+                        | None -> Error $"record '{recName}' declares no field '{segment}'"
+                        | Some field ->
+                            let fieldType = TypeParams.substitute subst field.Type
+
+                            match jfields |> List.tryFind (fun (k, _) -> k = segment) with
+                            | Some(_, childVal) ->
+                                if rest.IsEmpty then
+                                    Ok(classifySlot idl fieldType field.Opt, Some childVal)
+                                else
+                                    readTypedPath idl fieldType childVal rest
+                            | None ->
+                                match field.Opt with
+                                | Optionality.Optional when rest.IsEmpty ->
+                                    Ok(SlotShape.OmittedOptional fieldType, None)
+                                | Optionality.OmitDefault defaultIdlVal ->
+                                    match encodeTypedIdlValue idl fieldType defaultIdlVal with
+                                    | Error err -> Error err
+                                    | Ok defaultJVal ->
+                                        if rest.IsEmpty then
+                                            Ok(classifySlot idl fieldType field.Opt, Some defaultJVal)
+                                        else
+                                            readTypedPath idl fieldType defaultJVal rest
+                                | _ -> Error $"missing field '{segment}' in step value"
+            | _, JObj jfields ->
+                match jfields |> List.tryFind (fun (k, _) -> k = segment) with
+                | Some(_, childVal) ->
+                    if rest.IsEmpty then
+                        Ok(SlotShape.Required TJson, Some childVal)
+                    else
+                        readTypedPath idl TJson childVal rest
+                | None -> Error $"missing field '{segment}' in step value"
+            | _, _ -> Error $"cannot read field '{segment}' from non-object value ({JVal.kindName rootVal})"
+
+    /// Adapt a resolved producer `(SlotShape, JVal option)` value to a consumer `(IdlType, Optionality)` slot.
+    /// Returns `Ok None` when an optional wire argument should be omitted from the request `JObj`.
+    let adaptSlotValue
+        (idl: Idl)
+        (producerSlot: SlotShape)
+        (valOpt: JVal option)
+        (consumerType: IdlType)
+        (consumerOpt: Optionality)
+        : Result<JVal option, string> =
+        let consumerSlot = classifySlot idl consumerType consumerOpt
+
+        match producerSlot, consumerSlot with
+        | _, SlotShape.Required _ ->
+            match valOpt with
+            | Some v -> Ok(Some v)
+            | None -> Error "absent optional value cannot bind to a required parameter"
+        | SlotShape.Required _, SlotShape.OmittedOptional _ -> Ok valOpt
+        | SlotShape.OmittedOptional _, SlotShape.OmittedOptional _ -> Ok valOpt
+        | (SlotShape.Required _ | SlotShape.OmittedOptional _), SlotShape.TaggedOption _ ->
+            match valOpt with
+            | Some v -> Ok(Some(JObj [ "$type", JStr "Some"; "value", v ]))
+            | None -> Ok(Some(JObj [ "$type", JStr "None" ]))
+        | SlotShape.TaggedOption _, SlotShape.TaggedOption _ -> Ok valOpt
+        | SlotShape.TaggedOption innerP, SlotShape.OmittedOptional consumerInner ->
+            if TUnion("Option", [ innerP ]) = consumerInner then
+                Ok valOpt
+            else
+                match valOpt with
+                | None -> Ok None
+                | Some(JObj fields) ->
+                    let tagOpt =
+                        fields
+                        |> List.tryPick (fun (k, v) ->
+                            if k = "$type" then
+                                match v with
+                                | JStr s -> Some s
+                                | _ -> None
+                            else
+                                None)
+
+                    match tagOpt with
+                    | Some "None" -> Ok None
+                    | Some "Some" ->
+                        match fields |> List.tryFind (fun (k, _) -> k = "value") with
+                        | Some(_, innerVal) -> Ok(Some innerVal)
+                        | None -> Error "Option 'Some' union value is missing field 'value'"
+                    | _ -> Error "expected Option union with '$type' of 'Some' or 'None'"
+                | Some other -> Error $"expected Option union object, got {JVal.kindName other}"
+
+    /// Resolve a `PlanStore` untyped value along `path` for `ActionWitness.Lower`, adapting optional omission and
+    /// `Option<T>` wrapping cleanly.
+    let resolveUntypedStoreArg
+        (idl: Idl)
+        (stepVal: JVal)
+        (path: string list)
+        (arg: IdlArgument)
+        : Result<JVal option, string> =
+        let rec walk (v: JVal) (rem: string list) : Result<JVal option, string> =
+            match rem with
+            | [] -> Ok(Some v)
+            | [ lastSeg ] ->
+                match v with
+                | JObj fields ->
+                    match fields |> List.tryFind (fun (k, _) -> k = lastSeg) with
+                    | Some(_, child) -> Ok(Some child)
+                    | None when arg.Opt = Optionality.Optional || (tryUnwrapOptionUnion idl arg.Type).IsSome -> Ok None
+                    | None -> Error $"missing field '{lastSeg}' in step value"
+                | _ -> Error $"cannot read field '{lastSeg}' from non-object value ({JVal.kindName v})"
+            | seg :: tail ->
+                match v with
+                | JObj fields ->
+                    match fields |> List.tryFind (fun (k, _) -> k = seg) with
+                    | Some(_, child) -> walk child tail
+                    | None -> Error $"missing field '{seg}' in step value"
+                | _ -> Error $"cannot read field '{seg}' from non-object value ({JVal.kindName v})"
+
+        let isOptionObject (j: JVal) : (string * JVal option) option =
+            match j with
+            | JObj fields ->
+                match fields |> List.tryFind (fun (k, _) -> k = "$type") with
+                | Some(_, JStr "None") when fields.Length = 1 -> Some("None", None)
+                | Some(_, JStr "Some") when fields.Length = 2 ->
+                    fields
+                    |> List.tryFind (fun (k, _) -> k = "value")
+                    |> Option.map (fun (_, inner) -> "Some", Some inner)
+                | _ -> None
+            | _ -> None
+
+        match walk stepVal path with
+        | Error err -> Error err
+        | Ok foundOpt ->
+            match classifySlot idl arg.Type arg.Opt, foundOpt with
+            | SlotShape.Required _, Some v -> Ok(Some v)
+            | SlotShape.Required _, None -> Error $"missing value for required argument '{arg.Name}'"
+            | SlotShape.OmittedOptional inner, None ->
+                let _ = inner
+                Ok None
+            | SlotShape.OmittedOptional inner, Some v ->
+                if (tryUnwrapOptionUnion idl inner).IsSome then
+                    Ok(Some v)
+                else
+                    match isOptionObject v with
+                    | Some("None", _) -> Ok None
+                    | Some("Some", innerOpt) -> Ok innerOpt
+                    | _ -> Ok(Some v)
+            | SlotShape.TaggedOption _, None -> Ok(Some(JObj [ "$type", JStr "None" ]))
+            | SlotShape.TaggedOption _, Some v ->
+                match isOptionObject v with
+                | Some _ -> Ok(Some v)
+                | None -> Ok(Some(JObj [ "$type", JStr "Some"; "value", v ]))
 
     /// Validate a `RpcPlan` against a `Methods` map and `PlanIdl`, returning the lowered `PlanAction` or all faults.
     let validateAndLower
@@ -130,140 +576,55 @@ module internal PlanSchema =
         let faults = ResizeArray<PlanValidationFault>()
         let seenStepIds = System.Collections.Generic.HashSet<string>()
 
-        let checkExprType
+        let checkArgumentExpr
             (consumerStepId: string)
-            (argumentName: string)
+            (methodName: string)
+            (typeIdl: Idl)
             (inScope: Map<string, IdlType option>)
-            (expectedType: IdlType)
+            (arg: IdlArgument)
             (expr: ValueExpr)
-            : JVal option =
+            : unit =
+            let expectedSlot = classifySlot idl arg.Type arg.Opt
+
             match expr with
-            | ValueExpr.Literal lit -> Some lit
+            | ValueExpr.Literal lit ->
+                match validateArgumentLiteral typeIdl arg lit with
+                | Ok() -> ()
+                | Error detail ->
+                    faults.Add(PlanValidationFault.InvalidLiteralArgument(consumerStepId, methodName, detail))
             | ValueExpr.Hole(refStepId, path) ->
                 match inScope |> Map.tryFind refStepId with
-                | None ->
-                    faults.Add(PlanValidationFault.UnboundHoleStep(consumerStepId, refStepId))
-                    None
+                | None -> faults.Add(PlanValidationFault.UnboundHoleStep(consumerStepId, refStepId))
                 | Some None ->
                     faults.Add(
                         PlanValidationFault.HoleTypeMismatch(
                             consumerStepId,
-                            argumentName,
+                            arg.Name,
                             refStepId,
                             $"referenced step '{refStepId}' produces no result value"
                         )
                     )
-
-                    None
                 | Some(Some prodType) ->
-                    match resolveTypePath idl prodType path with
+                    match resolveSlotPath idl prodType Optionality.Required path with
                     | Error reason ->
-                        faults.Add(
-                            PlanValidationFault.HoleTypeMismatch(consumerStepId, argumentName, refStepId, reason)
-                        )
-                    | Ok resolvedType ->
-                        if not (typesCompatible resolvedType expectedType) then
-                            let gotText =
-                                ContractProjection.typeText resolvedType
-                                |> Option.defaultValue (sprintf "%A" resolvedType)
-
-                            let expText =
-                                ContractProjection.typeText expectedType
-                                |> Option.defaultValue (sprintf "%A" expectedType)
-
+                        faults.Add(PlanValidationFault.HoleTypeMismatch(consumerStepId, arg.Name, refStepId, reason))
+                    | Ok resolvedSlot ->
+                        if not (slotsCompatible resolvedSlot expectedSlot) then
                             faults.Add(
                                 PlanValidationFault.HoleTypeMismatch(
                                     consumerStepId,
-                                    argumentName,
+                                    arg.Name,
                                     refStepId,
-                                    $"hole resolves to {gotText}, expected {expText}"
+                                    $"hole resolves to {describeSlot resolvedSlot}, expected {describeSlot expectedSlot}"
                                 )
                             )
 
-                    None
-
-        /// Synthesize a dummy schema-valid `JVal` for an `IdlArgument` used only when checking sibling literal arguments via `Request.ofJson`.
-        let rec sampleJsonForType (depth: int) (t: IdlType) (cOpt: ArgumentConstraint option) : JVal option =
-            if depth > 12 then
-                None
-            else
-                match t, cOpt with
-                | TStr, Some(ArgumentConstraint.LengthBetween(lo, _)) -> Some(JStr(String.replicate (max lo 0) "a"))
-                | TStr, _ -> Some(JStr "a")
-                | TInt, Some(ArgumentConstraint.IntBetween(lo, _)) -> Some(JInt lo)
-                | TInt, _ -> Some(JInt 1)
-                | TFloat, Some(ArgumentConstraint.FloatBetween(lo, _)) -> Some(JFloat lo)
-                | TFloat, _ -> Some(JFloat 1.0)
-                | TBool, _ -> Some(JBool true)
-                | TInt64, _ -> Some(JStr "1")
-                | TDecimal, _ -> Some(JStr "1")
-                | TBytes, _ -> Some(JStr "")
-                | TTimeOfDay, _ -> Some(JStr "00:00:00")
-                | TDuration, _ -> Some(JStr "0s")
-                | TEnum enumName, _ ->
-                    idl.Enums
-                    |> List.tryFind (fun e -> e.Name = enumName)
-                    |> Option.bind (fun e -> e.WireCases |> List.tryHead |> Option.map JStr)
-                | TList _, _
-                | TSet _, _
-                | TKeyedMap _, _ -> Some(JArr [])
-                | TMap _, _ -> Some(JObj [])
-                | TJson, _ -> Some(JObj [])
-                | TTuple items, _ ->
-                    let sampled =
-                        items |> List.choose (fun item -> sampleJsonForType (depth + 1) item None)
-
-                    if sampled.Length = items.Length then
-                        Some(JArr sampled)
-                    else
-                        None
-                | TRecord(recName, typeArgs), _ ->
-                    match idl.Records |> List.tryFind (fun r -> r.Name = recName) with
-                    | None -> None
-                    | Some recDecl ->
-                        match TypeParams.bindRecord recDecl typeArgs with
-                        | None -> None
-                        | Some subst ->
-                            let reqFields =
-                                recDecl.Fields |> List.filter (fun f -> f.Opt = Optionality.Required)
-
-                            let built =
-                                reqFields
-                                |> List.choose (fun f ->
-                                    sampleJsonForType (depth + 1) (TypeParams.substitute subst f.Type) None
-                                    |> Option.map (fun v -> f.Name, v))
-
-                            if built.Length = reqFields.Length then
-                                Some(JObj built)
-                            else
-                                None
-                | TUnion(uName, typeArgs), _ ->
-                    match idl.Unions |> List.tryFind (fun u -> u.Name = uName) with
-                    | None -> None
-                    | Some uDecl ->
-                        match TypeParams.bind uDecl typeArgs with
-                        | None -> None
-                        | Some subst ->
-                            uDecl.Cases
-                            |> List.tryPick (fun c ->
-                                let reqFields = c.Fields |> List.filter (fun f -> f.Opt = Optionality.Required)
-
-                                let built =
-                                    reqFields
-                                    |> List.choose (fun f ->
-                                        sampleJsonForType (depth + 1) (TypeParams.substitute subst f.Type) None
-                                        |> Option.map (fun v -> f.Name, v))
-
-                                if built.Length = reqFields.Length then
-                                    Some(JObj(("$type", JStr(uDecl.WireTagOf c.Tag)) :: built))
-                                else
-                                    None)
-                | _ -> None
-
         let checkInvocation
+            (enclosingTaint: Set<EntityRef>)
             (inScope: Map<string, IdlType option>)
+            (inScopeTaint: Map<string, Set<EntityRef>>)
             (inv: RpcInvocation)
-            : (PlanAction * (string * IdlType option)) option =
+            : (PlanAction * (string * IdlType option * Set<EntityRef>)) option =
             if String.IsNullOrWhiteSpace inv.StepId then
                 faults.Add PlanValidationFault.EmptyStepId
             elif not (seenStepIds.Add inv.StepId) then
@@ -294,44 +655,13 @@ module internal PlanSchema =
                 if not unknownSupplied.IsEmpty then
                     faults.Add(PlanValidationFault.UnknownArguments(inv.StepId, inv.Method, unknownSupplied))
 
-                let literalPairs = ResizeArray<string * JVal>()
-
-                let mutable canValidateRequestWhole =
-                    missingRequired.IsEmpty && unknownSupplied.IsEmpty
-
                 for arg in declaredArgs do
                     match inv.Arguments |> Map.tryFind arg.Name with
                     | None -> ()
                     | Some expr ->
-                        match checkExprType inv.StepId arg.Name inScope arg.Type expr with
-                        | Some lit -> literalPairs.Add(arg.Name, lit)
-                        | None ->
-                            match sampleJsonForType 0 arg.Type arg.Constraint with
-                            | Some sample -> literalPairs.Add(arg.Name, sample)
-                            | None -> canValidateRequestWhole <- false
+                        checkArgumentExpr inv.StepId inv.Method entry.Descriptor.Document.Declaration inScope arg expr
 
-                let hasLiteral =
-                    inv.Arguments
-                    |> Map.exists (fun _ v ->
-                        match v with
-                        | ValueExpr.Literal _ -> true
-                        | ValueExpr.Hole _ -> false)
-
-                if hasLiteral && canValidateRequestWhole then
-                    match Request.ofJson entry.Descriptor (JObj(List.ofSeq literalPairs)) with
-                    | Ok admitted ->
-                        match Request.write entry.Descriptor admitted with
-                        | Ok _ -> ()
-                        | Error reason ->
-                            faults.Add(PlanValidationFault.InvalidLiteralArgument(inv.StepId, inv.Method, reason))
-                    | Error decodeErr ->
-                        faults.Add(
-                            PlanValidationFault.InvalidLiteralArgument(
-                                inv.StepId,
-                                inv.Method,
-                                DecodeError.render decodeErr
-                            )
-                        )
+                let stepTaint = computeInvocationTaint entry enclosingTaint inScopeTaint inv
 
                 let leafDecl: LeafDeclaration = {
                     LeafDeclaration.none with
@@ -345,20 +675,26 @@ module internal PlanSchema =
                         Quantities = entry.Quantities
                 }
 
-                Some(PlanAction.Invoke(inv, leafDecl), (inv.StepId, entry.Descriptor.Method.Result))
+                Some(
+                    PlanAction.Invoke(inv, leafDecl, sortEntityRefs stepTaint),
+                    (inv.StepId, entry.Descriptor.Method.Result, stepTaint)
+                )
 
         let rec checkSteps
+            (enclosingTaint: Set<EntityRef>)
             (inScope: Map<string, IdlType option>)
+            (inScopeTaint: Map<string, Set<EntityRef>>)
             (steps: PlanStep list)
-            : PlanAction list * Map<string, IdlType option> =
+            : PlanAction list * Map<string, IdlType option> * Map<string, Set<EntityRef>> =
             steps
             |> List.fold
-                (fun (accActions, scope) step ->
+                (fun (accActions, scope, taintScope) step ->
                     match step with
                     | PlanStep.Call inv ->
-                        match checkInvocation scope inv with
-                        | Some(act, (sid, resType)) -> accActions @ [ act ], Map.add sid resType scope
-                        | None -> accActions, scope
+                        match checkInvocation enclosingTaint scope taintScope inv with
+                        | Some(act, (sid, resType, stepTaint)) ->
+                            accActions @ [ act ], Map.add sid resType scope, Map.add sid stepTaint taintScope
+                        | None -> accActions, scope, taintScope
                     | PlanStep.ParallelReads invs ->
                         if invs.IsEmpty then
                             faults.Add(
@@ -366,7 +702,7 @@ module internal PlanSchema =
                                     "ParallelReads must contain at least one invocation"
                             )
 
-                            accActions, scope
+                            accActions, scope, taintScope
                         else
                             // Every member of ParallelReads resolves holes against `scope` BEFORE the group (no sibling dependencies)
                             let memberResults =
@@ -380,16 +716,18 @@ module internal PlanSchema =
                                         )
                                     | _ -> ()
 
-                                    checkInvocation scope inv)
+                                    checkInvocation enclosingTaint scope taintScope inv)
 
                             let actions = memberResults |> List.choose (Option.map fst)
 
-                            let nextScope =
+                            let nextScope, nextTaint =
                                 memberResults
                                 |> List.choose (Option.map snd)
-                                |> List.fold (fun s (sid, rt) -> Map.add sid rt s) scope
+                                |> List.fold
+                                    (fun (s, ts) (sid, rt, st) -> Map.add sid rt s, Map.add sid st ts)
+                                    (scope, taintScope)
 
-                            accActions @ [ PlanAction.Sequence actions ], nextScope
+                            accActions @ [ PlanAction.Sequence actions ], nextScope, nextTaint
                     | PlanStep.Choose(cond, whenTrue, whenFalse) ->
                         match cond with
                         | ValueExpr.Literal(JBool _) -> ()
@@ -407,20 +745,23 @@ module internal PlanSchema =
                                         $"Choose condition references void step '{refStepId}'"
                                 )
                             | Some(Some prodType) ->
-                                match resolveTypePath idl prodType path with
+                                match resolveSlotPath idl prodType Optionality.Required path with
                                 | Error reason -> faults.Add(PlanValidationFault.NonBooleanCondition reason)
-                                | Ok TBool -> ()
-                                | Ok other ->
-                                    let rendered =
-                                        ContractProjection.typeText other |> Option.defaultValue (sprintf "%A" other)
-
+                                | Ok(SlotShape.Required TBool) -> ()
+                                | Ok otherSlot ->
                                     faults.Add(
                                         PlanValidationFault.NonBooleanCondition
-                                            $"Choose condition hole resolves to {rendered}, expected boolean"
+                                            $"Choose condition hole resolves to {describeSlot otherSlot}, expected boolean"
                                     )
 
-                        let trueActions, trueScope = checkSteps scope whenTrue
-                        let falseActions, falseScope = checkSteps scope whenFalse
+                        let condTaint = computeExprTaint taintScope cond
+                        let branchEnclosing = Set.union enclosingTaint condTaint
+
+                        let trueActions, trueScope, trueTaint =
+                            checkSteps branchEnclosing scope taintScope whenTrue
+
+                        let falseActions, falseScope, falseTaint =
+                            checkSteps branchEnclosing scope taintScope whenFalse
 
                         // Only steps present in BOTH arms with matching result types remain in scope after Choose;
                         // steps before Choose remain in scope.
@@ -428,13 +769,24 @@ module internal PlanSchema =
                             trueScope
                             |> Map.filter (fun k v -> scope.ContainsKey k || (falseScope |> Map.tryFind k = Some v))
 
+                        let mergedTaintAfter =
+                            mergedAfter
+                            |> Map.map (fun k _ ->
+                                match taintScope |> Map.tryFind k with
+                                | Some preTaint -> preTaint
+                                | None ->
+                                    let lt = trueTaint |> Map.tryFind k |> Option.defaultValue Set.empty
+                                    let rt = falseTaint |> Map.tryFind k |> Option.defaultValue Set.empty
+                                    Set.union lt rt)
+
                         let act =
                             PlanAction.Choose(cond, PlanAction.Sequence trueActions, PlanAction.Sequence falseActions)
 
-                        accActions @ [ act ], mergedAfter)
-                ([], inScope)
+                        accActions @ [ act ], mergedAfter, mergedTaintAfter)
+                ([], inScope, inScopeTaint)
 
-        let loweredSteps, finalScope = checkSteps Map.empty plan.Steps
+        let loweredSteps, finalScope, _ =
+            checkSteps Set.empty Map.empty Map.empty plan.Steps
 
         let seenOutputs = System.Collections.Generic.HashSet<string>()
 
@@ -449,7 +801,11 @@ module internal PlanSchema =
                     )
 
                 match expr with
-                | ValueExpr.Literal _ -> ()
+                | ValueExpr.Literal lit ->
+                    match Json.firstRenderFault true lit with
+                    | Some fault ->
+                        faults.Add(PlanValidationFault.InvalidOutputProjection(outName, RenderFault.describe fault))
+                    | None -> ()
                 | ValueExpr.Hole(refStepId, path) ->
                     match finalScope |> Map.tryFind refStepId with
                     | None ->
@@ -467,9 +823,16 @@ module internal PlanSchema =
                             )
                         )
                     | Some(Some prodType) ->
-                        match resolveTypePath idl prodType path with
+                        match resolveSlotPath idl prodType Optionality.Required path with
                         | Error reason -> faults.Add(PlanValidationFault.InvalidOutputProjection(outName, reason))
-                        | Ok _ -> ()
+                        | Ok(SlotShape.OmittedOptional inner) ->
+                            faults.Add(
+                                PlanValidationFault.InvalidOutputProjection(
+                                    outName,
+                                    $"output '{outName}' cannot bind optional field ({renderType inner}) to a required output slot"
+                                )
+                            )
+                        | Ok(SlotShape.Required _ | SlotShape.TaggedOption _) -> ()
 
                 PlanAction.Assign("out." + outName, expr))
 
@@ -676,6 +1039,7 @@ module ProgramProjector =
             | Error faults -> Error(ProjectionFault.PlanIdlInvalid faults)
 
     let private buildWitness
+        (planIdl: Idl)
         (methods: Map<string, MethodEntry>)
         : FullWitness<PlanNode, PlanAction, ValueExpr, PlanStore, RpcOp, RpcEffect> =
         let encodeOp (op: RpcOp) : string =
@@ -817,44 +1181,60 @@ module ProgramProjector =
                     | PlanAction.Assign(key, ValueExpr.Literal v) -> ActionView.Assign(key, Some v, None)
                     | PlanAction.Assign(key, hole) -> ActionView.Assign(key, None, Some hole)
                     | PlanAction.Choose(cond, t, f) -> ActionView.Choose(cond, t, f, None)
-                    | PlanAction.Invoke(_, decl) -> ActionView.Leaf decl
+                    | PlanAction.Invoke(_, decl, _) -> ActionView.Leaf decl
             Lower =
                 fun _ action (PlanStore bindings) ->
                     match action with
-                    | PlanAction.Invoke(inv, _) ->
+                    | PlanAction.Invoke(inv, _, programAuthors) ->
                         match methods |> Map.tryFind inv.Method with
                         | None -> LeafOutcome.Refuse("unknown-method:" + inv.Method)
                         | Some entry ->
+                            let declaredMap =
+                                entry.Descriptor.Method.Arguments |> List.map (fun a -> a.Name, a) |> Map.ofList
+
                             let resolvedArgs =
                                 (Ok [], inv.Arguments |> Map.toList)
                                 ||> List.fold (fun acc (argName, expr) ->
                                     match acc with
                                     | Error e -> Error e
                                     | Ok pairs ->
-                                        match expr with
-                                        | ValueExpr.Literal v -> Ok((argName, v) :: pairs)
-                                        | ValueExpr.Hole(sid, path) ->
-                                            match bindings |> Map.tryFind sid with
-                                            | None -> Error $"unbound hole step '{sid}'"
-                                            | Some sv ->
-                                                PlanSchema.readJsonPath sv path
-                                                |> Result.map (fun rv -> (argName, rv) :: pairs))
+                                        match declaredMap |> Map.tryFind argName with
+                                        | None -> Error $"undeclared argument '{argName}'"
+                                        | Some argDecl ->
+                                            match expr with
+                                            | ValueExpr.Literal v -> Ok((argName, v) :: pairs)
+                                            | ValueExpr.Hole(sid, path) ->
+                                                match bindings |> Map.tryFind sid with
+                                                | None -> Error $"unbound hole step '{sid}'"
+                                                | Some sv ->
+                                                    PlanSchema.resolveUntypedStoreArg planIdl sv path argDecl
+                                                    |> Result.map (function
+                                                        | Some rv -> (argName, rv) :: pairs
+                                                        | None -> pairs))
 
                             match resolvedArgs with
                             | Error reason -> LeafOutcome.Refuse reason
                             | Ok pairs ->
-                                match Request.ofJson entry.Descriptor (JObj pairs) with
+                                let sortedPairs =
+                                    pairs |> List.sortWith (fun (a, _) (b, _) -> String.CompareOrdinal(a, b))
+
+                                match Request.ofJson entry.Descriptor (JObj sortedPairs) with
                                 | Error err -> LeafOutcome.Refuse(DecodeError.render err)
                                 | Ok admitted ->
                                     match Request.write entry.Descriptor admitted with
                                     | Error reason -> LeafOutcome.Refuse reason
                                     | Ok canonicalBody ->
+                                        let effectiveAuthors =
+                                            Set.union (Set.ofList programAuthors) (PlanSchema.intrinsicAuthors entry)
+                                            |> PlanSchema.sortEntityRefs
+
                                         LeafOutcome.Emit {
                                             StepId = inv.StepId
                                             Method = entry.Name
                                             EffectKind = entry.EffectKind
                                             Destination = destinationLabel entry.Destination
                                             CanonicalArguments = canonicalBody
+                                            ProgramAuthors = effectiveAuthors
                                         }
                     | _ -> LeafOutcome.Decline
             Describe =
@@ -863,7 +1243,7 @@ module ProgramProjector =
                     | PlanAction.Sequence xs -> $"sequence({xs.Length})"
                     | PlanAction.Assign(key, _) -> $"assign({key})"
                     | PlanAction.Choose _ -> "choose"
-                    | PlanAction.Invoke(inv, _) -> $"rpc({inv.StepId}:{inv.Method})"
+                    | PlanAction.Invoke(inv, _, _) -> $"rpc({inv.StepId}:{inv.Method})"
             Encode = PlanSchema.encodePlanAction
             Decode =
                 fun _ ->
@@ -881,6 +1261,8 @@ module ProgramProjector =
             Destination = _.Destination
             Encode =
                 fun eff ->
+                    let sortedAuthors = PlanSchema.sortEntityRefs eff.ProgramAuthors
+
                     let fields = [
                         yield "arguments", JStr eff.CanonicalArguments
                         match eff.Destination with
@@ -888,6 +1270,8 @@ module ProgramProjector =
                         | None -> ()
                         yield "kind", JStr eff.EffectKind
                         yield "method", JStr eff.Method
+                        if not sortedAuthors.IsEmpty then
+                            yield "programAuthors", JArr(sortedAuthors |> List.map PolicyCodec.encodeEntityRef)
                         yield "stepId", JStr eff.StepId
                     ]
 
@@ -899,8 +1283,31 @@ module ProgramProjector =
                         let find k =
                             fields |> List.tryPick (fun (name, v) -> if name = k then Some v else None)
 
-                        match find "stepId", find "method", find "kind", find "arguments" with
-                        | Some(JStr sid), Some(JStr m), Some(JStr k), Some(JStr args) ->
+                        let decodeAuthors () =
+                            match find "programAuthors" with
+                            | None -> Ok []
+                            | Some(JArr items) ->
+                                (Ok [], items)
+                                ||> List.fold (fun acc item ->
+                                    match acc with
+                                    | Error e -> Error e
+                                    | Ok refs ->
+                                        match PolicyCodec.decodeEntityRef "$.programAuthors" item with
+                                        | Ok r -> Ok(r :: refs)
+                                        | Error detail ->
+                                            Error {
+                                                Class = "malformed-effect"
+                                                Detail = detail
+                                            })
+                                |> Result.map PlanSchema.sortEntityRefs
+                            | Some _ ->
+                                Error {
+                                    Class = "malformed-effect"
+                                    Detail = "programAuthors must be an array of EntityRef objects"
+                                }
+
+                        match find "stepId", find "method", find "kind", find "arguments", decodeAuthors () with
+                        | Some(JStr sid), Some(JStr m), Some(JStr k), Some(JStr args), Ok authors ->
                             let dest =
                                 match find "destination" with
                                 | Some(JStr d) -> Some d
@@ -912,7 +1319,9 @@ module ProgramProjector =
                                 EffectKind = k
                                 Destination = dest
                                 CanonicalArguments = args
+                                ProgramAuthors = authors
                             }
+                        | _, _, _, _, Error err -> Error err
                         | _ ->
                             Error {
                                 Class = "malformed-effect"
@@ -1205,7 +1614,7 @@ module ProgramProjector =
                                             else
                                                 let forwardArgs =
                                                     entry.Descriptor.Method.Arguments
-                                                    |> List.map (fun a -> a.Name, a.Type)
+                                                    |> List.map (fun a -> a.Name, a)
                                                     |> Map.ofList
 
                                                 (Ok(), comp.Arguments |> Map.toList)
@@ -1213,10 +1622,31 @@ module ProgramProjector =
                                                     match acc with
                                                     | Error e -> Error e
                                                     | Ok() ->
-                                                        let expectedType = targetArgs.[targetArgName].Type
+                                                        let targetArg = targetArgs.[targetArgName]
+
+                                                        let expectedSlot =
+                                                            PlanSchema.classifySlot
+                                                                mergedTypeIdl
+                                                                targetArg.Type
+                                                                targetArg.Opt
 
                                                         match binding with
-                                                        | CompensationValue.Literal _ -> Ok()
+                                                        | CompensationValue.Literal lit ->
+                                                            match
+                                                                PlanSchema.validateArgumentLiteral
+                                                                    target.Descriptor.Document.Declaration
+                                                                    targetArg
+                                                                    lit
+                                                            with
+                                                            | Ok() -> Ok()
+                                                            | Error detail ->
+                                                                Error(
+                                                                    ProjectionFault.InvalidCompensationBinding(
+                                                                        entry.Name,
+                                                                        comp.CompensatingMethod,
+                                                                        detail
+                                                                    )
+                                                                )
                                                         | CompensationValue.FromArgument [] ->
                                                             Error(
                                                                 ProjectionFault.InvalidCompensationBinding(
@@ -1235,33 +1665,52 @@ module ProgramProjector =
                                                                         $"forward method '{entry.Name}' has no argument '{argHead}'"
                                                                     )
                                                                 )
-                                                            | Some headType ->
-                                                                match
-                                                                    PlanSchema.resolveTypePath
-                                                                        mergedTypeIdl
-                                                                        headType
-                                                                        argTail
-                                                                with
-                                                                | Error reason ->
+                                                            | Some forwardArg ->
+                                                                if
+                                                                    (forwardArg.Opt = Optionality.Optional
+                                                                     || (PlanSchema.tryUnwrapOptionUnion
+                                                                             mergedTypeIdl
+                                                                             forwardArg.Type)
+                                                                         .IsSome)
+                                                                    && not argTail.IsEmpty
+                                                                then
                                                                     Error(
                                                                         ProjectionFault.InvalidCompensationBinding(
                                                                             entry.Name,
                                                                             comp.CompensatingMethod,
-                                                                            reason
+                                                                            $"forward argument '{argHead}' is optional and cannot be dereferenced further"
                                                                         )
                                                                     )
-                                                                | Ok resolved when
-                                                                    PlanSchema.typesCompatible resolved expectedType
-                                                                    ->
-                                                                    Ok()
-                                                                | Ok _ ->
-                                                                    Error(
-                                                                        ProjectionFault.InvalidCompensationBinding(
-                                                                            entry.Name,
-                                                                            comp.CompensatingMethod,
-                                                                            $"argument path '{argHead}' type does not match compensating parameter '{targetArgName}'"
+                                                                else
+                                                                    match
+                                                                        PlanSchema.resolveSlotPath
+                                                                            mergedTypeIdl
+                                                                            forwardArg.Type
+                                                                            forwardArg.Opt
+                                                                            argTail
+                                                                    with
+                                                                    | Error reason ->
+                                                                        Error(
+                                                                            ProjectionFault.InvalidCompensationBinding(
+                                                                                entry.Name,
+                                                                                comp.CompensatingMethod,
+                                                                                reason
+                                                                            )
                                                                         )
-                                                                    )
+                                                                    | Ok resolvedSlot when
+                                                                        PlanSchema.slotsCompatible
+                                                                            resolvedSlot
+                                                                            expectedSlot
+                                                                        ->
+                                                                        Ok()
+                                                                    | Ok resolvedSlot ->
+                                                                        Error(
+                                                                            ProjectionFault.InvalidCompensationBinding(
+                                                                                entry.Name,
+                                                                                comp.CompensatingMethod,
+                                                                                $"argument path '{argHead}' ({PlanSchema.describeSlot resolvedSlot}) does not match compensating parameter '{targetArgName}' ({PlanSchema.describeSlot expectedSlot})"
+                                                                            )
+                                                                        )
                                                         | CompensationValue.FromResult resPath ->
                                                             match entry.Descriptor.Method.Result with
                                                             | None ->
@@ -1274,9 +1723,10 @@ module ProgramProjector =
                                                                 )
                                                             | Some resType ->
                                                                 match
-                                                                    PlanSchema.resolveTypePath
+                                                                    PlanSchema.resolveSlotPath
                                                                         mergedTypeIdl
                                                                         resType
+                                                                        Optionality.Required
                                                                         resPath
                                                                 with
                                                                 | Error reason ->
@@ -1287,16 +1737,18 @@ module ProgramProjector =
                                                                             reason
                                                                         )
                                                                     )
-                                                                | Ok resolved when
-                                                                    PlanSchema.typesCompatible resolved expectedType
+                                                                | Ok resolvedSlot when
+                                                                    PlanSchema.slotsCompatible
+                                                                        resolvedSlot
+                                                                        expectedSlot
                                                                     ->
                                                                     Ok()
-                                                                | Ok _ ->
+                                                                | Ok resolvedSlot ->
                                                                     Error(
                                                                         ProjectionFault.InvalidCompensationBinding(
                                                                             entry.Name,
                                                                             comp.CompensatingMethod,
-                                                                            $"result path type does not match compensating parameter '{targetArgName}'"
+                                                                            $"result path ({PlanSchema.describeSlot resolvedSlot}) does not match compensating parameter '{targetArgName}' ({PlanSchema.describeSlot expectedSlot})"
                                                                         )
                                                                     ))
 
@@ -1318,7 +1770,7 @@ module ProgramProjector =
                                 with
                                 | Error fault -> Error fault
                                 | Ok(planIdl, checkedPlanIdl) ->
-                                    let witness = buildWitness provisionalMap
+                                    let witness = buildWitness planIdl provisionalMap
 
                                     let identities = documents |> List.map _.Identity |> PlanSchema.sortStringsOrdinal
 
@@ -1348,7 +1800,7 @@ module ProgramProjector =
         PlanSchema.validateAndLower vocabulary.PlanIdl vocabulary.Methods plan
 
     /// Build a `Fuaran.Program.Runtime.EffectRegistry` pre-populated with every callable method in `vocabulary` and
-    /// gated by `Fuaran.Policy.PolicyEvaluator.toCoreGate`.
+    /// gated by `Fuaran.Policy` across all transitive `ProgramAuthors` and UTF-8 `PayloadBytes`.
     let effectRegistry
         (vocabulary: ContractVocabulary)
         (policy: PolicyDocument)
@@ -1363,33 +1815,54 @@ module ProgramProjector =
                 (fun reg (_, entry) -> EffectRegistry.register entry.EffectKind perform reg)
                 EffectRegistry.denyAll<int64 option, RpcEffect>
 
-        let coreGate =
-            PolicyEvaluator.toCoreGate<int64 option, string, RpcEffect> policy (fun nowOpt _kind eff ->
-                let argsVal =
-                    match Canonical.read eff.CanonicalArguments with
-                    | Ok j -> j
-                    | Error _ -> JObj []
+        let coreGate: PolicyGate<int64 option, string, RpcEffect> = {
+            Policy = policy.PolicyId
+            Decide =
+                fun nowOpt _kind eff ->
+                    let argsVal =
+                        match Canonical.read eff.CanonicalArguments with
+                        | Ok j -> j
+                        | Error _ -> JObj []
 
-                let classes, dest, author =
-                    match vocabulary.Methods |> Map.tryFind eff.Method with
-                    | Some entry ->
-                        entry.ActionClasses, entry.Destination, AnswerTrust.toProgramAuthor entry.AnswerTrust
-                    | None -> [], RequestDestination.Absent, None
+                    let classes, dest, intrinsicSet =
+                        match vocabulary.Methods |> Map.tryFind eff.Method with
+                        | Some entry -> entry.ActionClasses, entry.Destination, PlanSchema.intrinsicAuthors entry
+                        | None -> [], RequestDestination.Absent, Set.empty
 
-                {
-                    Principal = principal
-                    Action = { Id = eff.Method; Classes = classes }
-                    Resource = resource
-                    Context = {
-                        Arguments = argsVal
-                        Destination = dest
-                        PayloadBytes = eff.CanonicalArguments.Length
-                        Now = nowOpt
-                        ProgramAuthor = author
-                    }
-                    WindowCounters = Map.empty
-                    Grant = None
-                    ConsumedGrantIds = Set.empty
-                })
+                    let effectiveAuthors =
+                        Set.union (Set.ofList eff.ProgramAuthors) intrinsicSet
+                        |> PlanSchema.sortEntityRefs
+
+                    let authorSlots =
+                        if effectiveAuthors.IsEmpty then
+                            [ None ]
+                        else
+                            effectiveAuthors |> List.map Some
+
+                    let payloadBytes = PlanSchema.utf8PayloadBytes eff.CanonicalArguments
+
+                    let verdicts =
+                        authorSlots
+                        |> List.map (fun authorOpt ->
+                            let req: PolicyRequest = {
+                                Principal = principal
+                                Action = { Id = eff.Method; Classes = classes }
+                                Resource = resource
+                                Context = {
+                                    Arguments = argsVal
+                                    Destination = dest
+                                    PayloadBytes = payloadBytes
+                                    Now = nowOpt
+                                    ProgramAuthor = authorOpt
+                                }
+                                WindowCounters = Map.empty
+                                Grant = None
+                                ConsumedGrantIds = Set.empty
+                            }
+
+                            PolicyEvaluator.evaluate policy req)
+
+                    PolicyVerdict.all verdicts |> PolicyVerdict.toCoreDecision
+        }
 
         EffectRegistry.withPolicyGate coreGate withPerformers

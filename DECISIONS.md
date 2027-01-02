@@ -1995,3 +1995,69 @@ diagnostics, and multi-table composition gaps on the open `0.4.0` draft slot:
   mount each table under its own non-root prefix).
 - Reading `ServerTable` fields via reflection from `Fuaran.RPC.AspNetCore`: rejected — `Server.contracts` and
   `Server.routes` are clean, pure, Fable-portable public accessors in `Fuaran.RPC.Server` with zero reflection fragility.
+
+## D75 — `Fuaran.RPC.Program` propagates transitive data and `Choose` provenance taint, validates literals and directional optionality directly, accounts for `NeedsApproval`/`Choose` window counters and UTF-8 `PayloadBytes`, and reports consumed grant nonces and partial counters; D59 and D72 amended (2027-01-02, fuaran-core#1032)
+
+**Decided.** `Fuaran.RPC.Program` (`Types.fs`, `Projection.fs`, `CoSigning.fs`, and `Execution.fs`) closes six
+co-signing, type-checking, and policy-accounting gaps on the open `0.4.0` draft slot:
+
+1. **Transitive dataflow-hole and `Choose`-condition provenance taint propagation (amending D59).**
+   - Each step's effective `Fuaran.Policy` `ProgramAuthor` taint is computed as a closed `Set<EntityRef>` (rendered in
+     canonical ordinal `(EntityType, Id)` order as `EntityRef list`) combining the method's own lowered `AnswerTrust`
+     (`ForeignParty` for `Author.Party` or `AnswerTrust.Untrusted`, `Agent` for `AnswerTrust.Agent`, empty for
+     `AnswerTrust.FirstParty`), the transitive taint sets of every `ValueExpr.Hole` consumed in its arguments, and the
+     taint sets of every enclosing `PlanStep.Choose` condition hole.
+   - `PlanAction.Invoke` and `RpcEffect` carry `ProgramAuthors: EntityRef list` (canonically encoded and decoded on
+     `EffectWitness`), and `ProgramProjector.effectRegistry`, `PlanGate.evaluatePolicy`, and `ProgramExecutor` evaluate
+     `Fuaran.Policy` across every tainting `EntityRef` via monotone `PolicyVerdict` conjunction (`Deny > NeedsApproval >
+     Allow`) while advancing `WindowCounters` at most once per step.
+   - Both preflight `verifyAtomicGrant` and runtime concrete grant presentation reject self-approval
+     (`PlanRefusal.SelfApprovalRefused`) whenever the resolved approver matches `context.Principal` or any transitive
+     `ForeignParty` or `Agent` taint author.
+
+2. **Exact preflight `(IdlType, ArgumentConstraint)` literal validation and directional optionality subtyping (amending D59 and D72).**
+   - Synthetic `sampleJsonForType` placeholder generation is removed. Every `ValueExpr.Literal` (during
+     `PlanGate.validate` / `ProgramProjector.lowerPlanAction`) and every `CompensationValue.Literal` (during
+     `ProgramProjector.projectWith`) is validated directly against `(arg.Type, arg.Constraint)` and canonical JSON
+     renderability through `Fuaran.Core.Idl` `Decode.valueStrictDetailed` and `Encode.encodeNode`, supporting applied
+     generic `TRecord` and `TUnion` types even when sibling arguments are holes or missing.
+   - Hole and compensation path resolution preserves terminal optionality across both `Optionality.Optional` wire
+     fields/parameters and applied `Option<T>` (`Some { value: T } | None`) tagged unions, enforcing directional
+     subtyping (`T -> T`, `T -> Option<T>`, and `Option<T> -> Option<T>`, while statically refusing `Option<T> -> T`,
+     optional boolean `Choose` condition holes, and bare omitted-member optional fields projected into required output
+     slots) and performing matching runtime omission, `Some`/`None` wrapping, and `OmitDefault` restoration.
+
+3. **`WindowCounters` simulation across `NeedsApproval` and `Choose`, plus Fable-portable UTF-8 `PayloadBytes` (amending D59).**
+   - `PlanGate.evaluatePolicy` walks `plan.Steps` structurally rather than flattening `reachableInvocations`: simulated
+     `WindowCounters` advance on both `Allow` and `NeedsApproval` leaves (simulating grant presentation against the
+     step's `previewDigest` to run `Fuaran.Policy`'s exact window clauses), and mutually exclusive `PlanStep.Choose`
+     arms evaluate from the same pre-branch counters and merge by pointwise maximum per `clauseId` (`Count`,
+     `Quantity`, and `LastAt`).
+   - All three `PayloadBytes` sites (`PlanGate.evaluatePolicy`, `ProgramExecutor`, and `ProgramProjector.effectRegistry`)
+     count UTF-8 bytes via `Fuaran.Core.Hash.utf8ByteCount` (clamped to `Int32.MaxValue`) instead of UTF-16
+     `String.Length`, giving identical zero-allocation byte counts on `.NET` and Fable / Node.
+
+4. **Dynamic runtime grant verification and outcome reporting (amending D59).**
+   - `PlanGate.evaluatePolicyWithSecondary` and `ProgramExecutor.executeWithSecondary` compose an optional tighten-only
+     secondary `PolicyRequest -> PolicyVerdict` gate (skipped on hole-bearing steps during static preflight and
+     evaluated on concrete hole-resolved arguments at runtime), with `evaluatePolicy` and `execute` delegating to them.
+     When any runtime concrete step triggers `PolicyVerdict.NeedsApproval`, `ProgramExecutor` lazily verifies
+     `context.Grant` through `verifyAtomicGrant` (or pauses cleanly as `PlanOutcome.NeedsApproval` when no grant was
+     supplied and no `WritesHost` mutation has committed yet).
+   - `PlanOutcome.NeedsApproval` now carries a `PausedPlan` record (`PlanDigest`, `PolicyHash`, `GatedSteps`,
+     `Footprint`, `UpdatedCounters`, `ConsumedGrantNonce`), `SettledPlan` gains `ConsumedGrantNonce: string option`, and
+     `FaultedPlan` gains `UpdatedCounters: Map<string, WindowCounter>` and `ConsumedGrantNonce: string option` so
+     callers can retire single-use grant nonces against replay and persist partial counter updates even when a later
+     step faults.
+
+**Considered.**
+- Collapsing step taint to a single `EntityRef option` (`AnswerTrust`): rejected — a step consuming holes from both an
+  `Agent` and a `ForeignParty` (or two distinct `ForeignParty` principals) would overwrite one author with the other,
+  allowing a looser `PrincipalCeiling` or a self-approving upstream party to slip past a stricter taint source; a
+  `Set<EntityRef>` powerset lattice preserves every taint source without double-incrementing `WindowCounters`.
+- Calling `System.Text.Encoding.UTF8.GetByteCount`: rejected — `System.Text.Encoding` is not available in Fable 5,
+  whereas `Fuaran.Core.Hash.utf8ByteCount` is already in the restore graph, runs identically on `.NET` and Fable / Node,
+  allocates no byte array, and matches `Encoding.UTF8.GetByteCount` byte for byte.
+- Widening `PlanExecutionContext` with a required `SecondaryGate` field: rejected — keeping `PlanExecutionContext`
+  unchanged and adding `PlanGate.evaluatePolicyWithSecondary` and `ProgramExecutor.executeWithSecondary` preserves
+  source compatibility for callers constructing `PlanExecutionContext` with primary `PolicyDocument` evaluation alone.

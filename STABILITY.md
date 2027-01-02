@@ -120,9 +120,28 @@ graceful stream termination, `Response.HasStarted` guards, `ILoggerFactory` logg
 route scoping) over `Fuaran.RPC.Server`, and raises the specification pin
 to `0.6.0` with closed parameterised `records` and `unions` (`Option<T>`, `Page<T>`), RFC 9110 `Accept` / `Content-Type`
 grammar and CBOR depth-513 check-order alignment, `request/traceparent` corpus certification, and strict wire-subset
-validation at `ContractDocument.read`
-(DECISIONS D60, D61, D62, D63, D64, D65, D66, D67, D68, D69, D70, D71, D72, D73, D74). No existing monomorphic method or
+validation at `ContractDocument.read`, and hardens `Fuaran.RPC.Program` with transitive data/control-flow provenance
+taint (`PlanAction.Invoke`, `RpcEffect.ProgramAuthors`), direct `(IdlType, ArgumentConstraint)` literal and directional
+optionality validation, `NeedsApproval` and pointwise-max `Choose` `WindowCounters` accounting, UTF-8 `PayloadBytes`,
+dynamic `executeWithSecondary` / `evaluatePolicyWithSecondary` grant verification, and `PausedPlan`,
+`ConsumedGrantNonce`, and partial `FaultedPlan.UpdatedCounters` outcome reporting
+(DECISIONS D60, D61, D62, D63, D64, D65, D66, D67, D68, D69, D70, D71, D72, D73, D74, D75). No existing monomorphic method or
 corpus-pinned wire value changes its bytes.
+
+- **`Fuaran.RPC.Program` — transitive data and `Choose` provenance taint, exact `(IdlType, ArgumentConstraint)` literal and directional optionality validation, `NeedsApproval`/`Choose` `WindowCounters` accounting, UTF-8 `PayloadBytes`, dynamic grant verification, and consumed-nonce / partial-counter outcome reporting**
+  (`fuaran-core#1032`, DECISIONS D75, amending D59 and D72). Breaking on the untagged `0.4.0` draft: `RpcEffect` gains
+  `ProgramAuthors: EntityRef list`, `PlanAction.Invoke` widens to
+  `Invoke of invocation: RpcInvocation * declaration: LeafDeclaration * programAuthors: EntityRef list`,
+  `PlanOutcome.NeedsApproval` changes from a 4-tuple to `NeedsApproval of PausedPlan` (`PlanDigest`, `PolicyHash`,
+  `GatedSteps`, `Footprint`, `UpdatedCounters`, `ConsumedGrantNonce`), `SettledPlan` gains
+  `ConsumedGrantNonce: string option`, `FaultedPlan` gains `UpdatedCounters: Map<string, WindowCounter>` and
+  `ConsumedGrantNonce: string option`, and unsound plans or compensations previously admitted through placeholder
+  sampling, `Option<T> -> T` bindings, laundered upstream `ForeignParty`/`Agent` taint, unadvanced `NeedsApproval`
+  window counters, or UTF-16 `PayloadBytes` under-counting are now refused before step 1 runs (while mutually exclusive
+  `PlanStep.Choose` branches combine `WindowCounters` by pointwise maximum instead of summing sequentially). Additive:
+  `PlanGate.evaluatePolicyWithSecondary` and `ProgramExecutor.executeWithSecondary` compose a tighten-only secondary
+  `PolicyRequest -> PolicyVerdict` gate on concrete runtime arguments and verify `context.Grant` lazily via
+  `verifyAtomicGrant` when dynamic hole evaluation triggers `NeedsApproval`.
 
 - **`Fuaran.RPC.AspNetCore` and `Fuaran.RPC.Server` — Kestrel body-limit safety, raw-path `?`/`#` and `X-Forwarded-Prefix` routing, `ClaimsPrincipal` `$watch` identity, `401` + `WWW-Authenticate` challenges, `ApplicationStopping` graceful streaming, `Response.HasStarted` / `ILoggerFactory` hardening, and root `"/"` multi-table route scoping**
   (`fuaran-core#1031`, DECISIONS D74, amending D71 and D73). Breaking on the untagged `0.4.0` draft:

@@ -181,6 +181,9 @@ type RpcEffect = {
     EffectKind: string
     Destination: string option
     CanonicalArguments: string
+    /// Effective transitive `Fuaran.Policy` `ProgramAuthor` entities (`Agent` and `ForeignParty`) inherited from the
+    /// invoked method, its dataflow-hole dependencies, and any enclosing `Choose` condition holes.
+    ProgramAuthors: EntityRef list
 }
 
 /// State-axis operation carrier for `Fuaran.Program.Bounded` plan verification and undo classification.
@@ -207,7 +210,7 @@ and [<RequireQualifiedAccess>] PlanAction =
     | Sequence of members: PlanAction list
     | Assign of key: string * expr: ValueExpr
     | Choose of condition: ValueExpr * whenTrue: PlanAction * whenFalse: PlanAction
-    | Invoke of invocation: RpcInvocation * declaration: LeafDeclaration
+    | Invoke of invocation: RpcInvocation * declaration: LeafDeclaration * programAuthors: EntityRef list
 
 /// Closed projected vocabulary pairing the `Fuaran.Program.Bounded` full witness and companion `Fuaran.Core.Idl` schema.
 type ContractVocabulary = {
@@ -423,8 +426,26 @@ type SettledPlan = {
     PolicyHash: PolicyHash
     /// Updated fixed-window policy counters after admission.
     UpdatedCounters: Map<string, WindowCounter>
+    /// Single-use `ApprovalGrant` nonce consumed during admission or dynamic step authorization (`None` when no grant was consumed).
+    ConsumedGrantNonce: string option
     /// Pre-evaluated worst-case footprint of the plan.
     Footprint: PlanFootprint
+}
+
+/// Structured report when plan execution pauses awaiting a single atomic `ApprovalGrant` before any host mutation runs.
+type PausedPlan = {
+    /// Domain-separated `sha256:` whole-plan digest to be co-signed by an `ApprovalGrant`.
+    PlanDigest: string
+    /// Content hash of the `Fuaran.Policy` document under which the plan was evaluated.
+    PolicyHash: PolicyHash
+    /// Identifiers of steps requiring approval.
+    GatedSteps: string list
+    /// Pre-evaluated worst-case footprint of the plan.
+    Footprint: PlanFootprint
+    /// Fixed-window policy counters reflecting any read-only prefix admitted before the pause.
+    UpdatedCounters: Map<string, WindowCounter>
+    /// Single-use `ApprovalGrant` nonce consumed (`None` while paused awaiting approval).
+    ConsumedGrantNonce: string option
 }
 
 /// Structured report when an admitted plan faults mid-run and triggers reverse-order prefix compensation.
@@ -441,6 +462,10 @@ type FaultedPlan = {
     Compensations: CompensationReceipt list
     /// Whole-plan digest.
     PlanDigest: string
+    /// Updated fixed-window policy counters reflecting steps admitted before the fault.
+    UpdatedCounters: Map<string, WindowCounter>
+    /// Single-use `ApprovalGrant` nonce consumed before the fault (`None` when no grant was consumed).
+    ConsumedGrantNonce: string option
 }
 
 /// Complete outcome of single-turn `Fuaran.RPC.Program` execution.
@@ -448,9 +473,9 @@ type FaultedPlan = {
 type PlanOutcome =
     /// Plan passed all pre-execution checks and settled to its projected final `Output` in one turn.
     | Settled of SettledPlan
-    /// Plan contains one or more approval-gated leaves and no grant was supplied; zero steps ran.
-    | NeedsApproval of planDigest: string * policyHash: PolicyHash * gatedSteps: string list * footprint: PlanFootprint
-    /// Plan failed validation, budget, policy, or `ApprovalGrant` verification before step 1; zero steps ran.
+    /// Plan contains one or more approval-gated leaves and no grant was supplied; zero `WritesHost` mutations ran.
+    | NeedsApproval of PausedPlan
+    /// Plan failed validation, budget, policy, or `ApprovalGrant` verification before any `WritesHost` mutation ran.
     | Refused of refusal: PlanRefusal
     /// Plan was admitted, faulted at a step mid-run, and executed reverse-order compensation over the committed prefix.
     | Faulted of FaultedPlan

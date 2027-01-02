@@ -53,13 +53,13 @@ let private versionsOf (nuspec: XDocument) (id: string) : string list =
     |> List.map (Packed.attribute "version")
 
 let private packLock = obj ()
+let private packedInSession = System.Collections.Generic.HashSet<string>()
 
 let private ensurePacked (id: string) : string =
     lock packLock (fun () ->
         let packOut = Path.Combine(Packed.root.Value, "artifacts", "pack")
-        let path = Path.Combine(packOut, $"{id}.{Packed.version ()}.nupkg")
 
-        if not (File.Exists path) then
+        if packedInSession.Add id then
             Directory.CreateDirectory packOut |> ignore
             let project = Path.Combine(Packed.root.Value, "src", id, $"{id}.fsproj")
 
@@ -164,6 +164,12 @@ let programCases: Case list = [
         let backslashes = entries |> List.filter (fun e -> e.Contains('\\'))
         equal expect "entries containing backslashes" [] backslashes
         let compiled, missing = Packed.fableSources ProgramPackageId
-        expect "the project compiles sources" (not compiled.IsEmpty)
+
+        equal
+            expect
+            "Fuaran.RPC.Program packed fable sources in compile order"
+            [ "Types.fs"; "Projection.fs"; "CoSigning.fs"; "Execution.fs" ]
+            compiled
+
         equal expect "the entries missing from the package" [] missing
 ]

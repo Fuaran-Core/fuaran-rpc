@@ -397,17 +397,29 @@ let plan: RpcPlan = {
 let! outcome = ProgramExecutor.execute vocabulary invoker context plan
 ```
 
-- **Closed witness and `Idl` projection.** Callable (`call`) methods project deterministically to `fuaran.rpc/<Contract>.<method>`
-  effect kinds, structural policy classes (`rpc:pure`, `rpc:reads-host`, `rpc:mutates-host`, `rpc:external-egress`,
-  `rpc:party-author` plus declared `Authority`), `AnswerTrust` provenance lowered by the method's `author` (never
-  raised), and a checked `Fuaran.Core.Idl` plan schema with typed `RpcHoleOrLiteral<'T>` holes.
-- **Zero raw intermediate exposure.** Intermediate step answers stay sealed inside `PlanStore` to satisfy downstream
+- **Closed witness, exact preflight validation, and `Idl` projection.** Callable (`call`) methods project
+  deterministically to `fuaran.rpc/<Contract>.<method>` effect kinds, structural policy classes (`rpc:pure`,
+  `rpc:reads-host`, `rpc:mutates-host`, `rpc:external-egress`, `rpc:party-author` plus declared `Authority`),
+  `AnswerTrust` provenance lowered by the method's `author` (never raised), and a checked `Fuaran.Core.Idl` plan schema
+  with typed `RpcHoleOrLiteral<'T>` holes. Every `ValueExpr.Literal` and `CompensationValue.Literal` is validated
+  directly against `(IdlType, ArgumentConstraint)` and canonical renderability before step 1 runs, and hole/compensation
+  bindings enforce directional optionality subtyping (`T -> T`, `T -> Option<T>`, and `Option<T> -> Option<T>`, refusing
+  `Option<T> -> T`).
+- **Transitive provenance taint and zero raw intermediate exposure.** Upstream `Author.Party` (`ForeignParty`) and
+  `AnswerTrust.Agent` (`Agent`) provenance propagates transitively across both `ValueExpr.Hole` data dependencies and
+  enclosing `PlanStep.Choose` condition holes into `Fuaran.Policy` evaluations (`ProgramAuthors`), `EffectRegistry`
+  gates, and non-self-approval checks. Intermediate step answers stay sealed inside `PlanStore` to satisfy downstream
   holes and compensations; `SettledPlan.Output` carries only the plan's declared `Outputs`.
-- **Pre-execution `Budget` and single atomic `ApprovalGrant` gate.** Worst-case step, call, mutation, egress and
-  host-declared unit ceilings (`Fuaran.Program.Bounded.Budget`) and `Fuaran.Policy` are evaluated across every reachable
-  branch before step 1 runs. Any `Deny` leaf refuses the plan before step 1; multiple `NeedsApproval` leaves pause once
-  and admit execution under one digest-bound `Fuaran.Policy.ApprovalGrant` (`fuaran-core-v1\0` / `fuaran-grant-v1\0`),
-  refusing worker keys, tampered digests, replayed nonces and self-approvals.
+- **Pre-execution `Budget`, `WindowCounters`, UTF-8 `PayloadBytes`, and single atomic `ApprovalGrant` gate.**
+  Worst-case step, call, mutation, egress and host-declared unit ceilings (`Fuaran.Program.Bounded.Budget`) and
+  `Fuaran.Policy` (counting UTF-8 `PayloadBytes`, advancing simulated `WindowCounters` across both `Allow` and
+  `NeedsApproval` leaves, and combining mutually exclusive `Choose` arms by pointwise maximum) are evaluated across
+  every reachable branch before step 1 runs. Any `Deny` leaf refuses the plan before step 1; one or more `NeedsApproval`
+  leaves pause as `PlanOutcome.NeedsApproval` (`PausedPlan`) and admit execution under one digest-bound
+  `Fuaran.Policy.ApprovalGrant` (`fuaran-core-v1\0` / `fuaran-grant-v1\0`, verified statically or lazily on dynamic
+  hole clauses via `ProgramExecutor.executeWithSecondary`), refusing worker keys, tampered digests, replayed nonces and
+  self-approvals and reporting `ConsumedGrantNonce` and `UpdatedCounters` across `SettledPlan`, `PausedPlan`, and
+  `FaultedPlan`.
 - **Bounded parallel read fan-out and prefix-only reverse-order compensation.** Independent `ReadsHost` branches run
   concurrently up to `MaxReadConcurrency` and merge in declaration order (`WritesHost` inside `ParallelReads` is
   statically refused); when a later step faults, committed `WritesHost` steps with a declared `CompensationSpec` run

@@ -5,6 +5,7 @@ namespace Fuaran.RPC.Program
 
 open System
 open Fuaran.Core
+open Fuaran.Core.Idl
 open Fuaran.Policy
 open Fuaran.RPC
 
@@ -90,12 +91,34 @@ module ProgramExecutor =
     }
 
     type private ExecutionState = {
-        Bindings: Map<string, JVal>
+        Bindings: Map<string, IdlType * JVal>
+        StepTaints: Map<string, Set<EntityRef>>
         ExecutedSteps: string list
         WindowCounters: Map<string, WindowCounter>
+        VerifiedGrant: (VerifiedApprovalGrant * EntityRef option) option
+        ConsumedGrantNonce: string option
+        HasCommittedMutation: bool
         /// Stack in reverse completion order (`head` = most recently committed `WritesHost` step).
         Compensations: PreparedCompensation list
     }
+
+    type private ConcretePolicyResult =
+        | StepAdmitted of
+            updatedCounters: Map<string, WindowCounter> *
+            verifiedGrant: (VerifiedApprovalGrant * EntityRef option) option *
+            consumedNonce: string option
+        | StepNeedsApprovalPause of stepId: string
+        | StepGrantRefused of refusal: PlanRefusal
+        | StepPolicyDenied of guidance: DenialGuidance
+
+    type private StepAbort =
+        | MidRunFault of
+            failedStepId: string *
+            failedMethod: string *
+            failure: StepFailure *
+            stateAtFault: ExecutionState
+        | DynamicApprovalPause of gatedSteps: string list * stateAtPause: ExecutionState
+        | DynamicPreMutationRefusal of refusal: PlanRefusal
 
     /// Host-neutral (.NET + Fable / Node) bounded concurrent async fan-out without recursion stack growth.
     let private runBoundedParallel (maxConcurrency: int) (works: Async<'T> list) : Async<'T list> =
@@ -160,25 +183,52 @@ module ProgramExecutor =
                 lock sync (fun () -> pumping.Value <- true)
                 pump ())
 
-    let private resolveExpr (bindings: Map<string, JVal>) (expr: ValueExpr) : Result<JVal, string> =
+    let private resolveRequiredExpr
+        (planIdl: Idl)
+        (bindings: Map<string, IdlType * JVal>)
+        (expr: ValueExpr)
+        : Result<JVal, string> =
         match expr with
         | ValueExpr.Literal v -> Ok v
         | ValueExpr.Hole(stepId, path) ->
             match bindings |> Map.tryFind stepId with
             | None -> Error $"unbound hole referencing step '{stepId}'"
-            | Some stepValue -> PlanSchema.readJsonPath stepValue path
+            | Some(prodType, stepValue) ->
+                match PlanSchema.readTypedPath planIdl prodType stepValue path with
+                | Error err -> Error err
+                | Ok(_, Some v) -> Ok v
+                | Ok(_, None) -> Error $"absent optional field along path in step '{stepId}'"
 
     let private resolveArguments
-        (bindings: Map<string, JVal>)
+        (planIdl: Idl)
+        (bindings: Map<string, IdlType * JVal>)
         (entry: MethodEntry)
         (inv: RpcInvocation)
         : Result<JVal * string, string> =
+        let declaredMap =
+            entry.Descriptor.Method.Arguments |> List.map (fun a -> a.Name, a) |> Map.ofList
+
         let pairsResult =
             (Ok [], inv.Arguments |> Map.toList)
             ||> List.fold (fun acc (argName, expr) ->
                 match acc with
                 | Error e -> Error e
-                | Ok pairs -> resolveExpr bindings expr |> Result.map (fun v -> (argName, v) :: pairs))
+                | Ok pairs ->
+                    match declaredMap |> Map.tryFind argName with
+                    | None -> Error $"undeclared argument '{argName}'"
+                    | Some argDecl ->
+                        match expr with
+                        | ValueExpr.Literal v -> Ok((argName, v) :: pairs)
+                        | ValueExpr.Hole(stepId, path) ->
+                            match bindings |> Map.tryFind stepId with
+                            | None -> Error $"unbound hole referencing step '{stepId}'"
+                            | Some(prodType, stepValue) ->
+                                PlanSchema.readTypedPath planIdl prodType stepValue path
+                                |> Result.bind (fun (prodSlot, valOpt) ->
+                                    PlanSchema.adaptSlotValue planIdl prodSlot valOpt argDecl.Type argDecl.Opt)
+                                |> Result.map (function
+                                    | Some v -> (argName, v) :: pairs
+                                    | None -> pairs))
 
         match pairsResult with
         | Error reason -> Error reason
@@ -196,74 +246,205 @@ module ProgramExecutor =
                     | Ok canonicalVal -> Ok(canonicalVal, canonicalJson)
                     | Error err -> Error(DecodeError.render err)
 
+    let private refusalToDenialGuidance (refusal: PlanRefusal) : DenialGuidance =
+        match refusal with
+        | PlanRefusal.GrantRefused(reason, _) -> {
+            Code = "grant-refused"
+            Message = $"Presented ApprovalGrant was refused: {reason}"
+            Alternatives = []
+          }
+        | PlanRefusal.SelfApprovalRefused(approver, _) -> {
+            Code = "grant-self-approval"
+            Message = $"Approver '{approver.EntityType}::{approver.Id}' cannot self-approve a restricted action."
+            Alternatives = []
+          }
+        | PlanRefusal.PolicyDenied(_, _, guidance, _) -> guidance
+        | PlanRefusal.OverBudget(detail, _) -> {
+            Code = "over-budget"
+            Message = detail
+            Alternatives = []
+          }
+        | PlanRefusal.Validation _ -> {
+            Code = "plan-invalid"
+            Message = "Plan failed validation."
+            Alternatives = []
+          }
+
     let private checkConcreteStepPolicy
+        (vocabulary: ContractVocabulary)
+        (plan: RpcPlan)
+        (planDigest: string)
         (normPolicy: PolicyDocument)
         (policyHash: PolicyHash)
+        (secondaryGateOpt: (PolicyRequest -> PolicyVerdict) option)
         (context: PlanExecutionContext)
         (verifiedGrantOpt: (VerifiedApprovalGrant * EntityRef option) option)
+        (consumedNonceOpt: string option)
+        (hasCommittedMutation: bool)
         (counters: Map<string, WindowCounter>)
+        (stepId: string)
         (entry: MethodEntry)
+        (stepTaint: Set<EntityRef>)
         (concreteArgs: JVal)
         (canonicalJson: string)
-        : Result<Map<string, WindowCounter>, DenialGuidance> =
-        let baseRequest: PolicyRequest = {
-            Principal = context.Principal
-            Action = {
-                Id = entry.Name
-                Classes = entry.ActionClasses
-            }
-            Resource = context.Resource
-            Context = {
-                Arguments = concreteArgs
-                Destination = entry.Destination
-                PayloadBytes = canonicalJson.Length
-                Now = context.Now
-                ProgramAuthor = AnswerTrust.toProgramAuthor entry.AnswerTrust
-            }
-            WindowCounters = counters
-            Grant = None
-            ConsumedGrantIds = context.ConsumedGrantIds
-        }
+        : ConcretePolicyResult =
+        let payloadBytes = PlanSchema.utf8PayloadBytes canonicalJson
+        let sortedAuthors = PlanSchema.sortEntityRefs stepTaint
 
-        let firstEval = PolicyEvaluator.evaluateWithCounters normPolicy baseRequest
+        let authorSlots =
+            if sortedAuthors.IsEmpty then
+                [ None ]
+            else
+                sortedAuthors |> List.map Some
 
-        match firstEval.Verdict with
-        | PolicyVerdict.Allow -> Ok firstEval.UpdatedCounters
-        | PolicyVerdict.Deny guidance -> Error guidance
-        | PolicyVerdict.NeedsApproval stepPreviewDigest ->
-            match verifiedGrantOpt with
-            | None ->
-                Error {
-                    Code = "approval-required"
-                    Message = $"Step '{entry.Name}' requires an ApprovalGrant."
-                    Alternatives = []
-                }
-            | Some(verifiedGrant, approverOpt) ->
-                // Project the verified atomic whole-plan grant onto this step's previewDigest so `Fuaran.Policy`
-                // enforces every clause, expiry, replay, and self-approval rule on concrete arguments.
-                let presentation: ApprovalGrantPresentation = {
-                    GrantId = verifiedGrant.Claims.Nonce
-                    PreviewDigest = stepPreviewDigest
-                    PolicyHash = Some(PolicyHash.value policyHash)
-                    Approver = approverOpt
-                    ExpiresAt = Some verifiedGrant.Claims.ExpiresAt
-                }
-
-                let grantedEval =
-                    PolicyEvaluator.evaluateWithCounters normPolicy {
-                        baseRequest with
-                            Grant = Some presentation
+        let rec checkSlots
+            (curGrant: (VerifiedApprovalGrant * EntityRef option) option)
+            (curNonce: string option)
+            (resolvedCounters: Map<string, WindowCounter>)
+            (remainingSlots: EntityRef option list)
+            : ConcretePolicyResult =
+            match remainingSlots with
+            | [] -> StepAdmitted(resolvedCounters, curGrant, curNonce)
+            | authorOpt :: restSlots ->
+                let baseRequest: PolicyRequest = {
+                    Principal = context.Principal
+                    Action = {
+                        Id = entry.Name
+                        Classes = entry.ActionClasses
                     }
+                    Resource = context.Resource
+                    Context = {
+                        Arguments = concreteArgs
+                        Destination = entry.Destination
+                        PayloadBytes = payloadBytes
+                        Now = context.Now
+                        ProgramAuthor = authorOpt
+                    }
+                    WindowCounters = counters
+                    Grant = None
+                    ConsumedGrantIds = context.ConsumedGrantIds
+                }
 
-                match grantedEval.Verdict with
-                | PolicyVerdict.Allow -> Ok grantedEval.UpdatedCounters
-                | PolicyVerdict.Deny guidance -> Error guidance
+                let primaryEval = PolicyEvaluator.evaluateWithCounters normPolicy baseRequest
+
+                let effectiveVerdict =
+                    match secondaryGateOpt with
+                    | Some secGate -> PolicyVerdict.join primaryEval.Verdict (secGate baseRequest)
+                    | None -> primaryEval.Verdict
+
+                match effectiveVerdict with
+                | PolicyVerdict.Allow -> checkSlots curGrant curNonce primaryEval.UpdatedCounters restSlots
+                | PolicyVerdict.Deny guidance -> StepPolicyDenied guidance
                 | PolicyVerdict.NeedsApproval _ ->
-                    Error {
-                        Code = "approval-unsatisfied"
-                        Message = $"Step '{entry.Name}' remained unapproved after grant presentation."
-                        Alternatives = []
-                    }
+                    let obtainVerifiedGrant
+                        ()
+                        : Result<VerifiedApprovalGrant * EntityRef option, ConcretePolicyResult> =
+                        match curGrant with
+                        | Some pair -> Ok pair
+                        | None ->
+                            match context.Grant with
+                            | None ->
+                                if not hasCommittedMutation then
+                                    Error(StepNeedsApprovalPause stepId)
+                                else
+                                    Error(
+                                        StepPolicyDenied {
+                                            Code = "approval-required"
+                                            Message = $"Step '{entry.Name}' requires an ApprovalGrant."
+                                            Alternatives = []
+                                        }
+                                    )
+                            | Some(grant, verifier) ->
+                                match
+                                    PlanGate.verifyAtomicGrantWithAuthors
+                                        vocabulary
+                                        context
+                                        plan
+                                        stepTaint
+                                        planDigest
+                                        policyHash
+                                        grant
+                                        verifier
+                                with
+                                | Ok pair -> Ok pair
+                                | Error refusal ->
+                                    if not hasCommittedMutation then
+                                        Error(StepGrantRefused refusal)
+                                    else
+                                        Error(StepPolicyDenied(refusalToDenialGuidance refusal))
+
+                    match obtainVerifiedGrant () with
+                    | Error immediate -> immediate
+                    | Ok(verifiedGrant, approverOpt) ->
+                        let nextGrant = Some(verifiedGrant, approverOpt)
+                        let nextNonce = Some verifiedGrant.Claims.Nonce
+
+                        let selfApproved =
+                            match approverOpt with
+                            | None -> false
+                            | Some approver ->
+                                approver = context.Principal
+                                || (match authorOpt with
+                                    | Some author -> approver = author
+                                    | None -> false)
+
+                        if selfApproved then
+                            let selfRefusal = PlanRefusal.SelfApprovalRefused(approverOpt.Value, planDigest)
+
+                            if not hasCommittedMutation then
+                                StepGrantRefused selfRefusal
+                            else
+                                StepPolicyDenied(refusalToDenialGuidance selfRefusal)
+                        else
+                            match primaryEval.Verdict with
+                            | PolicyVerdict.NeedsApproval primaryPreviewDigest ->
+                                // Project the verified atomic whole-plan grant onto this step's primary previewDigest
+                                // so `Fuaran.Policy` enforces every clause, expiry, replay, and self-approval rule.
+                                let presentation: ApprovalGrantPresentation = {
+                                    GrantId = verifiedGrant.Claims.Nonce
+                                    PreviewDigest = primaryPreviewDigest
+                                    PolicyHash = Some(PolicyHash.value policyHash)
+                                    Approver = approverOpt
+                                    ExpiresAt = Some verifiedGrant.Claims.ExpiresAt
+                                }
+
+                                let grantedEval =
+                                    PolicyEvaluator.evaluateWithCounters normPolicy {
+                                        baseRequest with
+                                            Grant = Some presentation
+                                    }
+
+                                match grantedEval.Verdict with
+                                | PolicyVerdict.Allow ->
+                                    checkSlots nextGrant nextNonce grantedEval.UpdatedCounters restSlots
+                                | PolicyVerdict.Deny guidance -> StepPolicyDenied guidance
+                                | PolicyVerdict.NeedsApproval _ ->
+                                    StepPolicyDenied {
+                                        Code = "approval-unsatisfied"
+                                        Message = $"Step '{entry.Name}' remained unapproved after grant presentation."
+                                        Alternatives = []
+                                    }
+                            | PolicyVerdict.Allow ->
+                                // Primary policy admitted (recording `primaryEval.UpdatedCounters`) and `secondaryGate`
+                                // escalated to `NeedsApproval`; enforce replay and expiry on the verified atomic grant.
+                                if context.ConsumedGrantIds.Contains verifiedGrant.Claims.Nonce then
+                                    StepPolicyDenied {
+                                        Code = "grant-replayed"
+                                        Message = "Presented single-use approval grant has already been consumed."
+                                        Alternatives = []
+                                    }
+                                else
+                                    match context.Now with
+                                    | Some now when now > verifiedGrant.Claims.ExpiresAt ->
+                                        StepPolicyDenied {
+                                            Code = "grant-expired"
+                                            Message = "Presented approval grant has expired."
+                                            Alternatives = []
+                                        }
+                                    | _ -> checkSlots nextGrant nextNonce primaryEval.UpdatedCounters restSlots
+                            | PolicyVerdict.Deny guidance -> StepPolicyDenied guidance
+
+        checkSlots verifiedGrantOpt consumedNonceOpt counters authorSlots
 
     let private prepareCompensation
         (vocabulary: ContractVocabulary)
@@ -277,22 +458,117 @@ module ProgramExecutor =
         | Some comp ->
             let target = vocabulary.Methods.[comp.CompensatingMethod]
 
+            let targetArgMap =
+                target.Descriptor.Method.Arguments
+                |> List.map (fun a -> a.Name, a)
+                |> Map.ofList
+
+            let forwardArgMap =
+                entry.Descriptor.Method.Arguments |> List.map (fun a -> a.Name, a) |> Map.ofList
+
+            let forwardFields =
+                match forwardArgs with
+                | JObj fs -> fs
+                | _ -> []
+
             let boundPairsResult =
                 (Ok [], comp.Arguments |> Map.toList)
                 ||> List.fold (fun acc (argName, source) ->
                     match acc with
                     | Error e -> Error e
                     | Ok pairs ->
-                        let resolved =
-                            match source with
-                            | CompensationValue.Literal v -> Ok v
-                            | CompensationValue.FromArgument path -> PlanSchema.readJsonPath forwardArgs path
-                            | CompensationValue.FromResult path ->
-                                match forwardResultOpt with
-                                | None -> Error $"step '{stepId}' returned no value for FromResult"
-                                | Some resVal -> PlanSchema.readJsonPath resVal path
+                        match targetArgMap |> Map.tryFind argName with
+                        | None -> Error $"undeclared compensating argument '{argName}'"
+                        | Some targetArg ->
+                            let resolvedOpt =
+                                match source with
+                                | CompensationValue.Literal v -> Ok(Some v)
+                                | CompensationValue.FromArgument [] ->
+                                    Error $"FromArgument for '{argName}' requires a non-empty argument field path"
+                                | CompensationValue.FromArgument(argHead :: argTail) ->
+                                    match forwardArgMap |> Map.tryFind argHead with
+                                    | None -> Error $"forward method '{entry.Name}' has no argument '{argHead}'"
+                                    | Some fwdArg ->
+                                        match forwardFields |> List.tryFind (fun (k, _) -> k = argHead) with
+                                        | Some(_, headVal) ->
+                                            if argTail.IsEmpty then
+                                                let prodSlot =
+                                                    PlanSchema.classifySlot vocabulary.PlanIdl fwdArg.Type fwdArg.Opt
 
-                        resolved |> Result.map (fun v -> (argName, v) :: pairs))
+                                                PlanSchema.adaptSlotValue
+                                                    vocabulary.PlanIdl
+                                                    prodSlot
+                                                    (Some headVal)
+                                                    targetArg.Type
+                                                    targetArg.Opt
+                                            else
+                                                PlanSchema.readTypedPath vocabulary.PlanIdl fwdArg.Type headVal argTail
+                                                |> Result.bind (fun (prodSlot, valOpt) ->
+                                                    PlanSchema.adaptSlotValue
+                                                        vocabulary.PlanIdl
+                                                        prodSlot
+                                                        valOpt
+                                                        targetArg.Type
+                                                        targetArg.Opt)
+                                        | None ->
+                                            match fwdArg.Opt with
+                                            | Optionality.Optional when argTail.IsEmpty ->
+                                                PlanSchema.adaptSlotValue
+                                                    vocabulary.PlanIdl
+                                                    (PlanSchema.SlotShape.OmittedOptional fwdArg.Type)
+                                                    None
+                                                    targetArg.Type
+                                                    targetArg.Opt
+                                            | Optionality.OmitDefault defaultIdlVal ->
+                                                PlanSchema.encodeTypedIdlValue
+                                                    vocabulary.PlanIdl
+                                                    fwdArg.Type
+                                                    defaultIdlVal
+                                                |> Result.bind (fun defaultJVal ->
+                                                    if argTail.IsEmpty then
+                                                        let prodSlot =
+                                                            PlanSchema.classifySlot
+                                                                vocabulary.PlanIdl
+                                                                fwdArg.Type
+                                                                fwdArg.Opt
+
+                                                        PlanSchema.adaptSlotValue
+                                                            vocabulary.PlanIdl
+                                                            prodSlot
+                                                            (Some defaultJVal)
+                                                            targetArg.Type
+                                                            targetArg.Opt
+                                                    else
+                                                        PlanSchema.readTypedPath
+                                                            vocabulary.PlanIdl
+                                                            fwdArg.Type
+                                                            defaultJVal
+                                                            argTail
+                                                        |> Result.bind (fun (prodSlot, valOpt) ->
+                                                            PlanSchema.adaptSlotValue
+                                                                vocabulary.PlanIdl
+                                                                prodSlot
+                                                                valOpt
+                                                                targetArg.Type
+                                                                targetArg.Opt))
+                                            | _ -> Error $"missing field '{argHead}' in step value"
+                                | CompensationValue.FromResult path ->
+                                    match entry.Descriptor.Method.Result, forwardResultOpt with
+                                    | Some resType, Some resVal ->
+                                        PlanSchema.readTypedPath vocabulary.PlanIdl resType resVal path
+                                        |> Result.bind (fun (prodSlot, valOpt) ->
+                                            PlanSchema.adaptSlotValue
+                                                vocabulary.PlanIdl
+                                                prodSlot
+                                                valOpt
+                                                targetArg.Type
+                                                targetArg.Opt)
+                                    | _ -> Error $"step '{stepId}' returned no value for FromResult"
+
+                            resolvedOpt
+                            |> Result.map (function
+                                | Some v -> (argName, v) :: pairs
+                                | None -> pairs))
 
             match boundPairsResult with
             | Error reason -> Error reason
@@ -391,15 +667,6 @@ module ProgramExecutor =
         (methods: Map<string, MethodEntry>)
         (steps: PlanStep list)
         : PlanStep list =
-        let referencedHoleSteps (inv: RpcInvocation) : Set<string> =
-            inv.Arguments
-            |> Map.toList
-            |> List.choose (fun (_, expr) ->
-                match expr with
-                | ValueExpr.Literal _ -> None
-                | ValueExpr.Hole(sid, _) -> Some sid)
-            |> Set.ofList
-
         let isReadCall (inv: RpcInvocation) : bool =
             match methods |> Map.tryFind inv.Method with
             | Some entry -> entry.HostEffect = HostEffect.Pure || entry.HostEffect = HostEffect.ReadsHost
@@ -415,7 +682,7 @@ module ProgramExecutor =
             match rest with
             | [] -> flushWave (List.rev pendingWave)
             | PlanStep.Call inv :: tail when isReadCall inv ->
-                let deps = referencedHoleSteps inv
+                let deps = PlanSchema.invocationHoleSteps inv
 
                 if Set.intersect deps waveIds |> Set.isEmpty then
                     loop (inv :: pendingWave) (Set.add inv.StepId waveIds) tail
@@ -432,77 +699,152 @@ module ProgramExecutor =
 
         loop [] Set.empty steps
 
-    /// Validate, budget-check, policy-gate (verifying at most one atomic `ApprovalGrant` when `NeedsApproval`), and
-    /// execute `plan` in a single turn with zero raw intermediate payload exposure.
-    let execute
+    let private executeCore
+        (secondaryGateOpt: (PolicyRequest -> PolicyVerdict) option)
         (vocabulary: ContractVocabulary)
         (invoker: RpcInvoker)
         (context: PlanExecutionContext)
         (plan: RpcPlan)
         : Async<PlanOutcome> =
         async {
-            match PlanGate.evaluatePolicy vocabulary context plan with
+            let preflightResult =
+                match secondaryGateOpt with
+                | Some secGate -> PlanGate.evaluatePolicyWithSecondary secGate vocabulary context plan
+                | None -> PlanGate.evaluatePolicy vocabulary context plan
+
+            match preflightResult with
             | Error refusal -> return PlanOutcome.Refused refusal
             | Ok(fp, verdict) ->
                 let admission =
                     match verdict with
                     | PlanGateVerdict.Deny(sid, mname, guidance, ph) ->
                         Error(PlanOutcome.Refused(PlanRefusal.PolicyDenied(sid, mname, guidance, ph)))
-                    | PlanGateVerdict.Allow(policyHash, digest, _) -> Ok(policyHash, digest, None)
+                    | PlanGateVerdict.Allow(policyHash, digest, _) -> Ok(policyHash, digest, None, None)
                     | PlanGateVerdict.NeedsApproval(digest, policyHash, gatedSteps) ->
                         match context.Grant with
-                        | None -> Error(PlanOutcome.NeedsApproval(digest, policyHash, gatedSteps, fp))
+                        | None ->
+                            Error(
+                                PlanOutcome.NeedsApproval {
+                                    PlanDigest = digest
+                                    PolicyHash = policyHash
+                                    GatedSteps = gatedSteps
+                                    Footprint = fp
+                                    UpdatedCounters = context.WindowCounters
+                                    ConsumedGrantNonce = None
+                                }
+                            )
                         | Some(grant, verifier) ->
                             match
                                 PlanGate.verifyAtomicGrant vocabulary context plan digest policyHash grant verifier
                             with
                             | Error refusal -> Error(PlanOutcome.Refused refusal)
-                            | Ok verifiedPair -> Ok(policyHash, digest, Some verifiedPair)
+                            | Ok(verified, approverOpt) ->
+                                Ok(policyHash, digest, Some(verified, approverOpt), Some verified.Claims.Nonce)
 
                 match admission with
                 | Error immediateOutcome -> return immediateOutcome
-                | Ok(policyHash, digest, verifiedGrantOpt) ->
+                | Ok(policyHash, digest, initialVerifiedGrant, initialConsumedNonce) ->
                     let normPolicy =
                         match PolicyCodec.normalizeDocument context.Policy with
                         | Ok p -> p
                         | Error _ -> context.Policy
 
                     let executeSingleCall
+                        (enclosingTaint: Set<EntityRef>)
                         (state: ExecutionState)
                         (inv: RpcInvocation)
-                        : Async<Result<ExecutionState, string * string * StepFailure * ExecutionState>> =
+                        : Async<Result<ExecutionState, StepAbort>> =
                         async {
                             let entry = vocabulary.Methods.[inv.Method]
 
-                            match resolveArguments state.Bindings entry inv with
+                            let stepTaint =
+                                PlanSchema.computeInvocationTaint entry enclosingTaint state.StepTaints inv
+
+                            match resolveArguments vocabulary.PlanIdl state.Bindings entry inv with
                             | Error bindErr ->
-                                return Error(inv.StepId, entry.Name, StepFailure.ArgumentBindingFailed bindErr, state)
+                                return
+                                    Error(
+                                        MidRunFault(
+                                            inv.StepId,
+                                            entry.Name,
+                                            StepFailure.ArgumentBindingFailed bindErr,
+                                            state
+                                        )
+                                    )
                             | Ok(concreteArgs, canonicalReq) ->
                                 match
                                     checkConcreteStepPolicy
+                                        vocabulary
+                                        plan
+                                        digest
                                         normPolicy
                                         policyHash
+                                        secondaryGateOpt
                                         context
-                                        verifiedGrantOpt
+                                        state.VerifiedGrant
+                                        state.ConsumedGrantNonce
+                                        state.HasCommittedMutation
                                         state.WindowCounters
+                                        inv.StepId
                                         entry
+                                        stepTaint
                                         concreteArgs
                                         canonicalReq
                                 with
-                                | Error guidance ->
+                                | StepNeedsApprovalPause gatedStepId ->
+                                    return Error(DynamicApprovalPause([ gatedStepId ], state))
+                                | StepGrantRefused refusal -> return Error(DynamicPreMutationRefusal refusal)
+                                | StepPolicyDenied guidance ->
                                     return
-                                        Error(inv.StepId, entry.Name, StepFailure.DynamicPolicyDenied guidance, state)
-                                | Ok nextCounters ->
+                                        Error(
+                                            MidRunFault(
+                                                inv.StepId,
+                                                entry.Name,
+                                                StepFailure.DynamicPolicyDenied guidance,
+                                                state
+                                            )
+                                        )
+                                | StepAdmitted(nextCounters, nextVerifiedGrant, nextConsumedNonce) ->
+                                    let stateWithGrant = {
+                                        state with
+                                            VerifiedGrant = nextVerifiedGrant
+                                            ConsumedGrantNonce = nextConsumedNonce
+                                    }
+
                                     let! rawReply = invoker entry.Descriptor canonicalReq
 
                                     match rawReply with
                                     | Error callErr ->
-                                        return Error(inv.StepId, entry.Name, StepFailure.RpcFailed callErr, state)
+                                        return
+                                            Error(
+                                                MidRunFault(
+                                                    inv.StepId,
+                                                    entry.Name,
+                                                    StepFailure.RpcFailed callErr,
+                                                    stateWithGrant
+                                                )
+                                            )
                                     | Ok replyOpt ->
                                         match decodeValidatedReply entry replyOpt with
                                         | Error decodeErr ->
-                                            return Error(inv.StepId, entry.Name, StepFailure.RpcFailed decodeErr, state)
+                                            return
+                                                Error(
+                                                    MidRunFault(
+                                                        inv.StepId,
+                                                        entry.Name,
+                                                        StepFailure.RpcFailed decodeErr,
+                                                        stateWithGrant
+                                                    )
+                                                )
                                         | Ok decodedOpt ->
+                                            let stateAfterWire = {
+                                                stateWithGrant with
+                                                    WindowCounters = nextCounters
+                                                    HasCommittedMutation =
+                                                        stateWithGrant.HasCommittedMutation
+                                                        || entry.HostEffect = HostEffect.WritesHost
+                                            }
+
                                             match
                                                 prepareCompensation vocabulary entry inv.StepId concreteArgs decodedOpt
                                             with
@@ -510,149 +852,249 @@ module ProgramExecutor =
                                                 // The forward mutation already ran; still refuse cleanly without corrupting the journal
                                                 return
                                                     Error(
-                                                        inv.StepId,
-                                                        entry.Name,
-                                                        StepFailure.ArgumentBindingFailed compBindErr,
-                                                        state
+                                                        MidRunFault(
+                                                            inv.StepId,
+                                                            entry.Name,
+                                                            StepFailure.ArgumentBindingFailed compBindErr,
+                                                            stateAfterWire
+                                                        )
                                                     )
                                             | Ok preparedCompOpt ->
                                                 let nextBindings =
-                                                    match decodedOpt with
-                                                    | Some valJson -> Map.add inv.StepId valJson state.Bindings
-                                                    | None -> state.Bindings
+                                                    match decodedOpt, entry.Descriptor.Method.Result with
+                                                    | Some valJson, Some resType ->
+                                                        Map.add inv.StepId (resType, valJson) stateAfterWire.Bindings
+                                                    | _ -> stateAfterWire.Bindings
 
                                                 let nextCompensations =
                                                     match preparedCompOpt with
                                                     | Some comp when entry.HostEffect = HostEffect.WritesHost ->
-                                                        comp :: state.Compensations
-                                                    | _ -> state.Compensations
+                                                        comp :: stateAfterWire.Compensations
+                                                    | _ -> stateAfterWire.Compensations
 
                                                 return
                                                     Ok {
-                                                        Bindings = nextBindings
-                                                        ExecutedSteps = state.ExecutedSteps @ [ inv.StepId ]
-                                                        WindowCounters = nextCounters
-                                                        Compensations = nextCompensations
+                                                        stateAfterWire with
+                                                            Bindings = nextBindings
+                                                            StepTaints =
+                                                                Map.add inv.StepId stepTaint stateAfterWire.StepTaints
+                                                            ExecutedSteps =
+                                                                stateAfterWire.ExecutedSteps @ [ inv.StepId ]
+                                                            Compensations = nextCompensations
                                                     }
                         }
 
                     let rec runSteps
+                        (enclosingTaint: Set<EntityRef>)
                         (state: ExecutionState)
                         (steps: PlanStep list)
-                        : Async<Result<ExecutionState, string * string * StepFailure * ExecutionState>> =
+                        : Async<Result<ExecutionState, StepAbort>> =
                         async {
                             match steps with
                             | [] -> return Ok state
                             | step :: rest ->
                                 match step with
                                 | PlanStep.Call inv ->
-                                    let! stepRes = executeSingleCall state inv
+                                    let! stepRes = executeSingleCall enclosingTaint state inv
 
                                     match stepRes with
-                                    | Error fault -> return Error fault
-                                    | Ok nextState -> return! runSteps nextState rest
+                                    | Error abort -> return Error abort
+                                    | Ok nextState -> return! runSteps enclosingTaint nextState rest
                                 | PlanStep.ParallelReads invs ->
                                     // Pre-bind and policy-check every parallel read sequentially on `state` first,
                                     // then dispatch all validated read RPCs concurrently up to `MaxReadConcurrency`.
+                                    let preWaveTaints = state.StepTaints
+
                                     let prepared =
-                                        (Ok(state.WindowCounters, []), invs)
+                                        (Ok(state.WindowCounters, state.VerifiedGrant, state.ConsumedGrantNonce, []),
+                                         invs)
                                         ||> List.fold (fun acc inv ->
                                             match acc with
                                             | Error e -> Error e
-                                            | Ok(counters, items) ->
+                                            | Ok(counters, curGrant, curNonce, items) ->
                                                 let entry = vocabulary.Methods.[inv.Method]
 
-                                                match resolveArguments state.Bindings entry inv with
+                                                let stepTaint =
+                                                    PlanSchema.computeInvocationTaint
+                                                        entry
+                                                        enclosingTaint
+                                                        preWaveTaints
+                                                        inv
+
+                                                match resolveArguments vocabulary.PlanIdl state.Bindings entry inv with
                                                 | Error bindErr ->
                                                     Error(
-                                                        inv.StepId,
-                                                        entry.Name,
-                                                        StepFailure.ArgumentBindingFailed bindErr
+                                                        MidRunFault(
+                                                            inv.StepId,
+                                                            entry.Name,
+                                                            StepFailure.ArgumentBindingFailed bindErr,
+                                                            state
+                                                        )
                                                     )
                                                 | Ok(concreteArgs, canonicalReq) ->
                                                     match
                                                         checkConcreteStepPolicy
+                                                            vocabulary
+                                                            plan
+                                                            digest
                                                             normPolicy
                                                             policyHash
+                                                            secondaryGateOpt
                                                             context
-                                                            verifiedGrantOpt
+                                                            curGrant
+                                                            curNonce
+                                                            state.HasCommittedMutation
                                                             counters
+                                                            inv.StepId
                                                             entry
+                                                            stepTaint
                                                             concreteArgs
                                                             canonicalReq
                                                     with
-                                                    | Error guidance ->
+                                                    | StepNeedsApprovalPause gatedStepId ->
+                                                        Error(DynamicApprovalPause([ gatedStepId ], state))
+                                                    | StepGrantRefused refusal ->
+                                                        Error(DynamicPreMutationRefusal refusal)
+                                                    | StepPolicyDenied guidance ->
                                                         Error(
-                                                            inv.StepId,
-                                                            entry.Name,
-                                                            StepFailure.DynamicPolicyDenied guidance
+                                                            MidRunFault(
+                                                                inv.StepId,
+                                                                entry.Name,
+                                                                StepFailure.DynamicPolicyDenied guidance,
+                                                                state
+                                                            )
                                                         )
-                                                    | Ok updatedCounters ->
-                                                        Ok(updatedCounters, items @ [ inv, entry, canonicalReq ]))
+                                                    | StepAdmitted(updatedCounters, nextGrant, nextNonce) ->
+                                                        Ok(
+                                                            updatedCounters,
+                                                            nextGrant,
+                                                            nextNonce,
+                                                            items
+                                                            @ [ inv, entry, stepTaint, canonicalReq, updatedCounters ]
+                                                        ))
 
                                     match prepared with
-                                    | Error(sid, mname, failure) -> return Error(sid, mname, failure, state)
-                                    | Ok(afterCounters, readyCalls) ->
+                                    | Error abort -> return Error abort
+                                    | Ok(afterCounters, afterGrant, afterNonce, readyCalls) ->
+                                        let stateDispatched = {
+                                            state with
+                                                VerifiedGrant = afterGrant
+                                                ConsumedGrantNonce = afterNonce
+                                        }
+
                                         let tasks =
                                             readyCalls
-                                            |> List.map (fun (inv, entry, canonicalReq) -> async {
+                                            |> List.map (fun (inv, entry, stepTaint, canonicalReq, itemCounters) -> async {
                                                 let! raw = invoker entry.Descriptor canonicalReq
-                                                return inv, entry, raw
+                                                return inv, entry, stepTaint, itemCounters, raw
                                             })
 
                                         let! outcomes = runBoundedParallel context.Budget.MaxReadConcurrency tasks
 
                                         let merged =
-                                            (Ok(state.Bindings, state.ExecutedSteps), outcomes)
-                                            ||> List.fold (fun acc (inv, entry, raw) ->
+                                            (Ok(
+                                                stateDispatched.Bindings,
+                                                stateDispatched.StepTaints,
+                                                stateDispatched.ExecutedSteps,
+                                                stateDispatched.WindowCounters
+                                             ),
+                                             outcomes)
+                                            ||> List.fold (fun acc (inv, entry, stepTaint, itemCounters, raw) ->
                                                 match acc with
                                                 | Error e -> Error e
-                                                | Ok(bMap, execIds) ->
+                                                | Ok(bMap, tMap, execIds, cMap) ->
                                                     match raw with
                                                     | Error callErr ->
-                                                        Error(inv.StepId, entry.Name, StepFailure.RpcFailed callErr)
+                                                        Error(
+                                                            inv.StepId,
+                                                            entry.Name,
+                                                            StepFailure.RpcFailed callErr,
+                                                            cMap
+                                                        )
                                                     | Ok replyOpt ->
                                                         match decodeValidatedReply entry replyOpt with
                                                         | Error decodeErr ->
                                                             Error(
                                                                 inv.StepId,
                                                                 entry.Name,
-                                                                StepFailure.RpcFailed decodeErr
+                                                                StepFailure.RpcFailed decodeErr,
+                                                                cMap
                                                             )
                                                         | Ok decodedOpt ->
                                                             let nextMap =
-                                                                match decodedOpt with
-                                                                | Some v -> Map.add inv.StepId v bMap
-                                                                | None -> bMap
+                                                                match decodedOpt, entry.Descriptor.Method.Result with
+                                                                | Some v, Some resType ->
+                                                                    Map.add inv.StepId (resType, v) bMap
+                                                                | _ -> bMap
 
-                                                            Ok(nextMap, execIds @ [ inv.StepId ]))
+                                                            Ok(
+                                                                nextMap,
+                                                                Map.add inv.StepId stepTaint tMap,
+                                                                execIds @ [ inv.StepId ],
+                                                                itemCounters
+                                                            ))
 
                                         match merged with
-                                        | Error(sid, mname, failure) -> return Error(sid, mname, failure, state)
-                                        | Ok(mergedBindings, mergedExec) ->
+                                        | Error(sid, mname, failure, partialCounters) ->
+                                            return
+                                                Error(
+                                                    MidRunFault(
+                                                        sid,
+                                                        mname,
+                                                        failure,
+                                                        {
+                                                            stateDispatched with
+                                                                WindowCounters = partialCounters
+                                                        }
+                                                    )
+                                                )
+                                        | Ok(mergedBindings, mergedTaints, mergedExec, _) ->
                                             let nextState = {
-                                                state with
+                                                stateDispatched with
                                                     Bindings = mergedBindings
+                                                    StepTaints = mergedTaints
                                                     ExecutedSteps = mergedExec
                                                     WindowCounters = afterCounters
                                             }
 
-                                            return! runSteps nextState rest
+                                            return! runSteps enclosingTaint nextState rest
                                 | PlanStep.Choose(cond, whenTrue, whenFalse) ->
-                                    match resolveExpr state.Bindings cond with
+                                    let condTaint = PlanSchema.computeExprTaint state.StepTaints cond
+                                    let branchEnclosing = Set.union enclosingTaint condTaint
+
+                                    match resolveRequiredExpr vocabulary.PlanIdl state.Bindings cond with
                                     | Error err ->
                                         return
-                                            Error("<choose>", "<choose>", StepFailure.ArgumentBindingFailed err, state)
-                                    | Ok(JBool true) -> return! runSteps state (whenTrue @ rest)
-                                    | Ok(JBool false) -> return! runSteps state (whenFalse @ rest)
+                                            Error(
+                                                MidRunFault(
+                                                    "<choose>",
+                                                    "<choose>",
+                                                    StepFailure.ArgumentBindingFailed err,
+                                                    state
+                                                )
+                                            )
+                                    | Ok(JBool true) ->
+                                        let! branchRes = runSteps branchEnclosing state whenTrue
+
+                                        match branchRes with
+                                        | Error abort -> return Error abort
+                                        | Ok afterBranch -> return! runSteps enclosingTaint afterBranch rest
+                                    | Ok(JBool false) ->
+                                        let! branchRes = runSteps branchEnclosing state whenFalse
+
+                                        match branchRes with
+                                        | Error abort -> return Error abort
+                                        | Ok afterBranch -> return! runSteps enclosingTaint afterBranch rest
                                     | Ok other ->
                                         return
                                             Error(
-                                                "<choose>",
-                                                "<choose>",
-                                                StepFailure.ArgumentBindingFailed
-                                                    $"Choose condition evaluated to non-boolean {JVal.kindName other}",
-                                                state
+                                                MidRunFault(
+                                                    "<choose>",
+                                                    "<choose>",
+                                                    StepFailure.ArgumentBindingFailed
+                                                        $"Choose condition evaluated to non-boolean {JVal.kindName other}",
+                                                    state
+                                                )
                                             )
                         }
 
@@ -664,15 +1106,30 @@ module ProgramExecutor =
 
                     let initialState: ExecutionState = {
                         Bindings = Map.empty
+                        StepTaints = Map.empty
                         ExecutedSteps = []
                         WindowCounters = context.WindowCounters
+                        VerifiedGrant = initialVerifiedGrant
+                        ConsumedGrantNonce = initialConsumedNonce
+                        HasCommittedMutation = false
                         Compensations = []
                     }
 
-                    let! runResult = runSteps initialState scheduledSteps
+                    let! runResult = runSteps Set.empty initialState scheduledSteps
 
                     match runResult with
-                    | Error(failedStepId, failedMethod, failure, stateAtFault) ->
+                    | Error(DynamicApprovalPause(gatedSteps, stateAtPause)) ->
+                        return
+                            PlanOutcome.NeedsApproval {
+                                PlanDigest = digest
+                                PolicyHash = policyHash
+                                GatedSteps = gatedSteps
+                                Footprint = fp
+                                UpdatedCounters = stateAtPause.WindowCounters
+                                ConsumedGrantNonce = stateAtPause.ConsumedGrantNonce
+                            }
+                    | Error(DynamicPreMutationRefusal refusal) -> return PlanOutcome.Refused refusal
+                    | Error(MidRunFault(failedStepId, failedMethod, failure, stateAtFault)) ->
                         let! receipts = runCompensations invoker stateAtFault.Compensations
 
                         return
@@ -683,6 +1140,8 @@ module ProgramExecutor =
                                 ExecutedSteps = stateAtFault.ExecutedSteps
                                 Compensations = receipts
                                 PlanDigest = digest
+                                UpdatedCounters = stateAtFault.WindowCounters
+                                ConsumedGrantNonce = stateAtFault.ConsumedGrantNonce
                             }
                     | Ok finalState ->
                         let projectedResult =
@@ -691,7 +1150,7 @@ module ProgramExecutor =
                                 match acc with
                                 | Error e -> Error e
                                 | Ok fields ->
-                                    resolveExpr finalState.Bindings expr
+                                    resolveRequiredExpr vocabulary.PlanIdl finalState.Bindings expr
                                     |> Result.map (fun v -> (outName, v) :: fields))
 
                         match projectedResult with
@@ -706,6 +1165,8 @@ module ProgramExecutor =
                                     ExecutedSteps = finalState.ExecutedSteps
                                     Compensations = receipts
                                     PlanDigest = digest
+                                    UpdatedCounters = finalState.WindowCounters
+                                    ConsumedGrantNonce = finalState.ConsumedGrantNonce
                                 }
                         | Ok outPairs ->
                             let finalOutput =
@@ -718,6 +1179,29 @@ module ProgramExecutor =
                                     PlanDigest = digest
                                     PolicyHash = policyHash
                                     UpdatedCounters = finalState.WindowCounters
+                                    ConsumedGrantNonce = finalState.ConsumedGrantNonce
                                     Footprint = fp
                                 }
         }
+
+    /// Validate, budget-check, policy-gate (composing an optional tighten-only `secondaryGate` on concrete step
+    /// arguments and verifying at most one atomic `ApprovalGrant` statically or dynamically), and execute `plan` in a
+    /// single turn with zero raw intermediate payload exposure.
+    let executeWithSecondary
+        (secondaryGate: PolicyRequest -> PolicyVerdict)
+        (vocabulary: ContractVocabulary)
+        (invoker: RpcInvoker)
+        (context: PlanExecutionContext)
+        (plan: RpcPlan)
+        : Async<PlanOutcome> =
+        executeCore (Some secondaryGate) vocabulary invoker context plan
+
+    /// Validate, budget-check, policy-gate (verifying at most one atomic `ApprovalGrant` when `NeedsApproval`), and
+    /// execute `plan` in a single turn with zero raw intermediate payload exposure.
+    let execute
+        (vocabulary: ContractVocabulary)
+        (invoker: RpcInvoker)
+        (context: PlanExecutionContext)
+        (plan: RpcPlan)
+        : Async<PlanOutcome> =
+        executeCore None vocabulary invoker context plan

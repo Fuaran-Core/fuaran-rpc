@@ -632,6 +632,7 @@ let cases: Case list = [
             EffectKind = "fuaran.rpc/Orders.getOrder"
             Destination = Some "local"
             CanonicalArguments = """{"orderId":"ORD-1"}"""
+            ProgramAuthors = []
         }
 
         EffectRegistry.performWith vocab.Witness.Dispatch.Effect (Some 1_500L) None registry allowedEffect
@@ -1104,8 +1105,13 @@ let cases: Case list = [
         let pausedOutcome = now (ProgramExecutor.execute vocab invoker gatedCtx plan)
 
         match pausedOutcome with
-        | PlanOutcome.NeedsApproval(planDigest, policyHash, gatedSteps, _) ->
+        | PlanOutcome.NeedsApproval paused ->
+            let planDigest = paused.PlanDigest
+            let policyHash = paused.PolicyHash
+            let gatedSteps = paused.GatedSteps
             equal expect "zero calls ran when NeedsApproval paused" [] (List.ofSeq executedCalls)
+            equal expect "paused ConsumedGrantNonce is None" None paused.ConsumedGrantNonce
+            equal expect "paused UpdatedCounters unchanged" Map.empty paused.UpdatedCounters
 
             equal
                 expect
@@ -1195,6 +1201,12 @@ let cases: Case list = [
                     (List.ofSeq executedCalls)
 
                 equal expect "settled planDigest matches co-signed digest" planDigest settled.PlanDigest
+
+                equal
+                    expect
+                    "settled ConsumedGrantNonce reports spent grant"
+                    (Some "nonce-approver-1")
+                    settled.ConsumedGrantNonce
 
                 equal
                     expect
@@ -1491,4 +1503,1135 @@ let cases: Case list = [
                 [ "Fulfilment.reserve"; "Orders.getOrder"; "Fulfilment.release" ]
                 (List.ofSeq calls)
         | other -> expect $"expected Faulted(DynamicPolicyDenied) with compensation, got {other}" false
+
+    // (g) Transitive data-hole and Choose-condition provenance taint propagation (ForeignParty + Agent + self-approval + EffectRegistry)
+    case
+        "(g) propagates ForeignParty and AnswerTrust.Agent taint across data holes and Choose conditions into policy ceilings, EffectRegistry, and self-approval checks"
+    <| fun expect ->
+        let agentFlagContractJson =
+            """{
+  "version": 1,
+  "kinds": [],
+  "unions": [],
+  "enums": [],
+  "nodeFields": [],
+  "defaults": [],
+  "records": [
+    {
+      "name": "DecisionFlag",
+      "fields": [
+        { "name": "shouldAct", "type": { "$type": "bool" }, "optionality": { "$type": "required" } }
+      ]
+    }
+  ],
+  "contracts": [
+    {
+      "name": "Planner",
+      "methods": [
+        {
+          "id": "decide",
+          "arguments": [
+            { "name": "orderId", "type": { "$type": "str" }, "optionality": { "$type": "required" } }
+          ],
+          "result": { "$type": "record", "name": "DecisionFlag" },
+          "authority": [ "planner.decide" ],
+          "destination": false,
+          "effect": { "determinism": "network", "host": "readsHost" },
+          "idempotent": true,
+          "serves": [ 1 ]
+        }
+      ]
+    }
+  ]
+}"""
+
+        let plannerDoc =
+            match ContractDocument.read agentFlagContractJson with
+            | Ok d -> d
+            | Error e -> failwithf "planner contract failed to parse: %A" e
+
+        let cfg = {
+            defaultProjectionConfig () with
+                ContractTrust = Map.ofList [ "Planner", AnswerTrust.Agent("planner-model", "2", "agent-7") ]
+        }
+
+        let vocab =
+            match ProgramProjector.projectWith cfg [ commerceDocument (); plannerDoc ] with
+            | Ok v -> v
+            | Error e -> failwithf "expected clean projection with Planner contract, got: %A" e
+
+        let basePol = {
+            permissivePolicy () with
+                Actions =
+                    (permissivePolicy ()).Actions
+                    @ [
+                        {
+                            ActionId = "Planner.decide"
+                            Classes = []
+                            RequireApproval = false
+                            Clauses = []
+                        }
+                    ]
+        }
+
+        let calls = ref 0
+
+        let neverCalledInvoker: RpcInvoker =
+            fun _ _ ->
+                calls.Value <- calls.Value + 1
+                async.Return(Error(CallError.Rejected(Category.System, "must not execute")))
+
+        // 1. Data-hole taint laundering blocked: ForeignParty (`Orders.getTier`) output hole flows into FirstParty `Fulfilment.reserve`
+        let foreignNoMutatePolicy = {
+            basePol with
+                PrincipalCeilings = [
+                    {
+                        PrincipalType = "ForeignParty"
+                        PrincipalId = Some "partner-loyalty"
+                        Ceiling = EffectCeiling.Bounded [ "loyalty.read"; "rpc:party-author"; "rpc:reads-host" ]
+                        RequireApprovalClasses = []
+                    }
+                ]
+        }
+
+        let dataTaintedPlan: RpcPlan = {
+            Steps = [
+                PlanStep.Call {
+                    StepId = "s1ForeignTier"
+                    Method = "Orders.getTier"
+                    Arguments = Map.ofList [ "customerId", ValueExpr.Literal(JStr "CUST-1") ]
+                }
+                PlanStep.Call {
+                    StepId = "s2TaintedReserve"
+                    Method = "Fulfilment.reserve"
+                    Arguments =
+                        Map.ofList [
+                            "sku", ValueExpr.Literal(JStr "SKU-1")
+                            "qty", ValueExpr.Hole("s1ForeignTier", [ "discountPercent" ])
+                        ]
+                }
+            ]
+            Outputs = []
+        }
+
+        match
+            now (
+                ProgramExecutor.execute
+                    vocab
+                    neverCalledInvoker
+                    (baseExecutionContext foreignNoMutatePolicy)
+                    dataTaintedPlan
+            )
+        with
+        | PlanOutcome.Refused(PlanRefusal.PolicyDenied(stepId, methodName, _, _)) ->
+            equal expect "zero calls ran when ForeignParty data-hole tainted FirstParty mutation" 0 calls.Value
+            equal expect "denied downstream FirstParty step id" "s2TaintedReserve" stepId
+            equal expect "denied downstream FirstParty method" "Fulfilment.reserve" methodName
+        | other -> expect $"expected PolicyDenied on ForeignParty-tainted downstream mutation, got {other}" false
+
+        // 2. EffectRegistry + lowered PlanAction.Invoke / RpcEffect.ProgramAuthors also enforce transitive taint
+        match ProgramProjector.lowerPlanAction vocab dataTaintedPlan with
+        | Error faults -> expect $"expected valid plan lowering, got {faults}" false
+        | Ok(PlanAction.Sequence actions) ->
+            let taintedInvokeAuthors =
+                actions
+                |> List.choose (function
+                    | PlanAction.Invoke(inv, _, authors) when inv.StepId = "s2TaintedReserve" -> Some authors
+                    | _ -> None)
+
+            equal
+                expect
+                "lowered PlanAction.Invoke carries transitive ForeignParty author"
+                [
+                    [
+                        {
+                            EntityType = "ForeignParty"
+                            Id = "partner-loyalty"
+                        }
+                    ]
+                ]
+                taintedInvokeAuthors
+
+            let performed = ResizeArray<string>()
+
+            let reg =
+                ProgramProjector.effectRegistry vocab foreignNoMutatePolicy principal resource (fun eff ->
+                    performed.Add eff.StepId)
+
+            let taintedEffect: RpcEffect = {
+                StepId = "s2TaintedReserve"
+                Method = "Fulfilment.reserve"
+                EffectKind = "fuaran.rpc/Fulfilment.reserve"
+                Destination = Some "local"
+                CanonicalArguments = """{"qty":5,"sku":"SKU-1"}"""
+                ProgramAuthors = [
+                    {
+                        EntityType = "ForeignParty"
+                        Id = "partner-loyalty"
+                    }
+                ]
+            }
+
+            let encodedEff = vocab.Witness.Dispatch.Effect.Encode taintedEffect
+
+            match Canonical.read encodedEff |> Result.mapError DecodeError.render with
+            | Error err -> expect $"failed to parse encoded RpcEffect: {err}" false
+            | Ok effJson ->
+                equal
+                    expect
+                    "EffectWitness round-trips ProgramAuthors"
+                    (Ok taintedEffect)
+                    (vocab.Witness.Dispatch.Effect.Decode effJson)
+
+            let gateDecision =
+                reg.PrimaryGate.Decide (Some 1_500L) taintedEffect.EffectKind taintedEffect
+
+            expect
+                "EffectRegistry primary gate denies ForeignParty-tainted FirstParty mutation"
+                (match gateDecision with
+                 | PolicyDecision.Deny _ -> true
+                 | _ -> false)
+        | Ok other -> expect $"expected Sequence PlanAction, got {other}" false
+
+        // 3. Choose-condition control-flow taint (`AnswerTrust.Agent`) + multi-author (`Agent` + `ForeignParty`) self-approval refusal
+        let agentNoEgressPolicy = {
+            basePol with
+                PrincipalCeilings = [
+                    {
+                        PrincipalType = "Agent"
+                        PrincipalId = None
+                        Ceiling =
+                            EffectCeiling.Bounded [
+                                "planner.decide"
+                                "loyalty.read"
+                                "inventory.write"
+                                "rpc:party-author"
+                                "rpc:reads-host"
+                                "rpc:mutates-host"
+                            ]
+                        RequireApprovalClasses = [ "rpc:mutates-host" ]
+                    }
+                ]
+        }
+
+        let chooseEgressPlan: RpcPlan = {
+            Steps = [
+                PlanStep.Call {
+                    StepId = "s1AgentDecide"
+                    Method = "Planner.decide"
+                    Arguments = Map.ofList [ "orderId", ValueExpr.Literal(JStr "ORD-9") ]
+                }
+                PlanStep.Choose(
+                    ValueExpr.Hole("s1AgentDecide", [ "shouldAct" ]),
+                    [
+                        PlanStep.Call {
+                            StepId = "s2BranchEgress"
+                            Method = "Fulfilment.notifyPartner"
+                            Arguments =
+                                Map.ofList [
+                                    "reservationId", ValueExpr.Literal(JStr "RES-9")
+                                    "chargeId", ValueExpr.Literal(JStr "CHG-9")
+                                ]
+                        }
+                    ],
+                    []
+                )
+            ]
+            Outputs = []
+        }
+
+        match
+            now (
+                ProgramExecutor.execute
+                    vocab
+                    neverCalledInvoker
+                    (baseExecutionContext agentNoEgressPolicy)
+                    chooseEgressPlan
+            )
+        with
+        | PlanOutcome.Refused(PlanRefusal.PolicyDenied(stepId, methodName, _, _)) ->
+            equal expect "Choose-controlled FirstParty egress step denied by Agent ceiling" "s2BranchEgress" stepId
+            equal expect "denied method inside Choose" "Fulfilment.notifyPartner" methodName
+        | other -> expect $"expected PolicyDenied on Agent-steered Choose egress, got {other}" false
+
+        // Multi-author taint: Choose steered by Agent (`Planner.decide`) AND consuming data hole from ForeignParty (`Orders.getTier`)
+        let multiTaintApprovalPlan: RpcPlan = {
+            Steps = [
+                PlanStep.Call {
+                    StepId = "s1Agent"
+                    Method = "Planner.decide"
+                    Arguments = Map.ofList [ "orderId", ValueExpr.Literal(JStr "ORD-9") ]
+                }
+                PlanStep.Call {
+                    StepId = "s2Party"
+                    Method = "Orders.getTier"
+                    Arguments = Map.ofList [ "customerId", ValueExpr.Literal(JStr "CUST-9") ]
+                }
+                PlanStep.Choose(
+                    ValueExpr.Hole("s1Agent", [ "shouldAct" ]),
+                    [
+                        PlanStep.Call {
+                            StepId = "s3Reserve"
+                            Method = "Fulfilment.reserve"
+                            Arguments =
+                                Map.ofList [
+                                    "sku", ValueExpr.Literal(JStr "SKU-9")
+                                    "qty", ValueExpr.Hole("s2Party", [ "discountPercent" ])
+                                ]
+                        }
+                    ],
+                    []
+                )
+            ]
+            Outputs = []
+        }
+
+        let liveInvoker =
+            RpcInvoker.ofHandlers (
+                Map.ofList [
+                    "Planner.decide", (fun _ -> async.Return(Ok(Some(JObj [ "shouldAct", JBool true ]))))
+                    "Orders.getTier",
+                    (fun _ -> async.Return(Ok(Some(JObj [ "discountPercent", JInt 10; "tier", JStr "gold" ]))))
+                    "Fulfilment.reserve",
+                    (fun _ -> async.Return(Ok(Some(JObj [ "confirmedQty", JInt 10; "reservationId", JStr "RES-99" ]))))
+                ]
+            )
+
+        match
+            now (
+                ProgramExecutor.execute
+                    vocab
+                    liveInvoker
+                    (baseExecutionContext agentNoEgressPolicy)
+                    multiTaintApprovalPlan
+            )
+        with
+        | PlanOutcome.NeedsApproval paused ->
+            equal
+                expect
+                "Choose-steered FirstParty mutation requires approval due to Agent taint"
+                [ "s3Reserve" ]
+                paused.GatedSteps
+
+            let agentEntity: EntityRef = {
+                EntityType = "Agent"
+                Id = "planner-model:2:agent-7"
+            }
+
+            let partyEntity: EntityRef = {
+                EntityType = "ForeignParty"
+                Id = "partner-loyalty"
+            }
+
+            let grant =
+                signGrant
+                    "approver-key-1"
+                    [| 1uy .. 32uy |]
+                    paused.PlanDigest
+                    paused.PolicyHash
+                    "rpc.plan.execute"
+                    "nonce-multi-taint-1"
+
+            // Self-approval by upstream Agent refused
+            let agentApproverCtx = {
+                baseExecutionContext agentNoEgressPolicy with
+                    Grant = Some(grant, grantContext Set.empty (fun _ -> Some agentEntity))
+            }
+
+            match now (ProgramExecutor.execute vocab liveInvoker agentApproverCtx multiTaintApprovalPlan) with
+            | PlanOutcome.Refused(PlanRefusal.SelfApprovalRefused(approver, _)) ->
+                equal expect "Agent self-approval refused" agentEntity approver
+            | other -> expect $"expected SelfApprovalRefused for Agent approver, got {other}" false
+
+            // Self-approval by upstream ForeignParty refused
+            let partyApproverCtx = {
+                baseExecutionContext agentNoEgressPolicy with
+                    Grant = Some(grant, grantContext Set.empty (fun _ -> Some partyEntity))
+            }
+
+            match now (ProgramExecutor.execute vocab liveInvoker partyApproverCtx multiTaintApprovalPlan) with
+            | PlanOutcome.Refused(PlanRefusal.SelfApprovalRefused(approver, _)) ->
+                equal expect "ForeignParty self-approval refused" partyEntity approver
+            | other -> expect $"expected SelfApprovalRefused for ForeignParty approver, got {other}" false
+
+            // Independent human approver admitted
+            let humanApproverCtx = {
+                baseExecutionContext agentNoEgressPolicy with
+                    Grant = Some(grant, grantContext Set.empty (fun _ -> Some approverEntity))
+            }
+
+            match now (ProgramExecutor.execute vocab liveInvoker humanApproverCtx multiTaintApprovalPlan) with
+            | PlanOutcome.Settled settled ->
+                equal
+                    expect
+                    "executed multi-taint steps under human grant"
+                    [ "s1Agent"; "s2Party"; "s3Reserve" ]
+                    settled.ExecutedSteps
+
+                equal expect "ConsumedGrantNonce recorded" (Some "nonce-multi-taint-1") settled.ConsumedGrantNonce
+            | other -> expect $"expected Settled under independent human grant, got {other}" false
+        | other -> expect $"expected NeedsApproval pause on Agent-tainted Choose branch, got {other}" false
+
+    // (h) Exact (IdlType, ArgumentConstraint) literal validation and directional optionality subtyping
+    case
+        "(h) validates ValueExpr.Literal and CompensationValue.Literal against exact (IdlType, ArgumentConstraint) rules and enforces directional optionality subtyping"
+    <| fun expect ->
+        let optContractJson =
+            """{
+  "version": 1,
+  "kinds": [],
+  "enums": [],
+  "nodeFields": [],
+  "defaults": [],
+  "unions": [
+    {
+      "name": "Option",
+      "params": [ "T" ],
+      "cases": [
+        { "tag": "Some", "fields": [ { "name": "value", "type": { "$type": "var", "name": "T" }, "optionality": { "$type": "required" } } ] },
+        { "tag": "None", "fields": [] }
+      ]
+    }
+  ],
+  "records": [
+    {
+      "name": "Profile",
+      "fields": [
+        { "name": "handle", "type": { "$type": "str" }, "optionality": { "$type": "required" } },
+        { "name": "nickname", "type": { "$type": "str" }, "optionality": { "$type": "optional" } },
+        { "name": "taggedBio", "type": { "$type": "union", "name": "Option", "args": [ { "$type": "str" } ] }, "optionality": { "$type": "required" } },
+        { "name": "optFlag", "type": { "$type": "bool" }, "optionality": { "$type": "optional" } }
+      ]
+    }
+  ],
+  "contracts": [
+    {
+      "name": "Accounts",
+      "methods": [
+        {
+          "id": "getProfile",
+          "arguments": [
+            {
+              "name": "userId",
+              "type": { "$type": "str" },
+              "optionality": { "$type": "required" },
+              "constraint": { "$type": "lengthBetween", "min": 2, "max": 8 }
+            }
+          ],
+          "result": { "$type": "record", "name": "Profile" },
+          "authority": [ "accounts.read" ],
+          "destination": false,
+          "effect": { "determinism": "network", "host": "readsHost" },
+          "idempotent": true,
+          "serves": [ 1 ]
+        },
+        {
+          "id": "requireLabel",
+          "arguments": [
+            { "name": "label", "type": { "$type": "str" }, "optionality": { "$type": "required" } },
+            {
+              "name": "ratio",
+              "type": { "$type": "float" },
+              "optionality": { "$type": "required" },
+              "constraint": { "$type": "floatBetween", "min": 0.0, "max": 1.0 }
+            }
+          ],
+          "result": { "$type": "str" },
+          "authority": [ "accounts.write" ],
+          "destination": false,
+          "effect": { "determinism": "network", "host": "writesHost" },
+          "idempotent": false,
+          "serves": [ 1 ]
+        },
+        {
+          "id": "acceptOptional",
+          "arguments": [
+            { "name": "optWire", "type": { "$type": "str" }, "optionality": { "$type": "optional" } },
+            { "name": "optTagged", "type": { "$type": "union", "name": "Option", "args": [ { "$type": "str" } ] }, "optionality": { "$type": "required" } }
+          ],
+          "result": { "$type": "str" },
+          "authority": [ "accounts.read" ],
+          "destination": false,
+          "effect": { "determinism": "network", "host": "readsHost" },
+          "idempotent": true,
+          "serves": [ 1 ]
+        },
+        {
+          "id": "undoConstrained",
+          "arguments": [
+            {
+              "name": "code",
+              "type": { "$type": "int" },
+              "optionality": { "$type": "required" },
+              "constraint": { "$type": "intBetween", "min": 10, "max": 20 }
+            },
+            { "name": "note", "type": { "$type": "str" }, "optionality": { "$type": "required" } }
+          ],
+          "result": { "$type": "nothing" },
+          "authority": [ "accounts.write" ],
+          "destination": false,
+          "effect": { "determinism": "network", "host": "writesHost" },
+          "idempotent": true,
+          "serves": [ 1 ]
+        }
+      ]
+    }
+  ]
+}"""
+
+        let optDoc =
+            match ContractDocument.read optContractJson with
+            | Ok d -> d
+            | Error e -> failwithf "optContractJson failed to parse: %A" e
+
+        // 1. Out-of-constraint CompensationValue.Literal (`code = 5` outside `IntBetween(10, 20)`) refused at projection
+        let badLiteralCompCfg = {
+            ProjectionConfig.defaults with
+                Annotations =
+                    Map.ofList [
+                        "Accounts.requireLabel",
+                        {
+                            MethodAnnotation.empty with
+                                Compensation =
+                                    Some {
+                                        CompensatingMethod = "Accounts.undoConstrained"
+                                        Arguments =
+                                            Map.ofList [
+                                                "code", CompensationValue.Literal(JInt 5)
+                                                "note", CompensationValue.Literal(JStr "rollback")
+                                            ]
+                                    }
+                        }
+                    ]
+        }
+
+        match ProgramProjector.projectWith badLiteralCompCfg [ optDoc ] with
+        | Error(ProjectionFault.InvalidCompensationBinding("Accounts.requireLabel", "Accounts.undoConstrained", _)) ->
+            ()
+        | other ->
+            expect $"expected InvalidCompensationBinding on out-of-range CompensationValue.Literal, got {other}" false
+
+        // 2. Option<T> -> T compensation binding refused at projection (`Profile.nickname` optional -> `undoConstrained.note` required)
+        let optToReqCompDocJson =
+            optContractJson.Replace(
+                """          "id": "requireLabel",""",
+                """          "id": "createProfile",
+          "arguments": [ { "name": "userId", "type": { "$type": "str" }, "optionality": { "$type": "optional" } } ],
+          "result": { "$type": "record", "name": "Profile" },
+          "authority": [ "accounts.write" ],
+          "destination": false,
+          "effect": { "determinism": "network", "host": "writesHost" },
+          "idempotent": false,
+          "serves": [ 1 ]
+        },
+        {
+          "id": "requireLabel","""
+            )
+
+        let optToReqDoc =
+            match ContractDocument.read optToReqCompDocJson with
+            | Ok d -> d
+            | Error e -> failwithf "optToReqCompDocJson failed: %A" e
+
+        let badOptFromResultCfg = {
+            ProjectionConfig.defaults with
+                Annotations =
+                    Map.ofList [
+                        "Accounts.createProfile",
+                        {
+                            MethodAnnotation.empty with
+                                Compensation =
+                                    Some {
+                                        CompensatingMethod = "Accounts.undoConstrained"
+                                        Arguments =
+                                            Map.ofList [
+                                                "code", CompensationValue.Literal(JInt 15)
+                                                "note", CompensationValue.FromResult [ "nickname" ]
+                                            ]
+                                    }
+                        }
+                    ]
+        }
+
+        match ProgramProjector.projectWith badOptFromResultCfg [ optToReqDoc ] with
+        | Error(ProjectionFault.InvalidCompensationBinding("Accounts.createProfile", "Accounts.undoConstrained", _)) ->
+            ()
+        | other -> expect $"expected InvalidCompensationBinding on FromResult Option<T> -> T, got {other}" false
+
+        let badOptFromArgCfg = {
+            ProjectionConfig.defaults with
+                Annotations =
+                    Map.ofList [
+                        "Accounts.createProfile",
+                        {
+                            MethodAnnotation.empty with
+                                Compensation =
+                                    Some {
+                                        CompensatingMethod = "Accounts.undoConstrained"
+                                        Arguments =
+                                            Map.ofList [
+                                                "code", CompensationValue.Literal(JInt 15)
+                                                "note", CompensationValue.FromArgument [ "userId" ]
+                                            ]
+                                    }
+                        }
+                    ]
+        }
+
+        match ProgramProjector.projectWith badOptFromArgCfg [ optToReqDoc ] with
+        | Error(ProjectionFault.InvalidCompensationBinding("Accounts.createProfile", "Accounts.undoConstrained", _)) ->
+            ()
+        | other -> expect $"expected InvalidCompensationBinding on FromArgument Option<T> -> T, got {other}" false
+
+        // 3. Plan literal constraint violations caught directly even alongside sibling holes or missing required args
+        let optVocab =
+            match ProgramProjector.project [ optDoc ] with
+            | Ok v -> v
+            | Error e -> failwithf "optDoc projection failed: %A" e
+
+        let badLiteralsPlan: RpcPlan = {
+            Steps = [
+                PlanStep.Call {
+                    StepId = "s1ShortStr"
+                    Method = "Accounts.getProfile"
+                    Arguments = Map.ofList [ "userId", ValueExpr.Literal(JStr "x") ]
+                }
+                PlanStep.Call {
+                    StepId = "s2BadFloat"
+                    Method = "Accounts.requireLabel"
+                    Arguments =
+                        Map.ofList [
+                            "label", ValueExpr.Hole("s1ShortStr", [ "handle" ])
+                            "ratio", ValueExpr.Literal(JFloat 1.5)
+                        ]
+                }
+            ]
+            Outputs = []
+        }
+
+        match PlanGate.validate optVocab badLiteralsPlan with
+        | Error faults ->
+            expect
+                "LengthBetween literal violation reported on s1ShortStr"
+                (faults
+                 |> List.exists (function
+                     | PlanValidationFault.InvalidLiteralArgument("s1ShortStr", "Accounts.getProfile", _) -> true
+                     | _ -> false))
+
+            expect
+                "FloatBetween literal violation reported on s2BadFloat alongside sibling hole"
+                (faults
+                 |> List.exists (function
+                     | PlanValidationFault.InvalidLiteralArgument("s2BadFloat", "Accounts.requireLabel", _) -> true
+                     | _ -> false))
+        | Ok _ -> expect "expected InvalidLiteralArgument faults" false
+
+        // 4. Option<T> -> T refused on plan holes (both omitted-member Optional and tagged Option<T> union)
+        let badOptToReqPlan: RpcPlan = {
+            Steps = [
+                PlanStep.Call {
+                    StepId = "s1"
+                    Method = "Accounts.getProfile"
+                    Arguments = Map.ofList [ "userId", ValueExpr.Literal(JStr "usr1") ]
+                }
+                PlanStep.Call {
+                    StepId = "s2WireOptToReq"
+                    Method = "Accounts.requireLabel"
+                    Arguments =
+                        Map.ofList [
+                            "label", ValueExpr.Hole("s1", [ "nickname" ])
+                            "ratio", ValueExpr.Literal(JFloat 0.5)
+                        ]
+                }
+                PlanStep.Call {
+                    StepId = "s3UnionOptToReq"
+                    Method = "Accounts.requireLabel"
+                    Arguments =
+                        Map.ofList [
+                            "label", ValueExpr.Hole("s1", [ "taggedBio" ])
+                            "ratio", ValueExpr.Literal(JFloat 0.5)
+                        ]
+                }
+                PlanStep.Choose(ValueExpr.Hole("s1", [ "optFlag" ]), [], [])
+            ]
+            Outputs = [ "badOut", ValueExpr.Hole("s1", [ "nickname" ]) ]
+        }
+
+        match PlanGate.validate optVocab badOptToReqPlan with
+        | Error faults ->
+            expect
+                "Optionality.Optional -> Required refused as HoleTypeMismatch"
+                (faults
+                 |> List.exists (function
+                     | PlanValidationFault.HoleTypeMismatch("s2WireOptToReq", "label", "s1", _) -> true
+                     | _ -> false))
+
+            expect
+                "Option<str> union -> Required str refused as HoleTypeMismatch"
+                (faults
+                 |> List.exists (function
+                     | PlanValidationFault.HoleTypeMismatch("s3UnionOptToReq", "label", "s1", _) -> true
+                     | _ -> false))
+
+            expect
+                "optional boolean Choose condition refused as NonBooleanCondition"
+                (faults
+                 |> List.exists (function
+                     | PlanValidationFault.NonBooleanCondition _ -> true
+                     | _ -> false))
+
+            expect
+                "optional omitted field projected directly into required output refused"
+                (faults
+                 |> List.exists (function
+                     | PlanValidationFault.InvalidOutputProjection("badOut", _) -> true
+                     | _ -> false))
+        | Ok _ -> expect "expected Option<T> -> T validation refusals" false
+
+        // 5. Directional T -> Option<T> and Option<T> -> Option<T> admitted and executed end-to-end
+        let validDirectionalPlan: RpcPlan = {
+            Steps = [
+                PlanStep.Call {
+                    StepId = "s1"
+                    Method = "Accounts.getProfile"
+                    Arguments = Map.ofList [ "userId", ValueExpr.Literal(JStr "usr1") ]
+                }
+                // T -> Option<T> on both wire-optional and tagged Option<str>
+                PlanStep.Call {
+                    StepId = "s2ReqToOpt"
+                    Method = "Accounts.acceptOptional"
+                    Arguments =
+                        Map.ofList [
+                            "optWire", ValueExpr.Hole("s1", [ "handle" ])
+                            "optTagged", ValueExpr.Hole("s1", [ "handle" ])
+                        ]
+                }
+                // Option<T> -> Option<T> (absent optional field -> omitted wire arg & None union)
+                PlanStep.Call {
+                    StepId = "s3OptToOpt"
+                    Method = "Accounts.acceptOptional"
+                    Arguments =
+                        Map.ofList [
+                            "optWire", ValueExpr.Hole("s1", [ "nickname" ])
+                            "optTagged", ValueExpr.Hole("s1", [ "nickname" ])
+                        ]
+                }
+            ]
+            Outputs = [
+                "first", ValueExpr.Hole("s2ReqToOpt", [])
+                "second", ValueExpr.Hole("s3OptToOpt", [])
+            ]
+        }
+
+        let seenRequests = ResizeArray<string>()
+
+        let optInvoker =
+            RpcInvoker.ofHandlers (
+                Map.ofList [
+                    "Accounts.getProfile",
+                    (fun _ ->
+                        // `nickname` omitted on wire!
+                        async.Return(
+                            Ok(Some(JObj [ "handle", JStr "ada"; "taggedBio", JObj [ "$type", JStr "None" ] ]))
+                        ))
+                    "Accounts.acceptOptional",
+                    (fun req ->
+                        let rendered = Canonical.write Rendering.CrossHost req
+                        seenRequests.Add rendered
+                        async.Return(Ok(Some(JStr rendered))))
+                ]
+            )
+
+        let openPol: PolicyDocument = {
+            FormatVersion = 1
+            PolicyId = "opt-open"
+            PermitUndeclared = true
+            HostCeiling = EffectCeiling.Unbounded
+            RequireApprovalClasses = []
+            PrincipalCeilings = []
+            Egress = {
+                AllowAnyOrigin = false
+                AllowLocal = true
+                AllowNonNetwork = false
+                Rules = []
+            }
+            Actions = []
+        }
+
+        match now (ProgramExecutor.execute optVocab optInvoker (baseExecutionContext openPol) validDirectionalPlan) with
+        | PlanOutcome.Settled _ ->
+            equal
+                expect
+                "T -> Option<T> wraps Some and Option<T> -> Option<T> maps absent field to omitted/None"
+                [
+                    """{"optTagged":{"$type":"Some","value":"ada"},"optWire":"ada"}"""
+                    """{"optTagged":{"$type":"None"}}"""
+                ]
+                (List.ofSeq seenRequests)
+        | other -> expect $"expected Settled on valid directional optionality plan, got {other}" false
+
+    // (i) WindowCounters advancement on NeedsApproval + pointwise-max Choose + UTF-8 PayloadBytes
+    case
+        "(i) advances WindowCounters across NeedsApproval leaves, takes pointwise maxima across Choose branches, and counts UTF-8 PayloadBytes"
+    <| fun expect ->
+        let vocab = projectFixture ()
+
+        // 1. Two NeedsApproval mutations under CountPerWindow(maxCount = 1) must be refused BEFORE step 1 runs
+        let approvalWindowPolicy = {
+            approvalGatedMutationsPolicy () with
+                Actions =
+                    (approvalGatedMutationsPolicy ()).Actions
+                    |> List.map (fun ap ->
+                        if ap.ActionId = "Fulfilment.reserve" then
+                            {
+                                ap with
+                                    Clauses = [ PolicyClause.CountPerWindow("reserve-cap", 1, 60) ]
+                            }
+                        else
+                            ap)
+        }
+
+        let twoGatedReservesPlan: RpcPlan = {
+            Steps = [
+                PlanStep.Call {
+                    StepId = "r1"
+                    Method = "Fulfilment.reserve"
+                    Arguments = Map.ofList [ "sku", ValueExpr.Literal(JStr "A"); "qty", ValueExpr.Literal(JInt 1) ]
+                }
+                PlanStep.Call {
+                    StepId = "r2"
+                    Method = "Fulfilment.reserve"
+                    Arguments = Map.ofList [ "sku", ValueExpr.Literal(JStr "B"); "qty", ValueExpr.Literal(JInt 1) ]
+                }
+            ]
+            Outputs = []
+        }
+
+        match PlanGate.evaluatePolicy vocab (baseExecutionContext approvalWindowPolicy) twoGatedReservesPlan with
+        | Error(PlanRefusal.PolicyDenied(stepId, _, guidance, _)) ->
+            equal expect "second NeedsApproval reserve breaches simulated CountPerWindow at preflight" "r2" stepId
+            equal expect "denial code is count-over-window" "count-over-window" guidance.Code
+        | other -> expect $"expected PolicyDenied(count-over-window) across two NeedsApproval steps, got {other}" false
+
+        // 2. Choose branches take pointwise maximum (one call in whenTrue and one in whenFalse under maxCount = 1 + MinDwell = 10 is ALLOWED with max Count = 1)
+        let chooseWindowPolicy = {
+            permissivePolicy () with
+                Actions =
+                    (permissivePolicy ()).Actions
+                    |> List.map (fun ap ->
+                        if ap.ActionId = "Fulfilment.reserve" then
+                            {
+                                ap with
+                                    Clauses = [
+                                        PolicyClause.CountPerWindow("reserve-cap", 1, 60)
+                                        PolicyClause.MinDwell("reserve-dwell", 10)
+                                    ]
+                            }
+                        else
+                            ap)
+        }
+
+        let mutuallyExclusiveChoosePlan: RpcPlan = {
+            Steps = [
+                PlanStep.Choose(
+                    ValueExpr.Literal(JBool true),
+                    [
+                        PlanStep.Call {
+                            StepId = "rTrue"
+                            Method = "Fulfilment.reserve"
+                            Arguments =
+                                Map.ofList [ "sku", ValueExpr.Literal(JStr "A"); "qty", ValueExpr.Literal(JInt 1) ]
+                        }
+                    ],
+                    [
+                        PlanStep.Call {
+                            StepId = "rFalse"
+                            Method = "Fulfilment.reserve"
+                            Arguments =
+                                Map.ofList [ "sku", ValueExpr.Literal(JStr "B"); "qty", ValueExpr.Literal(JInt 1) ]
+                        }
+                    ]
+                )
+            ]
+            Outputs = []
+        }
+
+        match PlanGate.evaluatePolicy vocab (baseExecutionContext chooseWindowPolicy) mutuallyExclusiveChoosePlan with
+        | Ok(_, PlanGateVerdict.Allow(_, _, updatedCounters)) ->
+            equal expect "pointwise-max Choose counter Count is 1, not 2" 1 updatedCounters.["reserve-cap"].Count
+        | other -> expect $"expected Allow with pointwise-max Count = 1 across Choose arms, got {other}" false
+
+        // Adding a sequential reserve AFTER Choose exceeds max(1, 1) + 1 = 2 > 1
+        let chooseThenSequentialPlan: RpcPlan = {
+            Steps =
+                mutuallyExclusiveChoosePlan.Steps
+                @ [
+                    PlanStep.Call {
+                        StepId = "rAfter"
+                        Method = "Fulfilment.reserve"
+                        Arguments = Map.ofList [ "sku", ValueExpr.Literal(JStr "C"); "qty", ValueExpr.Literal(JInt 1) ]
+                    }
+                ]
+            Outputs = []
+        }
+
+        match PlanGate.evaluatePolicy vocab (baseExecutionContext chooseWindowPolicy) chooseThenSequentialPlan with
+        | Error(PlanRefusal.PolicyDenied("rAfter", _, _, _)) -> ()
+        | other -> expect $"expected PolicyDenied on rAfter following Choose, got {other}" false
+
+        // 3. UTF-8 PayloadBytes vs UTF-16 String.Length: `{"orderId":"€€€€€🚀"}` is 20 UTF-16 code units but 32 UTF-8 bytes
+        let multiByteOrderId = "\u20AC\u20AC\u20AC\u20AC\u20AC\uD83D\uDE80"
+
+        let byteCeiling25Policy = {
+            permissivePolicy () with
+                Actions =
+                    (permissivePolicy ()).Actions
+                    |> List.map (fun ap ->
+                        if ap.ActionId = "Orders.getOrder" then
+                            {
+                                ap with
+                                    Clauses = [ PolicyClause.ByteCeiling 25 ]
+                            }
+                        else
+                            ap)
+        }
+
+        let utf8Plan: RpcPlan = {
+            Steps = [
+                PlanStep.Call {
+                    StepId = "sUtf8"
+                    Method = "Orders.getOrder"
+                    Arguments = Map.ofList [ "orderId", ValueExpr.Literal(JStr multiByteOrderId) ]
+                }
+            ]
+            Outputs = []
+        }
+
+        match PlanGate.evaluatePolicy vocab (baseExecutionContext byteCeiling25Policy) utf8Plan with
+        | Error(PlanRefusal.PolicyDenied("sUtf8", "Orders.getOrder", guidance, _)) ->
+            equal expect "32 UTF-8 bytes refused against ByteCeiling 25" "payload-over-ceiling" guidance.Code
+        | other -> expect $"expected payload-over-ceiling on 32 UTF-8 byte payload, got {other}" false
+
+        let reg25 =
+            ProgramProjector.effectRegistry vocab byteCeiling25Policy principal resource ignore
+
+        let utf8Eff: RpcEffect = {
+            StepId = "sUtf8"
+            Method = "Orders.getOrder"
+            EffectKind = "fuaran.rpc/Orders.getOrder"
+            Destination = Some "local"
+            CanonicalArguments = Canonical.write Rendering.CrossHost (JObj [ "orderId", JStr multiByteOrderId ])
+            ProgramAuthors = []
+        }
+
+        expect
+            "EffectRegistry also refuses 32 UTF-8 bytes against ByteCeiling 25"
+            (match reg25.PrimaryGate.Decide (Some 1_500L) utf8Eff.EffectKind utf8Eff with
+             | PolicyDecision.Deny _ -> true
+             | _ -> false)
+
+    // (j) Dynamic runtime NeedsApproval grant verification + ConsumedGrantNonce & partial UpdatedCounters across outcomes
+    case
+        "(j) verifies context.Grant on dynamic hole-resolved NeedsApproval clauses and reports ConsumedGrantNonce plus partial UpdatedCounters across Settled, NeedsApproval, and Faulted outcomes"
+    <| fun expect ->
+        let vocab = projectFixture ()
+
+        let windowedPolicy = {
+            permissivePolicy () with
+                Actions =
+                    (permissivePolicy ()).Actions
+                    |> List.map (fun ap ->
+                        if ap.ActionId = "Orders.getOrder" then
+                            {
+                                ap with
+                                    Clauses = [ PolicyClause.CountPerWindow("read-win", 10, 60) ]
+                            }
+                        elif ap.ActionId = "Fulfilment.reserve" then
+                            {
+                                ap with
+                                    Clauses = [ PolicyClause.CountPerWindow("write-win", 10, 60) ]
+                            }
+                        else
+                            ap)
+        }
+
+        // Secondary gate escalates `Fulfilment.reserve` to `NeedsApproval` dynamically when hole-resolved `qty > 5`
+        let dynamicQtyGate (req: PolicyRequest) : PolicyVerdict =
+            if req.Action.Id = "Fulfilment.reserve" then
+                match req.Context.Arguments with
+                | JObj fields ->
+                    match fields |> List.tryFind (fun (k, _) -> k = "qty") with
+                    | Some(_, JInt q) when q > 5 -> PolicyVerdict.NeedsApproval("sha256:" + String.replicate 64 "a")
+                    | _ -> PolicyVerdict.Allow
+                | _ -> PolicyVerdict.Allow
+            else
+                PolicyVerdict.Allow
+
+        let makeInvoker (orderQty: int) (failWebhook: bool) =
+            RpcInvoker.ofHandlers (
+                Map.ofList [
+                    "Orders.getOrder",
+                    (fun _ ->
+                        async.Return(
+                            Ok(
+                                Some(
+                                    JObj [
+                                        "customerId", JStr "CUST-77"
+                                        "internalSecretNote", JStr "N"
+                                        "quantity", JInt orderQty
+                                        "sku", JStr "SKU-77"
+                                    ]
+                                )
+                            )
+                        ))
+                    "Fulfilment.reserve",
+                    (fun _ ->
+                        async.Return(Ok(Some(JObj [ "confirmedQty", JInt orderQty; "reservationId", JStr "RES-77" ]))))
+                    "Fulfilment.release", (fun _ -> async.Return(Ok None))
+                    "Fulfilment.notifyPartner",
+                    (fun _ ->
+                        if failWebhook then
+                            async.Return(Error(CallError.Transport("webhook down", None)))
+                        else
+                            async.Return(Ok None))
+                ]
+            )
+
+        let dynPlan: RpcPlan = {
+            Steps = [
+                PlanStep.Call {
+                    StepId = "s1Read"
+                    Method = "Orders.getOrder"
+                    Arguments = Map.ofList [ "orderId", ValueExpr.Literal(JStr "ORD-77") ]
+                }
+                PlanStep.Call {
+                    StepId = "s2Reserve"
+                    Method = "Fulfilment.reserve"
+                    Arguments =
+                        Map.ofList [
+                            "sku", ValueExpr.Hole("s1Read", [ "sku" ])
+                            "qty", ValueExpr.Hole("s1Read", [ "quantity" ])
+                        ]
+                }
+                PlanStep.Call {
+                    StepId = "s3Webhook"
+                    Method = "Fulfilment.notifyPartner"
+                    Arguments =
+                        Map.ofList [
+                            "reservationId", ValueExpr.Hole("s2Reserve", [ "reservationId" ])
+                            "chargeId", ValueExpr.Literal(JStr "CHG-NONE")
+                        ]
+                }
+            ]
+            Outputs = [ "reservationId", ValueExpr.Hole("s2Reserve", [ "reservationId" ]) ]
+        }
+
+        let baseCtx = baseExecutionContext windowedPolicy
+
+        // 1. Without a grant when s1Read returns qty = 8 (> 5): pauses cleanly after s1Read (zero mutations!), preserving read-win = 1
+        match now (ProgramExecutor.executeWithSecondary dynamicQtyGate vocab (makeInvoker 8 false) baseCtx dynPlan) with
+        | PlanOutcome.NeedsApproval paused ->
+            equal expect "dynamically gated step named" [ "s2Reserve" ] paused.GatedSteps
+            equal expect "no grant consumed on pause" None paused.ConsumedGrantNonce
+            equal expect "read counter preserved on dynamic pause" 1 paused.UpdatedCounters.["read-win"].Count
+            expect "write counter untouched on dynamic pause" (not (paused.UpdatedCounters.ContainsKey "write-win"))
+
+            // 2. Worker-signed grant refused dynamically via verifyAtomicGrant
+            let badWorkerGrant =
+                signGrant
+                    "worker-key-1"
+                    [| 33uy .. 64uy |]
+                    paused.PlanDigest
+                    paused.PolicyHash
+                    "rpc.plan.execute"
+                    "dyn-worker-nonce"
+
+            let badWorkerCtx = {
+                baseCtx with
+                    Grant = Some(badWorkerGrant, grantContext Set.empty (fun _ -> Some approverEntity))
+            }
+
+            match
+                now (
+                    ProgramExecutor.executeWithSecondary dynamicQtyGate vocab (makeInvoker 8 false) badWorkerCtx dynPlan
+                )
+            with
+            | PlanOutcome.Refused(PlanRefusal.GrantRefused(GrantRefusalReason.ForbiddenKeyRole, _)) -> ()
+            | other -> expect $"expected dynamic GrantRefused(ForbiddenKeyRole), got {other}" false
+
+            // 3. Valid Approver-signed grant dynamically verified via verifyAtomicGrant -> settles and reports ConsumedGrantNonce
+            let validDynGrant =
+                signGrant
+                    "approver-key-1"
+                    [| 1uy .. 32uy |]
+                    paused.PlanDigest
+                    paused.PolicyHash
+                    "rpc.plan.execute"
+                    "dyn-approver-nonce-1"
+
+            let grantedCtx = {
+                baseCtx with
+                    Grant = Some(validDynGrant, grantContext Set.empty (fun _ -> Some approverEntity))
+            }
+
+            match
+                now (ProgramExecutor.executeWithSecondary dynamicQtyGate vocab (makeInvoker 8 false) grantedCtx dynPlan)
+            with
+            | PlanOutcome.Settled settled ->
+                equal
+                    expect
+                    "dynamic grant consumed nonce reported on SettledPlan"
+                    (Some "dyn-approver-nonce-1")
+                    settled.ConsumedGrantNonce
+
+                equal expect "settled read-win counter" 1 settled.UpdatedCounters.["read-win"].Count
+                equal expect "settled write-win counter" 1 settled.UpdatedCounters.["write-win"].Count
+            | other -> expect $"expected Settled under valid dynamic ApprovalGrant, got {other}" false
+
+            // 4. When s1Read returns qty = 2 (<= 5), no step hits NeedsApproval so attached grant stays unconsumed (None)
+            match
+                now (ProgramExecutor.executeWithSecondary dynamicQtyGate vocab (makeInvoker 2 false) grantedCtx dynPlan)
+            with
+            | PlanOutcome.Settled settledNoApproval ->
+                equal expect "unused grant reports ConsumedGrantNonce = None" None settledNoApproval.ConsumedGrantNonce
+            | other -> expect $"expected Settled without consuming grant when qty <= 5, got {other}" false
+
+            // 5. When s3Webhook faults AFTER s2Reserve committed under the grant, FaultedPlan reports ConsumedGrantNonce AND partial UpdatedCounters
+            match
+                now (ProgramExecutor.executeWithSecondary dynamicQtyGate vocab (makeInvoker 8 true) grantedCtx dynPlan)
+            with
+            | PlanOutcome.Faulted faulted ->
+                equal expect "faulted at s3Webhook" "s3Webhook" faulted.FailedStepId
+
+                equal
+                    expect
+                    "FaultedPlan reports consumed grant nonce to prevent replay"
+                    (Some "dyn-approver-nonce-1")
+                    faulted.ConsumedGrantNonce
+
+                equal
+                    expect
+                    "FaultedPlan preserves partial read-win counter"
+                    1
+                    faulted.UpdatedCounters.["read-win"].Count
+
+                equal
+                    expect
+                    "FaultedPlan preserves partial write-win counter from committed s2Reserve"
+                    1
+                    faulted.UpdatedCounters.["write-win"].Count
+
+                equal
+                    expect
+                    "s2Reserve compensated cleanly on s3Webhook fault"
+                    [
+                        {
+                            ForStepId = "s2Reserve"
+                            CompensatingMethod = "Fulfilment.release"
+                            Outcome = Ok()
+                        }
+                    ]
+                    faulted.Compensations
+            | other -> expect $"expected Faulted with ConsumedGrantNonce and partial UpdatedCounters, got {other}" false
+        | other -> expect $"expected dynamic NeedsApproval pause when qty = 8 and Grant = None, got {other}" false
 ]
