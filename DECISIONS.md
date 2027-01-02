@@ -1787,3 +1787,56 @@ in-memory witness, while job computation scheduling and caller ownership compari
   require the HTTP layer not to strip.
 - Shipping `fable/` source items in `Fuaran.RPC.AspNetCore`: rejected — the package compiles against
   `Microsoft.AspNetCore.App` and has no Fable target.
+
+## D72 — The specification pin moves to 0.6.0, closed parameterised records and unions run end to end on `Fuaran.Core 0.48.0`, and `ContractDocument.read` enforces the closed wire subset; D9, D49, D50 and D63 amended (2027-01-02, fuaran-core#1029)
+
+**Decided.** `<FuaranRpcSpecificationCommit>` advances from `0.4.0` (`f6e929447a2fee0de2c10546532395186845a23e`) across
+`0.5.0` (`f622597`) to `0.6.0` (`efa39379720fb7d3813a6a80148be4a56f5a33da`), staying on the open `0.4.0` package draft
+slot:
+
+1. **Conformance with specification `0.5.0` and `0.6.0`.**
+   - `Corpus.Subject` gains `StatedTraceparent: (string -> string option) option` and `Corpus.run` handles `"request",
+     "table"`, certifying `Trace.tryRead` (runtime) and `Server.statedTraceparent` (server core) against all 28 cases
+     of `corpus/request/traceparent.json` on `.NET` and Fable/Node.
+   - `Negotiation.encoding` and `Negotiation.admits` (`Negotiation.fs`) enforce the full RFC 9110 grammar pinned in
+     `0.6.0` section 10.5 (`corpus/negotiation/encoding.json`, 41 cases): quote-aware splitting that refuses unclosed
+     quotes or trailing escapes, RFC 9110 token/quoted-string parameter parsing, at most one `charset=utf-8` on
+     `Content-Type`, refusal of malformed ranges, duplicate `charset`, duplicate `q`, quoted `q`, and non-`0*3DIGIT`
+     `qvalue`s anywhere in `Accept` (`406`), and specificity-first `q=0` exclusion (`type/subtype` > `type/*` > `*/*`).
+   - `Cbor.read` (`Cbor.fs`) and the TypeScript client runtime's `readItem` (`Templates/client-runtime.ts`) check
+     container nesting depth (`MaxDepth = 512`) immediately after reading an array or map head and before reading item
+     bytes or checking remaining byte counts, certifying `corpus/binary/reject-nesting-truncated.cbor` as
+     `LimitExceeded` ahead of truncated-item `InvalidJson`.
+
+2. **Closed instantiations of parameterised `records` and `unions` over `Fuaran.Core 0.48.0` (amending D9).**
+   - `Fuaran.Core.Idl 0.48.0` (`TypeParams.bind`, `TypeParams.bindRecord`, `TypeParams.substitute`,
+     `Decode.valueStrictDetailed`, `Encode.encodeNode`) and `Fuaran.Core.Idl.Codegen 0.48.0` (`Gen.fsharpTypes`,
+     `Gen.fsharpCodecModule`, `Gen.typescriptModule`, `Gen.typescriptDeclarations`, `Gen.jsonSchema`,
+     `Gen.contractArgumentSchemas`, `FStarTarget`) already parse, encode, decode, and emit generic `records` (`params`)
+     and `unions` (`params`) and their closed instantiations (`args`).
+   - `BinaryImage.toWire` and `BinaryImage.ofWire` (`Cbor.fs`), `PlanSchema.resolveTypePath` and
+     `PlanSchema.sampleJsonForType` (`Fuaran.RPC.Program/Projection.fs`), `FSharpBinding.hostType`
+     (`Types.<Name><'T1, ...>`), and `Templates/client-runtime.ts` (`valueOf` and `writeValue`) now bind and substitute
+     type arguments across every field and case, certifying `Option<T>`, `Page<T>`, and `Catalogue.page`
+     (`request/generic-page`, `reply/generic-page`, `binary/arguments-generic-page`, `binary/result-generic-page`) on
+     `.NET`, Fable/Node, TypeScript, and `Fuaran.RPC.Program`.
+
+3. **Total wire-subset validation at `ContractDocument.read` (amending D9 and D49).**
+   - `ContractDocument.reached` substitutes bound type arguments when traversing reachable record and union fields
+     (bounded at `MaxTypeDepth = 64` so non-regular expanding generic recursion terminates with a `DocumentFault.NoWireForm`
+     refusal rather than diverging), and `ContractDocument.wireMember` matches every case of `IdlType` exhaustively with
+     no wildcard, refusing `THosted`, `TJson`, `TNode`, `TKind`, `TOp`, `TClosure`, `TFn`, `TOpaque`, unbound `TVar`,
+     type-argument arity mismatches, and `Optionality.HostOnly` record or union-case fields at load time (alongside
+     `Artifact.ofJsonDetailed` / `Declare.errors`, which refuses `contract/reject-open-type-parameter`, and
+     `Contract.faults`).
+   - Because `ContractDocument.read` refuses `TJson` and other non-wire types at document load, `Generate.run` now
+     reports them as `Refusal.Document(DocumentFault.NoWireForm _)`; `Refusal.UnsupportedType` stays on `Refusal` for
+     callers passing a synthetic `Plan` directly to `Generate.files`.
+
+**Considered.**
+- Waiting on a new `Fuaran.Core` release for parameterised records and unions: rejected — `Fuaran.Core 0.48.0` already
+  ships `TypeParams` and full generic codegen across F#, TypeScript, JSON Schema, and F*, so supporting closed
+  instantiations immediately unlocks non-field `Option<T>` and `Page<T>` with zero package pin changes.
+- Leaving `THosted`, `TJson`, `TNode`, and `HostOnly` fields to fail later in CBOR encoding or `FSharpBinding.signature`:
+  rejected — a host reading a contract document at run time without the generator (`ContractDocument.read`) would admit
+  methods that specification sections 3.5 and 3.6 forbid and fail only when serving or encoding a call.

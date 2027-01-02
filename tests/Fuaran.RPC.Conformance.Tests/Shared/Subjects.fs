@@ -92,6 +92,7 @@ let client: Subject =
                 | Error refusal, Error(CallError.Transport(_, Some s)) when s = status -> Error refusal
                 | _, other -> Error(mismatch (sprintf "an error reply with status %d ended as %A" status other)))
         StatedVersion = None
+        StatedTraceparent = None
         Choose = Some(fun spoken served -> Client.resendVersion spoken [] served)
     }
 
@@ -292,6 +293,7 @@ let server: Subject = {
             | _ -> Error $"the envelope's reply is not framed as section 5.5 says: {reply}")
     ReadError = None
     StatedVersion = Some(fun value -> Server.statedVersion [ Negotiation.Header, value ])
+    StatedTraceparent = Some(fun value -> Server.statedTraceparent [ Trace.Header, value ])
     Choose = None
 }
 

@@ -294,13 +294,19 @@ module ContractDocument =
             |> JObj
         | other -> other
 
-    /// What a type declares that changes its wire form (section 3.5), as a sentence; `None` when it declares nothing.
+    [<Literal>]
+    let private MaxTypeDepth = 64
+
+    /// What a type declares that changes its wire form or falls outside the wire subset of section 3.5, as a
+    /// sentence; `None` when it is inside the wire subset.
     let private wireMember (idl: Idl) (t: IdlType) : string option =
         let enumOf name =
             idl.Enums |> List.tryFind (fun e -> e.Name = name)
 
         let fieldMember (owner: string) (f: IdlField) =
-            if not f.Aliases.IsEmpty then
+            if f.Opt = Optionality.HostOnly then
+                Some $"the field '{f.Name}' of {owner} is host-only"
+            elif not f.Aliases.IsEmpty then
                 Some $"the field '{f.Name}' of {owner} declares aliases"
             elif f.Presence.IsSome then
                 Some $"the field '{f.Name}' of {owner} declares a presence rule"
@@ -308,23 +314,43 @@ module ContractDocument =
                 None
 
         match t with
+        | TStr
+        | TInt
+        | TBool
+        | TFloat
+        | TInt64
+        | TDecimal
+        | TBytes
+        | TTimeOfDay
+        | TDuration
+        | TList _
+        | TSet _
+        | TMap _
+        | TKeyedMap _
+        | TTuple _ -> None
         | TEnum name ->
             enumOf name
             |> Option.filter (fun e -> not e.Aliases.IsEmpty)
             |> Option.map (fun _ -> $"the enumeration '{name}' declares aliases")
-        | TRecord(name, _) ->
+        | TRecord(name, args) ->
             idl.Records
             |> List.tryFind (fun r -> r.Name = name)
             |> Option.bind (fun r ->
-                if r.Inline then
+                if r.Params.Length <> args.Length then
+                    Some
+                        $"the record '{name}' declares {r.Params.Length} type parameter(s) and is applied to {args.Length}"
+                elif r.Inline then
                     Some $"the record '{name}' is declared inline"
                 else
                     r.Fields |> List.tryPick (fieldMember $"the record '{name}'"))
-        | TUnion(name, _) ->
+        | TUnion(name, args) ->
             idl.Unions
             |> List.tryFind (fun u -> u.Name = name)
             |> Option.bind (fun u ->
-                if u.Discrimination <> UnionDiscrimination.Tagged then
+                if u.Params.Length <> args.Length then
+                    Some
+                        $"the union '{name}' declares {u.Params.Length} type parameter(s) and is applied to {args.Length}"
+                elif u.Discrimination <> UnionDiscrimination.Tagged then
                     Some $"the union '{name}' tells its cases apart by presence"
                 elif u.TagRule <> UnionTagRule.CaseName then
                     Some $"the union '{name}' declares a tag rule"
@@ -338,24 +364,42 @@ module ContractDocument =
                         else
                             c.Fields
                             |> List.tryPick (fieldMember $"the case '{c.Tag}' of the union '{name}'")))
-        | _ -> None
+        | TVar name -> Some $"the type parameter '{name}' is not bound"
+        | THosted codec -> Some $"the hosted type '{codec.FSharp}' has no wire form"
+        | TJson -> Some "arbitrary JSON ('json') has no declared wire schema"
+        | TNode -> Some "a tree node ('node') is not a contract wire type"
+        | TKind -> Some "a bare node kind ('kind') is not a contract wire type"
+        | TOp -> Some "a tree operation ('op') is not a contract wire type"
+        | TClosure -> Some "a closure ('closure') has no wire form"
+        | TFn _ -> Some "a host function ('fn') has no wire form"
+        | TOpaque -> Some "an opaque host value ('opaque') has no wire form"
 
-    /// The types a type names directly: a record's and a case's fields and type arguments, a collection's items, a
-    /// keyed map's keys.
+    /// The types an instantiated type names directly: its type arguments and its substituted fields, cases, items, or
+    /// keys.
     let private named (idl: Idl) (t: IdlType) : IdlType list =
         match t with
         | TRecord(name, args) ->
-            idl.Records
-            |> List.tryFind (fun r -> r.Name = name)
-            |> Option.map (fun r -> r.Fields |> List.map _.Type)
-            |> Option.defaultValue []
-            |> List.append args
+            let fields =
+                match idl.Records |> List.tryFind (fun r -> r.Name = name) with
+                | None -> []
+                | Some r ->
+                    match TypeParams.bindRecord r args with
+                    | Some subst -> r.Fields |> List.map (fun f -> TypeParams.substitute subst f.Type)
+                    | None -> []
+
+            args @ fields
         | TUnion(name, args) ->
-            idl.Unions
-            |> List.tryFind (fun u -> u.Name = name)
-            |> Option.map (fun u -> u.Cases |> List.collect (fun c -> c.Fields |> List.map _.Type))
-            |> Option.defaultValue []
-            |> List.append args
+            let fields =
+                match idl.Unions |> List.tryFind (fun u -> u.Name = name) with
+                | None -> []
+                | Some u ->
+                    match TypeParams.bind u args with
+                    | Some subst ->
+                        u.Cases
+                        |> List.collect (fun c -> c.Fields |> List.map (fun f -> TypeParams.substitute subst f.Type))
+                    | None -> []
+
+            args @ fields
         | TList item
         | TSet item -> [ item ]
         | TMap values -> [ values ]
@@ -363,15 +407,23 @@ module ContractDocument =
         | TTuple components -> components
         | _ -> []
 
-    /// Every type a method reaches (section 3.5), each once.
-    let private reached (idl: Idl) (m: IdlMethod) : IdlType list =
-        let rec walk (seen: IdlType list) (pending: IdlType list) =
-            match pending with
-            | [] -> List.rev seen
-            | t :: rest when List.contains t seen -> walk seen rest
-            | t :: rest -> walk (t :: seen) (named idl t @ rest)
+    /// Every instantiated type a method reaches up to `MaxTypeDepth` (section 3.5), each once, and whether expansion
+    /// exceeded `MaxTypeDepth`.
+    let private reached (idl: Idl) (m: IdlMethod) : IdlType list * bool =
+        let roots =
+            (m.Arguments |> List.map (fun a -> 0, a.Type))
+            @ (m.Result |> Option.toList |> List.map (fun r -> 0, r))
 
-        walk [] ((m.Arguments |> List.map _.Type) @ Option.toList m.Result)
+        let rec walk (seen: IdlType list) (exceeded: bool) (pending: (int * IdlType) list) =
+            match pending with
+            | [] -> List.rev seen, exceeded
+            | (_, t) :: rest when List.contains t seen -> walk seen exceeded rest
+            | (depth, _) :: rest when depth > MaxTypeDepth -> walk seen true rest
+            | (depth, t) :: rest ->
+                let children = named idl t |> List.map (fun child -> depth + 1, child)
+                walk (t :: seen) exceeded (rest @ children)
+
+        walk [] false roots
 
     /// The faults of section 3.6's rules that are this specification's own, each at its method's path.
     let private ownFaults (idl: Idl) (own: Own list) : (PathSegment list * string) list = [
@@ -388,8 +440,12 @@ module ContractDocument =
                 ]
 
                 let name = Contract.methodName c.Name m.Id
+                let types, exceeded = reached idl m
 
-                for t in reached idl m do
+                if exceeded then
+                    at, $"the method '{name}' reaches a type nested deeper than {MaxTypeDepth} levels"
+
+                for t in types do
                     match wireMember idl t with
                     | Some what -> at, $"the method '{name}' reaches a type with no wire form here: {what}"
                     | None -> ()

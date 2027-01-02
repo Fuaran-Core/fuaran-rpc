@@ -150,6 +150,10 @@ module internal FSharpBinding =
         | TEnum name
         | TRecord(name, [])
         | TUnion(name, []) -> Some("Types." + name)
+        | TRecord(name, args)
+        | TUnion(name, args) ->
+            all args
+            |> Option.map (fun ts -> "Types." + name + "<" + String.concat ", " ts + ">")
         | TList item -> hostType item |> Option.map (fun i -> i + " list")
         | TSet item -> hostType item |> Option.map (fun i -> $"Set<{i}>")
         | TMap value -> hostType value |> Option.map (fun v -> $"Map<string, {v}>")

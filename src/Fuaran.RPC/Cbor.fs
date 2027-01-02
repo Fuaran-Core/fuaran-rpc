@@ -245,7 +245,7 @@ module Cbor =
 
                 n
 
-        // A length the bytes left can hold: a string's in bytes, an array's or a map's in items of a byte at least.
+        // A byte length the bytes left can hold: a byte string's or a text string's.
         let length (info: int) : int =
             let n = argument info
 
@@ -254,6 +254,7 @@ module Cbor =
 
             int n
 
+        // Checked immediately after reading an array or map head, before reading item bytes (section 10.2).
         let enter (path: PathSegment list) (depth: int) =
             if depth + 1 > MaxDepth then
                 raise (
@@ -292,22 +293,25 @@ module Cbor =
             | 2 -> CborItem.Bytes(slice (length info))
             | 3 -> CborItem.Text(textOf (length info))
             | 4 ->
-                let n = length info
+                let n = argument info
                 enter path depth
                 let items = ResizeArray<CborItem>()
+                let mutable k = 0UL
 
-                for k in 0 .. n - 1 do
-                    items.Add(read (PathSegment.Index k :: path) (depth + 1))
+                while k < n do
+                    items.Add(read (PathSegment.Index(int k) :: path) (depth + 1))
+                    k <- k + 1UL
 
                 CborItem.Array(List.ofSeq items)
             | 5 ->
-                let n = length info
+                let n = argument info
                 enter path depth
                 let entries = ResizeArray<string * CborItem>()
                 // The spelling of the key before the one being read.
                 let mutable before: byte[] option = None
+                let mutable k = 0UL
 
-                for _ in 1..n do
+                while k < n do
                     need 1
                     let from = at.Value
 
@@ -333,6 +337,7 @@ module Cbor =
 
                     before <- Some spelt
                     entries.Add(key, read (PathSegment.Key key :: path) (depth + 1))
+                    k <- k + 1UL
 
                 CborItem.Map(List.ofSeq entries)
             | 6 -> invalid "a tag"
@@ -456,6 +461,16 @@ module internal BinaryImage =
     let private field (fields: IdlField list) (name: string) : IdlField option =
         fields |> List.tryFind (fun f -> f.Name = name)
 
+    let private instantiateFields (subst: Map<string, IdlType>) (fields: IdlField list) : IdlField list =
+        if Map.isEmpty subst then
+            fields
+        else
+            fields
+            |> List.map (fun f -> {
+                f with
+                    Type = TypeParams.substitute subst f.Type
+            })
+
     let rec toWire (idl: Idl) (t: IdlType) (item: CborItem) : Result<JVal, DecodeError> =
         match t, item with
         | (TStr | TEnum _ | TDecimal), CborItem.Text s -> Ok(JStr s)
@@ -491,31 +506,41 @@ module internal BinaryImage =
             | Some(negative, magnitude) -> Ok(JStr(durationText negative magnitude))
             | None -> outOfRange "a count of 100-nanosecond units in the 64-bit range" "an integer outside it"
         | TDuration, _ -> wrongKind "an integer" item
-        | TRecord(name, _), CborItem.Map entries ->
+        | TRecord(name, args), CborItem.Map entries ->
             match idl.Records |> List.tryFind (fun r -> r.Name = name) with
-            | Some r -> members idl r.Fields entries |> Result.map JObj
             | None -> schemaFault $"a record '{name}' the document does not declare"
-        | TUnion(name, _), CborItem.Map entries ->
+            | Some r ->
+                match TypeParams.bindRecord r args with
+                | None ->
+                    schemaFault
+                        $"the record '{name}' declares {r.Params.Length} type parameter(s) and is applied to {args.Length}"
+                | Some subst -> members idl (instantiateFields subst r.Fields) entries |> Result.map JObj
+        | TUnion(name, args), CborItem.Map entries ->
             match idl.Unions |> List.tryFind (fun u -> u.Name = name) with
             | None -> schemaFault $"a union '{name}' the document does not declare"
             | Some u ->
-                let discriminator = idl.Wire.Discriminator
-                let at = under (PathSegment.Key discriminator)
-
-                match entries |> List.tryFind (fun (key, _) -> key = discriminator) with
+                match TypeParams.bind u args with
                 | None ->
-                    at (Error(DecodeError.make DecodeCode.MissingField $"a member '{discriminator}'" discriminator))
-                | Some(_, CborItem.Text tag) ->
-                    match u.Cases |> List.tryFind (fun c -> c.Tag = tag) with
+                    schemaFault
+                        $"the union '{name}' declares {u.Params.Length} type parameter(s) and is applied to {args.Length}"
+                | Some subst ->
+                    let discriminator = idl.Wire.Discriminator
+                    let at = under (PathSegment.Key discriminator)
+
+                    match entries |> List.tryFind (fun (key, _) -> key = discriminator) with
                     | None ->
-                        let cases = u.Cases |> List.map (fun c -> c.Tag) |> String.concat ", "
-                        at (Error(DecodeError.make DecodeCode.UnknownTag $"one of {cases}" $"tag '{tag}'"))
-                    | Some c ->
-                        entries
-                        |> List.filter (fun (key, _) -> key <> discriminator)
-                        |> members idl c.Fields
-                        |> Result.map (fun fields -> JObj((discriminator, JStr tag) :: fields))
-                | Some(_, other) -> at (wrongKind "a text string" other)
+                        at (Error(DecodeError.make DecodeCode.MissingField $"a member '{discriminator}'" discriminator))
+                    | Some(_, CborItem.Text tag) ->
+                        match u.Cases |> List.tryFind (fun c -> c.Tag = tag) with
+                        | None ->
+                            let cases = u.Cases |> List.map (fun c -> c.Tag) |> String.concat ", "
+                            at (Error(DecodeError.make DecodeCode.UnknownTag $"one of {cases}" $"tag '{tag}'"))
+                        | Some c ->
+                            entries
+                            |> List.filter (fun (key, _) -> key <> discriminator)
+                            |> members idl (instantiateFields subst c.Fields)
+                            |> Result.map (fun fields -> JObj((discriminator, JStr tag) :: fields))
+                    | Some(_, other) -> at (wrongKind "a text string" other)
         | (TList element | TSet element), CborItem.Array items ->
             items
             |> List.mapi (fun k e -> toWire idl element e |> under (PathSegment.Index k))
@@ -555,6 +580,7 @@ module internal BinaryImage =
             |> Result.map JArr
         | (TRecord _ | TUnion _ | TMap _), _ -> wrongKind "a map" item
         | (TList _ | TSet _ | TTuple _ | TKeyedMap _), _ -> wrongKind "an array" item
+        | TVar name, _ -> schemaFault $"an unbound type parameter '{name}'"
         | _ -> schemaFault "a type of another kind"
 
     /// The entries of a record, a union case or an arguments document, each lowered at its field's type. An entry
@@ -765,11 +791,16 @@ module internal BinaryImage =
             match tryParseDuration s with
             | Some item -> Ok item
             | None -> Error $"'{s}' is not a canonical duration"
-        | TRecord(name, _), JObj fields ->
+        | TRecord(name, args), JObj fields ->
             match idl.Records |> List.tryFind (fun r -> r.Name = name) with
-            | Some r -> itemsOf idl r.Fields fields |> Result.map CborItem.Map
             | None -> Error $"the document declares no record '{name}'"
-        | TUnion(name, _), JObj fields ->
+            | Some r ->
+                match TypeParams.bindRecord r args with
+                | None ->
+                    Error
+                        $"the record '{name}' declares {r.Params.Length} type parameter(s) and is applied to {args.Length}"
+                | Some subst -> itemsOf idl (instantiateFields subst r.Fields) fields |> Result.map CborItem.Map
+        | TUnion(name, args), JObj fields ->
             let discriminator = idl.Wire.Discriminator
 
             match
@@ -777,14 +808,20 @@ module internal BinaryImage =
                 fields |> List.tryFind (fun (key, _) -> key = discriminator)
             with
             | Some u, Some(_, JStr tag) ->
-                match u.Cases |> List.tryFind (fun c -> c.Tag = tag) with
-                | Some c ->
-                    fields
-                    |> List.filter (fun (key, _) -> key <> discriminator)
-                    |> itemsOf idl c.Fields
-                    |> Result.map (fun entries -> CborItem.Map((discriminator, CborItem.Text tag) :: entries))
-                | None -> Error $"the union '{name}' declares no case '{tag}'"
+                match TypeParams.bind u args with
+                | None ->
+                    Error
+                        $"the union '{name}' declares {u.Params.Length} type parameter(s) and is applied to {args.Length}"
+                | Some subst ->
+                    match u.Cases |> List.tryFind (fun c -> c.Tag = tag) with
+                    | Some c ->
+                        fields
+                        |> List.filter (fun (key, _) -> key <> discriminator)
+                        |> itemsOf idl (instantiateFields subst c.Fields)
+                        |> Result.map (fun entries -> CborItem.Map((discriminator, CborItem.Text tag) :: entries))
+                    | None -> Error $"the union '{name}' declares no case '{tag}'"
             | _ -> Error $"a value of the union '{name}' names no case the document declares"
+        | TVar name, _ -> Error $"an unbound type parameter '{name}'"
         | (TList element | TSet element), JArr items ->
             items |> List.map (ofWire idl element) |> all |> Result.map CborItem.Array
         | TTuple components, JArr items when items.Length = components.Length ->

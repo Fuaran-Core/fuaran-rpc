@@ -193,25 +193,58 @@ let cases: Case list = [
             "NameTaken"
             (nameOf SampleNamespace (sample.Value.Replace("\"Reservation\"", "\"InventoryGetArguments\"")))
 
-        // A type the interface definition language has and a method of this version of the specification does not
-        // use (section 3.5), in either position.
+        // A type outside section 3.5 in the JSON text is now refused at ContractDocument.read (`DocumentFault.NoWireForm`),
+        // while `Generate.files` over a synthetic `Plan` still answers `Refusal.UnsupportedType`.
         equal
             expect
-            "a result of a type outside section 3.5"
-            "UnsupportedType"
+            "a result of a type outside section 3.5 is refused at ContractDocument.read"
+            "Document"
             (nameOf SampleNamespace (changed "\"result\": { \"$type\": \"int\" }" "\"result\": { \"$type\": \"json\" }"))
 
-        equal
-            expect
-            "an argument of a type outside section 3.5"
-            (Error(Refusal.UnsupportedType("Inventory.put", "the argument 'note'", """{"$type":"json"}""")))
-            (Generate.run
+        match
+            Generate.run
                 SampleNamespace
                 (changed
                     "\"name\": \"note\",
               \"type\": { \"$type\": \"str\" }"
                     "\"name\": \"note\",
-              \"type\": { \"$type\": \"json\" }"))
+              \"type\": { \"$type\": \"json\" }")
+        with
+        | Error(Refusal.Document(DocumentFault.NoWireForm _)) -> ()
+        | other -> expect $"expected Refusal.Document(NoWireForm), got {other}" false
+
+        match Plan.make SampleNamespace sample.Value with
+        | Error refusal -> expect $"sample Plan.make failed: {Refusal.describe refusal}" false
+        | Ok validPlan ->
+            let syntheticMethods =
+                validPlan.Methods
+                |> List.map (fun mp ->
+                    if MethodDescriptor.name mp.Descriptor = "Inventory.put" then
+                        let badArgs =
+                            mp.Descriptor.Method.Arguments
+                            |> List.map (fun a -> if a.Name = "note" then { a with Type = TJson } else a)
+
+                        {
+                            mp with
+                                Descriptor = {
+                                    mp.Descriptor with
+                                        Method = {
+                                            mp.Descriptor.Method with
+                                                Arguments = badArgs
+                                        }
+                                }
+                        }
+                    else
+                        mp)
+
+            equal
+                expect
+                "Generate.files refuses an unmapped IdlType on a synthetic Plan as UnsupportedType"
+                (Error(Refusal.UnsupportedType("Inventory.put", "the argument 'note'", """{"$type":"json"}""")))
+                (Generate.files {
+                    validPlan with
+                        Methods = syntheticMethods
+                })
 
         // A contract named as one of the modules the generator always writes.
         equal
@@ -1094,6 +1127,255 @@ let cases: Case list = [
 
                     expect
                         $"generated F# for hygiene contract did not compile (exit {proc.ExitCode}):\n{stdout}\n{stderr}"
+                        (proc.ExitCode = 0)
+            finally
+                if Directory.Exists directory then
+                    Directory.Delete(directory, true)
+
+    case
+        "closed parameterised records and unions (Option<T>, Page<T>, Outcome<T, E>) generate F#, MVU effects, and TypeScript that compile and round-trip"
+    <| fun expect ->
+        let contractText =
+            """{
+  "version": 1,
+  "contracts": [
+    {
+      "name": "Catalogue",
+      "doc": "Generic pagination and optional cursors.",
+      "methods": [
+        {
+          "id": "page",
+          "doc": "Fetch a page of items.",
+          "arguments": [
+            { "name": "cursor", "type": { "$type": "union", "name": "Option", "args": [{ "$type": "str" }] }, "optionality": { "$type": "required" } },
+            { "name": "filter", "type": { "$type": "union", "name": "Outcome", "args": [{ "$type": "int" }, { "$type": "str" }] }, "optionality": { "$type": "required" } }
+          ],
+          "result": { "$type": "record", "name": "Page", "args": [{ "$type": "record", "name": "Item" }] },
+          "effect": { "determinism": "deterministic", "host": "readsHost" },
+          "readPolicy": { "$type": "cached", "seconds": 30 },
+          "authority": ["catalogue.read"],
+          "serves": [1]
+        },
+        {
+          "id": "watch",
+          "shape": "stream",
+          "arguments": [
+            { "name": "cursor", "type": { "$type": "union", "name": "Option", "args": [{ "$type": "str" }] }, "optionality": { "$type": "required" } }
+          ],
+          "result": { "$type": "union", "name": "Option", "args": [{ "$type": "record", "name": "Item" }] },
+          "effect": { "determinism": "network", "host": "readsHost" },
+          "authority": ["catalogue.read"],
+          "serves": [1]
+        },
+        {
+          "id": "snapshot",
+          "shape": "job",
+          "arguments": [],
+          "result": { "$type": "record", "name": "Page", "args": [{ "$type": "record", "name": "Item" }] },
+          "effect": { "determinism": "clock", "host": "readsHost" },
+          "authority": ["catalogue.read"],
+          "serves": [1]
+        }
+      ]
+    }
+  ],
+  "enums": [],
+  "records": [
+    {
+      "name": "Item",
+      "fields": [
+        { "name": "id", "type": { "$type": "str" }, "optionality": { "$type": "required" } }
+      ]
+    },
+    {
+      "name": "Page",
+      "params": ["T"],
+      "fields": [
+        { "name": "items", "type": { "$type": "list", "of": { "$type": "var", "name": "T" } }, "optionality": { "$type": "required" } },
+        { "name": "next", "type": { "$type": "union", "name": "Option", "args": [{ "$type": "str" }] }, "optionality": { "$type": "required" } },
+        { "name": "featured", "type": { "$type": "union", "name": "Option", "args": [{ "$type": "var", "name": "T" }] }, "optionality": { "$type": "required" } }
+      ]
+    }
+  ],
+  "unions": [
+    {
+      "name": "Option",
+      "params": ["T"],
+      "cases": [
+        { "tag": "Some", "fields": [{ "name": "value", "type": { "$type": "var", "name": "T" }, "optionality": { "$type": "required" } }] },
+        { "tag": "None", "fields": [] }
+      ]
+    },
+    {
+      "name": "Outcome",
+      "params": ["T", "E"],
+      "cases": [
+        { "tag": "Good", "fields": [{ "name": "value", "type": { "$type": "var", "name": "T" }, "optionality": { "$type": "required" } }] },
+        { "tag": "Bad", "fields": [{ "name": "err", "type": { "$type": "var", "name": "E" }, "optionality": { "$type": "required" } }] }
+      ]
+    }
+  ],
+  "kinds": [],
+  "nodeFields": [],
+  "defaults": [],
+  "harden": {
+    "gatedKind": "",
+    "placeholderField": "",
+    "placeholderKind": "",
+    "textLiteralCase": "",
+    "textLiteralField": "",
+    "transparentUnions": [],
+    "valueLiteralCase": "",
+    "valueLiteralField": ""
+  }
+}"""
+
+        match Generate.run "Probe.Generics" contractText with
+        | Error refusal -> expect $"refused: {Refusal.describe refusal}" false
+        | Ok written ->
+            let byName = written |> List.map (fun f -> f.Name, f.Text) |> Map.ofList
+
+            expect
+                "Contract.fs binds Types.Page<Types.Item>"
+                (byName.["Contract.fs"].Contains "MethodBinding<Types.CataloguePageArguments, Types.Page<Types.Item>>")
+
+            expect
+                "Effects.fs binds Types.Page<Types.Item> and Types.Option<Types.Item>"
+                (byName.["Effects.fs"].Contains "Result<Types.Page<Types.Item>, CallError>"
+                 && byName.["Effects.fs"].Contains "StreamEvent<Types.Option<Types.Item>>")
+
+            expect
+                "codec.d.ts emits generic Page<T> and Option<T>"
+                (byName.["codec.d.ts"].Contains "export type Page<T> ="
+                 && byName.["codec.d.ts"].Contains "export type Option<T> =")
+
+            let directory = scratch ()
+
+            try
+                Directory.CreateDirectory directory |> ignore
+
+                for file in written do
+                    File.WriteAllText(Path.Combine(directory, file.Name), file.Text, utf8)
+
+                let harness =
+                    """module Probe.Generics.Harness
+
+open Fuaran.RPC
+open Probe.Generics
+
+[<EntryPoint>]
+let main _ =
+    let item: Types.Item = { Id = "i-1" }
+    let pageVal: Types.Page<Types.Item> = {
+        Items = [ item ]
+        Next = Types.Option.None
+        Featured = Types.Option.Some item
+    }
+    let args: Types.CataloguePageArguments = {
+        Cursor = Types.Option.Some "c-0"
+        Filter = Types.Outcome.Good 5
+    }
+    let server: Catalogue.Server<string> = {
+        page = fun _ _ -> async { return Ok pageVal }
+        watch = fun _ _ deliver -> async {
+            let! _ = deliver (Types.Option.Some item)
+            return Ok()
+        }
+        snapshot = fun _ () _ -> async { return Ok pageVal }
+    }
+    let call = Catalogue.Calls.page args
+    let body =
+        match call.Body with
+        | Ok b -> b
+        | Error e -> failwithf "call.Body: %A" e
+    let entry = Catalogue.entries server |> List.head
+    let reply =
+        match entry.Read body with
+        | Error e -> failwithf "entry.Read: %A" e
+        | Ok r ->
+            match Async.RunSynchronously(r.Run "u") with
+            | Ok ans -> ans
+            | Error e -> failwithf "r.Run: %A" e
+    let decoded =
+        match call.Read reply with
+        | Ok v -> v
+        | Error e -> failwithf "call.Read: %A" e
+    if decoded <> pageVal then failwithf "JSON mismatch: %A" decoded
+    let binArgs =
+        match Catalogue.Binary.page.EncodeArguments args with
+        | Ok b -> b
+        | Error e -> failwithf "EncodeArguments: %A" e
+    let backArgs =
+        match Catalogue.Binary.page.DecodeArguments binArgs with
+        | Ok(_, a) -> a
+        | Error e -> failwithf "DecodeArguments: %A" e
+    if backArgs <> args then failwithf "CBOR args mismatch: %A" backArgs
+    let binRes =
+        match Catalogue.Binary.page.EncodeResult pageVal with
+        | Ok(Some b) -> b
+        | other -> failwithf "EncodeResult: %A" other
+    let backRes =
+        match Catalogue.Binary.page.DecodeResult(Some binRes) with
+        | Ok r -> r
+        | Error e -> failwithf "DecodeResult: %A" e
+    if backRes <> pageVal then failwithf "CBOR result mismatch: %A" backRes
+    let _effectCall = CatalogueCall.Page args
+    let _effectReply = CatalogueReply.Page(Ok pageVal)
+    0
+"""
+
+                File.WriteAllText(Path.Combine(directory, "Harness.fs"), harness, utf8)
+
+                let rpcProject = Path.Combine(root.Value, "src", "Fuaran.RPC", "Fuaran.RPC.fsproj")
+
+                let mvuProject =
+                    Path.Combine(root.Value, "src", "Fuaran.RPC.MVU", "Fuaran.RPC.MVU.fsproj")
+
+                let fsproj =
+                    $"""<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Types.fs" />
+    <Compile Include="Codec.fs" />
+    <Compile Include="Contract.fs" />
+    <Compile Include="Effects.fs" />
+    <Compile Include="Harness.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="{rpcProject}" />
+    <ProjectReference Include="{mvuProject}" />
+  </ItemGroup>
+</Project>
+"""
+
+                let projectPath = Path.Combine(directory, "ProbeGenerics.fsproj")
+                File.WriteAllText(projectPath, fsproj, utf8)
+
+                let psi =
+                    Diagnostics.ProcessStartInfo(
+                        "dotnet",
+                        $"run --project \"{projectPath}\" --nologo",
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        UseShellExecute = false,
+                        WorkingDirectory = directory
+                    )
+
+                match Diagnostics.Process.Start psi with
+                | null -> expect "could not start dotnet run" false
+                | proc ->
+                    use proc = proc
+                    let stdout = proc.StandardOutput.ReadToEnd()
+                    let stderr = proc.StandardError.ReadToEnd()
+                    proc.WaitForExit()
+
+                    expect
+                        $"generated generic F# harness failed (exit {proc.ExitCode}):\n{stdout}\n{stderr}"
                         (proc.ExitCode = 0)
             finally
                 if Directory.Exists directory then

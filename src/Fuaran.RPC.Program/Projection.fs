@@ -31,28 +31,15 @@ module internal PlanSchema =
                 match idl.Records |> List.tryFind (fun r -> r.Name = recordName) with
                 | None -> Error $"record '{recordName}' is not declared in the vocabulary"
                 | Some record ->
-                    if record.Params.Length <> typeArgs.Length then
+                    match TypeParams.bindRecord record typeArgs with
+                    | None ->
                         Error
                             $"record '{recordName}' expects {record.Params.Length} type argument(s), got {typeArgs.Length}"
-                    else
-                        let bindings = List.zip record.Params typeArgs |> Map.ofList
-
-                        let rec substitute (t: IdlType) : IdlType =
-                            match t with
-                            | TVar v -> bindings |> Map.tryFind v |> Option.defaultValue t
-                            | TList item -> TList(substitute item)
-                            | TSet item -> TSet(substitute item)
-                            | TMap value -> TMap(substitute value)
-                            | TKeyedMap(k, v) -> TKeyedMap(substitute k, substitute v)
-                            | TTuple items -> TTuple(items |> List.map substitute)
-                            | TRecord(n, args) -> TRecord(n, args |> List.map substitute)
-                            | TUnion(n, args) -> TUnion(n, args |> List.map substitute)
-                            | other -> other
-
+                    | Some bindings ->
                         match record.Fields |> List.tryFind (fun f -> f.Name = segment) with
                         | None -> Error $"record '{recordName}' declares no field '{segment}'"
                         | Some field ->
-                            let fieldType = substitute field.Type
+                            let fieldType = TypeParams.substitute bindings field.Type
 
                             if field.Opt = Optionality.Optional && not rest.IsEmpty then
                                 Error
@@ -211,12 +198,15 @@ module internal PlanSchema =
                 | TInt64, _ -> Some(JStr "1")
                 | TDecimal, _ -> Some(JStr "1")
                 | TBytes, _ -> Some(JStr "")
+                | TTimeOfDay, _ -> Some(JStr "00:00:00")
+                | TDuration, _ -> Some(JStr "0s")
                 | TEnum enumName, _ ->
                     idl.Enums
                     |> List.tryFind (fun e -> e.Name = enumName)
                     |> Option.bind (fun e -> e.WireCases |> List.tryHead |> Option.map JStr)
                 | TList _, _
-                | TSet _, _ -> Some(JArr [])
+                | TSet _, _
+                | TKeyedMap _, _ -> Some(JArr [])
                 | TMap _, _ -> Some(JObj [])
                 | TJson, _ -> Some(JObj [])
                 | TTuple items, _ ->
@@ -227,39 +217,47 @@ module internal PlanSchema =
                         Some(JArr sampled)
                     else
                         None
-                | TRecord(recName, _), _ ->
+                | TRecord(recName, typeArgs), _ ->
                     match idl.Records |> List.tryFind (fun r -> r.Name = recName) with
                     | None -> None
                     | Some recDecl ->
-                        let reqFields =
-                            recDecl.Fields |> List.filter (fun f -> f.Opt = Optionality.Required)
-
-                        let built =
-                            reqFields
-                            |> List.choose (fun f ->
-                                sampleJsonForType (depth + 1) f.Type None |> Option.map (fun v -> f.Name, v))
-
-                        if built.Length = reqFields.Length then
-                            Some(JObj built)
-                        else
-                            None
-                | TUnion(uName, _), _ ->
-                    match idl.Unions |> List.tryFind (fun u -> u.Name = uName) with
-                    | None -> None
-                    | Some uDecl ->
-                        uDecl.Cases
-                        |> List.tryPick (fun c ->
-                            let reqFields = c.Fields |> List.filter (fun f -> f.Opt = Optionality.Required)
+                        match TypeParams.bindRecord recDecl typeArgs with
+                        | None -> None
+                        | Some subst ->
+                            let reqFields =
+                                recDecl.Fields |> List.filter (fun f -> f.Opt = Optionality.Required)
 
                             let built =
                                 reqFields
                                 |> List.choose (fun f ->
-                                    sampleJsonForType (depth + 1) f.Type None |> Option.map (fun v -> f.Name, v))
+                                    sampleJsonForType (depth + 1) (TypeParams.substitute subst f.Type) None
+                                    |> Option.map (fun v -> f.Name, v))
 
                             if built.Length = reqFields.Length then
-                                Some(JObj(("$type", JStr(uDecl.WireTagOf c.Tag)) :: built))
+                                Some(JObj built)
                             else
-                                None)
+                                None
+                | TUnion(uName, typeArgs), _ ->
+                    match idl.Unions |> List.tryFind (fun u -> u.Name = uName) with
+                    | None -> None
+                    | Some uDecl ->
+                        match TypeParams.bind uDecl typeArgs with
+                        | None -> None
+                        | Some subst ->
+                            uDecl.Cases
+                            |> List.tryPick (fun c ->
+                                let reqFields = c.Fields |> List.filter (fun f -> f.Opt = Optionality.Required)
+
+                                let built =
+                                    reqFields
+                                    |> List.choose (fun f ->
+                                        sampleJsonForType (depth + 1) (TypeParams.substitute subst f.Type) None
+                                        |> Option.map (fun v -> f.Name, v))
+
+                                if built.Length = reqFields.Length then
+                                    Some(JObj(("$type", JStr(uDecl.WireTagOf c.Tag)) :: built))
+                                else
+                                    None)
                 | _ -> None
 
         let checkInvocation

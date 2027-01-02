@@ -27,9 +27,11 @@ Apache-2.0. See `LICENSE` and `NOTICE`.
   `Trace.tryRead`, `Trace.tryFromHeaders`) shared by the server and the client; absent, malformed, or repeated headers
   read as `None` without throwing.
 - `ContractDocument` and `MethodDescriptor`: a contract document read at run time, with its canonical text, its
-  identity and a descriptor per method. A method's `alone` and `author`, which the specification declares and the
-  interface-definition language does not yet, are read here; a document whose methods reach a type with no wire form
-  in the specification is refused.
+  identity and a descriptor per method (including closed instantiations of parameterised `records` and `unions` such as
+  `Option<T>` and `Page<T>`). A method's `alone` and `author`, which the specification declares and the
+  interface-definition language does not yet, are read here; a document whose methods reach a type outside the
+  specification's closed wire subset (`THosted`, `TJson`, `TNode`, `HostOnly` fields, open type parameters, or wire-form
+  overrides) is refused at load time.
 - The binding seam generated code is written against, and a client and a server are built over: `MethodBinding` (a
   method bound to host types), `Call` (one call as a caller holds it before it is sent), `DispatchEntry` and
   `ReadCall` (what a server's table holds for a method, and a call it has read and not yet run), and

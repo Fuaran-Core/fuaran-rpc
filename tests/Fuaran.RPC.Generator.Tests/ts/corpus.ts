@@ -37,14 +37,14 @@ declare const TextDecoder: new (label: "utf-8", options: { fatal: boolean }) => 
 
 type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 type Obj = { [key: string]: Json };
-type IdlType = { $type: string; name?: string; of?: IdlType | IdlType[]; values?: IdlType; keys?: IdlType };
+type IdlType = { $type: string; name?: string; args?: IdlType[]; of?: IdlType | IdlType[]; values?: IdlType; keys?: IdlType };
 type IdlField = { name: string; type: IdlType; optionality: { $type: string } };
 type IdlMethod = { id: string; arguments: IdlField[]; result: IdlType; serves: number[]; shape?: string };
 type Idl = {
   contracts: { name: string; methods: IdlMethod[] }[];
-  records: { name: string; fields: IdlField[] }[];
+  records: { name: string; params?: string[]; fields: IdlField[] }[];
   enums: { name: string; cases: string[] }[];
-  unions: { name: string; cases: { tag: string; fields: IdlField[] }[] }[];
+  unions: { name: string; params?: string[]; cases: { tag: string; fields: IdlField[] }[] }[];
 };
 type Vector = {
   id: string;
@@ -100,6 +100,38 @@ const named = <D extends { name: string }>(list: D[], name: string | undefined):
   if (found === undefined) throw new Error("the fixture contract declares no type " + String(name));
   return found;
 };
+
+const substituteType = (t: IdlType, bindings: ReadonlyMap<string, IdlType> | undefined): IdlType => {
+  if (bindings === undefined || bindings.size === 0) return t;
+  switch (t.$type) {
+    case "var":
+      return bindings.get(t.name ?? "") ?? t;
+    case "list":
+    case "set":
+      return { ...t, of: substituteType(t.of as IdlType, bindings) };
+    case "tuple":
+      return { ...t, of: (t.of as IdlType[]).map((x) => substituteType(x, bindings)) };
+    case "map":
+      return { ...t, values: substituteType(t.values!, bindings) };
+    case "keyedMap":
+      return { ...t, keys: substituteType(t.keys!, bindings), values: substituteType(t.values!, bindings) };
+    case "record":
+    case "union":
+      return t.args === undefined ? t : { ...t, args: t.args.map((x) => substituteType(x, bindings)) };
+    default:
+      return t;
+  }
+};
+
+const bindParams = (decl: { name: string; params?: string[] }, args?: IdlType[]): ReadonlyMap<string, IdlType> | undefined => {
+  const params = decl.params ?? [];
+  const given = args ?? [];
+  if (params.length !== given.length) throw new Error("'" + decl.name + "' declares " + params.length + " type parameter(s), got " + given.length);
+  return params.length === 0 ? undefined : new Map(params.map((p, i) => [p, given[i]!]));
+};
+
+const instantiateFields = (fields: IdlField[], bindings: ReadonlyMap<string, IdlType> | undefined): IdlField[] =>
+  bindings === undefined ? fields : fields.map((f) => ({ ...f, type: substituteType(f.type, bindings) }));
 
 const methodOf = (name: string | undefined): IdlMethod => {
   const id = (name ?? "").split(".")[1];
@@ -159,13 +191,16 @@ const typed = (t: IdlType, v: Json): unknown => {
       return BigInt(v as string);
     case "bytes":
       return fromHex(v as string);
-    case "record":
-      return fieldsTyped(named(idl.records, t.name).fields, v as Obj);
+    case "record": {
+      const record = named(idl.records, t.name);
+      return fieldsTyped(instantiateFields(record.fields, bindParams(record, t.args)), v as Obj);
+    }
     case "union": {
       const u = v as { case: string; fields: Obj };
-      const chosen = named(idl.unions, t.name).cases.find((c) => c.tag === u.case);
+      const union = named(idl.unions, t.name);
+      const chosen = union.cases.find((c) => c.tag === u.case);
       if (chosen === undefined) throw new Error("the notation names no case " + u.case + " of " + t.name);
-      return { $type: u.case, ...fieldsTyped(chosen.fields, u.fields) };
+      return { $type: u.case, ...fieldsTyped(instantiateFields(chosen.fields, bindParams(union, t.args)), u.fields) };
     }
     case "list":
       return (v as Json[]).map((e) => typed(t.of as IdlType, e));
@@ -227,11 +262,14 @@ const least = (t: IdlType): unknown => {
       return "00:00:00";
     case "duration":
       return "0s";
-    case "record":
-      return leastFields(named(idl.records, t.name).fields);
+    case "record": {
+      const record = named(idl.records, t.name);
+      return leastFields(instantiateFields(record.fields, bindParams(record, t.args)));
+    }
     case "union": {
-      const first = named(idl.unions, t.name).cases[0]!;
-      return { $type: first.tag, ...leastFields(first.fields) };
+      const union = named(idl.unions, t.name);
+      const first = union.cases[0]!;
+      return { $type: first.tag, ...leastFields(instantiateFields(first.fields, bindParams(union, t.args))) };
     }
     case "map":
       return {};
@@ -781,6 +819,38 @@ const regressions = async (fail: (what: string) => void): Promise<void> => {
   check(
     'fieldsOf defines an optional "__proto__" record field as an own property',
     protoOptRead.ok && protoOptRead.value === '{"__proto__":"safe","ok":1}',
+  );
+
+  // (f) Closed generic Option<T> and Page<T> direct client calls across JSON and CBOR, plus CBOR depth-513 check order.
+  const pageCall = CatalogueCalls.page({
+    filter: { $type: "All" },
+    cursor: { $type: "None" },
+    limit: 20,
+  });
+  check(
+    "CatalogueCalls.page omits default limit and writes Option<str> None in canonical JSON",
+    pageCall.body === '{"cursor":{"$type":"None"},"filter":{"$type":"All"}}',
+  );
+  const samplePageJson =
+    '{"featured":{"$type":"Some","value":{"id":"i-1","price":"12.5","status":"Open","tags":["new","sale"]}},"items":[{"id":"i-1","price":"12.5","status":"Open","tags":["new","sale"]}],"next":{"$type":"Some","value":"i-2"}}';
+  const pageJsonOutcome = pageCall.read(samplePageJson);
+  check(
+    "CatalogueCalls.page decodes Page<Item> with nested Option<Item> and Option<str>",
+    pageJsonOutcome.ok &&
+      pageJsonOutcome.value.items.length === 1 &&
+      pageJsonOutcome.value.next.$type === "Some" &&
+      pageJsonOutcome.value.next.value === "i-2" &&
+      pageJsonOutcome.value.featured.$type === "Some" &&
+      pageJsonOutcome.value.featured.value.id === "i-1",
+  );
+
+  // Outer 2-element array at depth 512 whose first element is a truncated depth-513 array head: must refuse LimitExceeded.
+  const truncatedDepth513 = new Uint8Array(513).fill(0x81);
+  truncatedDepth513[511] = 0x82;
+  const depth513Outcome = binaryResult({ contract: "Catalogue", method: "find" }, truncatedDepth513);
+  check(
+    "binaryResult checks depth-513 container limit ahead of truncated item count",
+    !depth513Outcome.ok && depth513Outcome.refusal.code === "LimitExceeded" && depth513Outcome.refusal.path.length === 512,
   );
 };
 

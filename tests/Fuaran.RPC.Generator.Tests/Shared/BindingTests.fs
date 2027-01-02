@@ -534,4 +534,88 @@ let cases: Case list = [
             | Error _ -> ()
             | Ok _ -> expect "a second registration under the same names was admitted" false
         | Error refused -> expect $"the registry refused a registration: {refused}" false
+
+    case "MethodBinding, BinaryCodec, Call, and DispatchEntry round-trip closed generic Option<T> and Page<T>"
+    <| fun expect ->
+        let genericDocText =
+            """{"version":1,"kinds":[],"nodeFields":[],"defaults":[],"enums":[],"records":[{"name":"Page","params":["T"],"fields":[{"name":"items","type":{"$type":"list","of":{"$type":"var","name":"T"}},"optionality":{"$type":"required"}},{"name":"next","type":{"$type":"union","name":"Option","args":[{"$type":"str"}]},"optionality":{"$type":"required"}}]}],"unions":[{"name":"Option","params":["T"],"cases":[{"tag":"Some","fields":[{"name":"value","type":{"$type":"var","name":"T"},"optionality":{"$type":"required"}}]},{"tag":"None","fields":[]}]}],"harden":{"gatedKind":"","placeholderField":"","placeholderKind":"","textLiteralCase":"","textLiteralField":"","transparentUnions":[],"valueLiteralCase":"","valueLiteralField":""},"contracts":[{"name":"Generic","methods":[{"id":"page","arguments":[{"name":"cursor","type":{"$type":"union","name":"Option","args":[{"$type":"str"}]},"optionality":{"$type":"required"}}],"result":{"$type":"record","name":"Page","args":[{"$type":"str"}]},"effect":{"host":"readsHost","determinism":"deterministic"},"authority":["generic.read"],"serves":[1]}]}]}"""
+
+        match ContractDocument.read genericDocText with
+        | Error fault -> expect $"generic contract failed to read: {fault}" false
+        | Ok doc ->
+            let methodDesc = (ContractDocument.tryMethod doc "Generic" "page").Value
+
+            let encOpt (opt: string option) : JVal =
+                match opt with
+                | Some v -> JObj [ "$type", JStr "Some"; "value", JStr v ]
+                | None -> JObj [ "$type", JStr "None" ]
+
+            let decOpt (j: JVal) : Result<string option, DecodeError> =
+                match j with
+                | JObj fields ->
+                    match List.tryFind (fun (k, _) -> k = "$type") fields with
+                    | Some(_, JStr "Some") ->
+                        match List.tryFind (fun (k, _) -> k = "value") fields with
+                        | Some(_, JStr v) -> Ok(Some v)
+                        | _ -> Error(DecodeError.make DecodeCode.MissingField "value" "missing")
+                    | Some(_, JStr "None") -> Ok None
+                    | _ -> Error(DecodeError.make DecodeCode.UnknownTag "Some or None" "other")
+                | _ -> Error(DecodeError.make DecodeCode.WrongKind "an object" "other")
+
+            let binding: MethodBinding<string option, string list * string option> = {
+                Method = methodDesc
+                EncodeArguments = fun cursor -> JObj [ "cursor", encOpt cursor ]
+                DecodeArguments =
+                    function
+                    | JObj fields ->
+                        match List.tryFind (fun (k, _) -> k = "cursor") fields with
+                        | Some(_, c) -> decOpt c
+                        | None -> Error(DecodeError.make DecodeCode.MissingField "cursor" "missing")
+                    | _ -> Error(DecodeError.make DecodeCode.WrongKind "an object" "other")
+                Result =
+                    ResultBinding.Value(
+                        (fun (items, next) -> JObj [ "items", JArr(List.map JStr items); "next", encOpt next ]),
+                        function
+                        | JObj fields ->
+                            match
+                                List.tryFind (fun (k, _) -> k = "items") fields,
+                                List.tryFind (fun (k, _) -> k = "next") fields
+                            with
+                            | Some(_, JArr xs), Some(_, n) ->
+                                let strs =
+                                    xs
+                                    |> List.choose (function
+                                        | JStr s -> Some s
+                                        | _ -> None)
+
+                                decOpt n |> Result.map (fun next -> strs, next)
+                            | _ -> Error(DecodeError.make DecodeCode.MissingField "items/next" "missing")
+                        | _ -> Error(DecodeError.make DecodeCode.WrongKind "an object" "other")
+                    )
+            }
+
+            let entry =
+                DispatchEntry.ofBinding binding (fun _ cursor -> async { return Ok([ "a"; "b" ], cursor) })
+
+            let call = Call.ofBinding binding (Some "c-1")
+
+            match call.Body |> Result.bind entry.Read with
+            | Error e -> expect $"JSON entry read failed: {e}" false
+            | Ok read ->
+                equal
+                    expect
+                    "JSON round-trip over generic Option<str> and Page<str>"
+                    (Ok([ "a"; "b" ], Some "c-1"))
+                    (now (read.Run "caller") |> Result.bind call.Read)
+
+            let bin = BinaryCodec.ofBinding binding
+
+            match bin.EncodeArguments(Some "c-1") with
+            | Error why -> expect $"CBOR EncodeArguments failed: {why}" false
+            | Ok bytes ->
+                equal expect "CBOR DecodeArguments" (Ok(Some "c-1")) (bin.DecodeArguments bytes |> Result.map snd)
+
+            match bin.EncodeResult([ "a"; "b" ], None) with
+            | Error why -> expect $"CBOR EncodeResult failed: {why}" false
+            | Ok bytesOpt -> equal expect "CBOR DecodeResult" (Ok([ "a"; "b" ], None)) (bin.DecodeResult bytesOpt)
 ]

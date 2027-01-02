@@ -186,6 +186,8 @@ type Subject = {
     ReadError: (int -> string -> Result<CallError, DecodeError>) option
     /// The version a `Fuaran-Rpc-Schema` field value states (a server).
     StatedVersion: (string -> int option) option
+    /// The W3C Trace Context `traceparent` at version `00` a `traceparent` field value states (a server).
+    StatedTraceparent: (string -> string option) option
     /// The version a caller sends again, from what it speaks and what the envelope says is served (a caller).
     Choose: (int list -> int list -> int option) option
 }
@@ -228,6 +230,7 @@ let runtime (host: Host) : Subject = {
     WriteError = Some(fun e -> Envelope.write e |> Result.map (fun body -> body, CallError.defaultStatus e))
     ReadError = Some(fun _ text -> Envelope.read text)
     StatedVersion = Some Negotiation.version
+    StatedTraceparent = Some Trace.tryRead
     Choose = Some Negotiation.choose
 }
 
@@ -240,6 +243,7 @@ let noSubject: Subject = {
     WriteError = None
     ReadError = None
     StatedVersion = None
+    StatedTraceparent = None
     Choose = None
 }
 
@@ -429,6 +433,33 @@ let run (subject: Subject) (binary: BinarySubject) (c: Corpus) (v: Vector) : Ran
                 | Error _ -> ()
 
                 true
+            | "request", "table" ->
+                let cases =
+                    match decodeText host bytes |> Result.bind (Decoder.parse ReadOptions.strict) with
+                    | Ok(JArr cases) -> cases
+                    | _ -> failwith "the table is not an array"
+
+                expect "the table has no cases" (not cases.IsEmpty)
+
+                let optionalText name case =
+                    match memberOf name case with
+                    | Some(JStr s) -> Some s
+                    | None -> None
+                    | Some _ -> failwith $"a case's '{name}' is not a string"
+
+                match v.Id, subject.StatedTraceparent with
+                | "request/traceparent", Some stated ->
+                    for case in cases do
+                        let field = text "field" case
+
+                        equal
+                            expect
+                            $"the traceparent field \"{field}\" states"
+                            (optionalText "traceparent" case)
+                            (stated field)
+
+                    true
+                | _ -> false
             | "request", _ ->
                 let d = methodOf ()
 

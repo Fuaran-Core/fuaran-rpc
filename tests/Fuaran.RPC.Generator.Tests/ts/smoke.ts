@@ -445,6 +445,21 @@ const binary = async (): Promise<void> => {
     [{ ok: false, error: { $type: "versionUnsupported", served: [] } }, 0],
     [await sendBinary(unservedBinary.http, "", { ...InventoryCalls.count(), serves: [] }), unservedBinary.sent.length],
   );
+
+  const truncatedDepth513 = new Uint8Array(513).fill(0x81);
+  truncatedDepth513[511] = 0x82;
+  const depth513Reply = await sendBinary(
+    binaryFake([{ status: 200, headers: { "Content-Type": "application/cbor" }, body: truncatedDepth513 }]).http,
+    "",
+    InventoryCalls.count(),
+  );
+  check(
+    "binary: truncated depth-513 container head refuses LimitExceeded ahead of truncated item count",
+    !depth513Reply.ok &&
+      depth513Reply.error.$type === "decode" &&
+      depth513Reply.error.errors[0]?.code === "LimitExceeded" &&
+      depth513Reply.error.errors[0]?.path.length === 512,
+  );
 };
 
 const sending = async (): Promise<void> => {

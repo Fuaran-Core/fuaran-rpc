@@ -104,9 +104,31 @@ four-act `JobStore<'Principal>` record port (`JobSnapshot`, `JobRecord`, `JobMov
 in-memory witness `JobMemory<'Principal>` (`Jobs.fs`) while moving job computation scheduling onto
 `ServerHost.ScheduleJob` (`ServerHost.scheduleNow`, `ServerHost.withScheduleJob`) and caller ownership comparison into
 `Server.serveProfiles`, updates `Server.registerProfiles` and `RegistrationFault`, and adds the `.NET`-only
-`Fuaran.RPC.AspNetCore` HTTP adapter package (`RpcAdapter`) over `Fuaran.RPC.Server`
-(DECISIONS D60, D61, D62, D63, D64, D65, D66, D67, D68, D69, D70, D71). No specification pin or corpus-pinned wire
-text moves.
+`Fuaran.RPC.AspNetCore` HTTP adapter package (`RpcAdapter`) over `Fuaran.RPC.Server`, and raises the specification pin
+to `0.6.0` with closed parameterised `records` and `unions` (`Option<T>`, `Page<T>`), RFC 9110 `Accept` / `Content-Type`
+grammar and CBOR depth-513 check-order alignment, `request/traceparent` corpus certification, and strict wire-subset
+validation at `ContractDocument.read`
+(DECISIONS D60, D61, D62, D63, D64, D65, D66, D67, D68, D69, D70, D71, D72). No existing monomorphic method or
+corpus-pinned wire value changes its bytes.
+
+- **`Fuaran.RPC`, `Fuaran.RPC.Generator`, and `Fuaran.RPC.Program` — specification `0.6.0` pin, `request/traceparent` corpus certification, closed parameterised `records` and `unions` on `Fuaran.Core 0.48.0`, and strict wire-subset admission**
+  (`fuaran-core#1029`, DECISIONS D72, amending D9, D49, D50 and D63). `<FuaranRpcSpecificationCommit>` advances from
+  `0.4.0` (`f6e92944`) across `0.5.0` to `0.6.0` (`efa39379`). `Corpus.fs` adds `StatedTraceparent` (`"request",
+  "table"`) certifying `Trace.tryRead` and `Server.statedTraceparent` against `corpus/request/traceparent.json`.
+  `Negotiation.encoding` and `Negotiation.admits` (`Negotiation.fs`) enforce RFC 9110 section 12.5.1 specificity-first
+  `q=0` exclusion, section 12.4.2 `0*3DIGIT` unquoted `qvalue` grammar, single `charset=utf-8` on `Content-Type`, and
+  refusal of unclosed quotes, duplicate `charset`, and duplicate `q` across `Content-Type` and `Accept` (`41` corpus
+  cases). `Cbor.read` (`Cbor.fs`) and the TypeScript client runtime's `readItem` (`Templates/client-runtime.ts`) check
+  nesting depth `513` (`LimitExceeded`) immediately on opening an array or map head before reading item bytes
+  (`corpus/binary/reject-nesting-truncated.cbor`). Closed instantiations of parameterised `TRecord(name, args)` and
+  `TUnion(name, args)` (including non-field `Option<T>` and `Page<T>`) now bind and substitute `TypeParams` end to end
+  across JSON, CBOR (`BinaryImage.toWire`/`ofWire`), `Fuaran.RPC.Program` (`PlanSchema.resolveTypePath` and
+  `sampleJsonForType`), F# and MVU codegen (`FSharpBinding.hostType`), and the TypeScript client runtime
+  (`Templates/client-runtime.ts`, with `tests/goldens/inventory/client.ts` regenerated). Breaking on 0.x for previously
+  admitted non-wire documents: `ContractDocument.read` (`ContractDocument.fs`) now substitutes bound type parameters up
+  to `MaxTypeDepth` (`64`) and exhaustively refuses `THosted`, `TJson`, `TNode`, `TKind`, `TOp`, `TClosure`, `TFn`,
+  `TOpaque`, unbound `TVar`, type-argument arity mismatches, and `Optionality.HostOnly` record or union-case fields at
+  load time (`DocumentFault.NoWireForm` / `DocumentFault.Unreadable` `SchemaFault`).
 
 - **`Fuaran.RPC.AspNetCore` — thin ASP.NET Core endpoint adapter for `Fuaran.RPC.Server`**
   (`fuaran-core#822`, DECISIONS D71). Additive new `.NET`-only package (`namespace Fuaran.RPC.AspNetCore`,
@@ -306,7 +328,10 @@ text moves.
   when a contract has no method of shape `call` instead of a multi-line `[` / `]` that fails with `FS0058`. Contracts
   that declare at least one `call` method are unchanged byte for byte.
 
-**Migration.** Regenerate committed generated files with `fuaran-rpc generate`. On a caller that relied on a generated
+**Migration.** Regenerate committed generated files with `fuaran-rpc generate` (picking up generic `TRecord`/`TUnion`
+CBOR substitution and depth-513 container-head check priority in `client.ts`), and remove any non-wire `IdlType` shapes
+(`THosted`, `TJson`, `TNode`, `TKind`, `TOp`, `HostOnly` fields, or open type parameters) from contract documents passed
+to `ContractDocument.read` or `fuaran-rpc generate`. On a caller that relied on a generated
 query always sending a request on start even while a held answer is within its cache lifetime, wrap the query in
 `<Contract>Query.Refresh` (or call `Performer.RefreshQuery` / `Performer.refreshQuery` directly), and add `Refresh` to
 any hand-written exhaustive match over `<Contract>Query`. On a caller that constructs a `Client`

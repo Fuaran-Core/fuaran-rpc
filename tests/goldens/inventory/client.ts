@@ -503,14 +503,14 @@ const unbase64 = (text: string): Uint8Array | undefined => {
 // the image of (section 10.1), which the codec then reads as it reads a reply in JSON; and a call's arguments
 // document, in canonical text, is written as its binary document.
 
-type IdlType = { readonly $type: string; readonly name?: string; readonly of?: IdlType | readonly IdlType[]; readonly values?: IdlType; readonly keys?: IdlType };
+type IdlType = { readonly $type: string; readonly name?: string; readonly args?: readonly IdlType[]; readonly of?: IdlType | readonly IdlType[]; readonly values?: IdlType; readonly keys?: IdlType };
 type IdlField = { readonly name: string; readonly type: IdlType; readonly optionality: { readonly $type: string } };
 type IdlMethod = { readonly id: string; readonly arguments: readonly IdlField[]; readonly result: IdlType; readonly alone?: boolean };
 type IdlDocument = {
   readonly contracts: readonly { readonly name: string; readonly methods: readonly IdlMethod[] }[];
-  readonly records: readonly { readonly name: string; readonly fields: readonly IdlField[] }[];
+  readonly records: readonly { readonly name: string; readonly params?: readonly string[]; readonly fields: readonly IdlField[] }[];
   readonly enums: readonly { readonly name: string; readonly cases: readonly string[] }[];
-  readonly unions: readonly { readonly name: string; readonly cases: readonly { readonly tag: string; readonly fields: readonly IdlField[] }[] }[];
+  readonly unions: readonly { readonly name: string; readonly params?: readonly string[]; readonly cases: readonly { readonly tag: string; readonly fields: readonly IdlField[] }[] }[];
 };
 
 let declaration: IdlDocument | undefined;
@@ -529,6 +529,38 @@ const named = <D extends { readonly name: string }>(list: readonly D[], name: st
   if (found === undefined) throw new Error("the contract document declares no type " + String(name));
   return found;
 };
+
+const substituteType = (t: IdlType, bindings: ReadonlyMap<string, IdlType> | undefined): IdlType => {
+  if (bindings === undefined || bindings.size === 0) return t;
+  switch (t.$type) {
+    case "var":
+      return bindings.get(t.name ?? "") ?? t;
+    case "list":
+    case "set":
+      return { ...t, of: substituteType(t.of as IdlType, bindings) };
+    case "tuple":
+      return { ...t, of: (t.of as readonly IdlType[]).map((x) => substituteType(x, bindings)) };
+    case "map":
+      return { ...t, values: substituteType(t.values!, bindings) };
+    case "keyedMap":
+      return { ...t, keys: substituteType(t.keys!, bindings), values: substituteType(t.values!, bindings) };
+    case "record":
+    case "union":
+      return t.args === undefined ? t : { ...t, args: t.args.map((x) => substituteType(x, bindings)) };
+    default:
+      return t;
+  }
+};
+
+const bindParams = (decl: { readonly name: string; readonly params?: readonly string[] }, args?: readonly IdlType[]): ReadonlyMap<string, IdlType> | undefined => {
+  const params = decl.params ?? [];
+  const given = args ?? [];
+  if (params.length !== given.length) throw new Error("'" + decl.name + "' declares " + params.length + " type parameter(s), got " + given.length);
+  return params.length === 0 ? undefined : new Map(params.map((p, i) => [p, given[i]!]));
+};
+
+const instantiateFields = (fields: readonly IdlField[], bindings: ReadonlyMap<string, IdlType> | undefined): readonly IdlField[] =>
+  bindings === undefined ? fields : fields.map((f) => ({ ...f, type: substituteType(f.type, bindings) }));
 
 /** An item of the binary encoding (section 10.2), read from its one spelling. */
 type Item =
@@ -643,18 +675,18 @@ const readItem = (bytes: Uint8Array): Item => {
         return text === undefined ? invalid("a text string that is not well-formed UTF-8") : { k: "text", v: text };
       }
       case 4: {
+        const n = argument(info);
         if (depth >= MaxDepth) raise("LimitExceeded", path, "arrays and maps nested at most 512 deep", "a deeper one");
-        const n = length(info);
         const items: Item[] = [];
-        for (let i = 0; i < n; i++) items.push(item([...path, i], depth + 1));
+        for (let i = 0n; i < n; i++) items.push(item([...path, Number(i)], depth + 1));
         return { k: "array", v: items };
       }
       case 5: {
+        const n = argument(info);
         if (depth >= MaxDepth) raise("LimitExceeded", path, "arrays and maps nested at most 512 deep", "a deeper one");
-        const n = length(info);
         const entries: (readonly [string, Item])[] = [];
         let previous: Uint8Array | undefined;
-        for (let i = 0; i < n; i++) {
+        for (let i = 0n; i < n; i++) {
           const start = at;
           if (at >= bytes.length) invalid("no key where one is due");
           if (bytes[at]! >> 5 !== 3) invalid("a map key that is not a text string");
@@ -872,8 +904,11 @@ const valueOf = (t: IdlType, item: Item, path: Path): unknown => {
     case "duration":
       if (item.k !== "int") return wrongKind(path, "an integer", item);
       return item.v >= int64Min && item.v <= int64Max ? durationText(item.v) : raise("OutOfRange", path, "a duration in units of 100 nanoseconds", item.v.toString());
-    case "record":
-      return item.k === "map" ? fieldsOf(named(idl().records, t.name).fields, item.v, path, []) : wrongKind(path, "a map", item);
+    case "record": {
+      if (item.k !== "map") return wrongKind(path, "a map", item);
+      const record = named(idl().records, t.name);
+      return fieldsOf(instantiateFields(record.fields, bindParams(record, t.args)), item.v, path, []);
+    }
     case "union": {
       if (item.k !== "map") return wrongKind(path, "a map", item);
       const tag = item.v.find(([key]) => key === "$type")?.[1];
@@ -882,7 +917,7 @@ const valueOf = (t: IdlType, item: Item, path: Path): unknown => {
       const union = named(idl().unions, t.name);
       const chosen = union.cases.find((c) => c.tag === tag.v);
       if (chosen === undefined) return raise("UnknownTag", [...path, "$type"], "one of " + union.cases.map((c) => c.tag).join(", "), tag.v);
-      const out = fieldsOf(chosen.fields, item.v, path, ["$type"]);
+      const out = fieldsOf(instantiateFields(chosen.fields, bindParams(union, t.args)), item.v, path, ["$type"]);
       defineField(out, "$type", tag.v);
       return out;
     }
@@ -1018,13 +1053,19 @@ const writeValue = (t: IdlType, v: unknown, path: Path, out: ByteWriter): void =
       const ticks = typeof v === "string" ? durationTicks(v) : undefined;
       return ticks === undefined ? unwritable(path, "a duration's text") : integer(ticks, out);
     }
-    case "record":
-      return isObject(v) ? writeFields(named(idl().records, t.name).fields, v, path, [], out) : unwritable(path, "an object");
+    case "record": {
+      if (!isObject(v)) return unwritable(path, "an object");
+      const record = named(idl().records, t.name);
+      return writeFields(instantiateFields(record.fields, bindParams(record, t.args)), v, path, [], out);
+    }
     case "union": {
       if (!isObject(v) || typeof v["$type"] !== "string") return unwritable(path, "an object with $type");
       const tag = v["$type"];
-      const chosen = named(idl().unions, t.name).cases.find((c) => c.tag === tag);
-      return chosen === undefined ? unwritable([...path, "$type"], "a case of the union") : writeFields(chosen.fields, v, path, [["$type", (o) => textItem(tag, o)]], out);
+      const union = named(idl().unions, t.name);
+      const chosen = union.cases.find((c) => c.tag === tag);
+      return chosen === undefined
+        ? unwritable([...path, "$type"], "a case of the union")
+        : writeFields(instantiateFields(chosen.fields, bindParams(union, t.args)), v, path, [["$type", (o) => textItem(tag, o)]], out);
     }
     case "list":
     case "set":

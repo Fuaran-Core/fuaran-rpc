@@ -8,7 +8,9 @@ module Fuaran.RPC.Tests.RuntimeTests
 
 open Fuaran.Core
 open Fuaran.Core.Idl
+open Fuaran.Policy
 open Fuaran.RPC
+open Fuaran.RPC.Program
 open Fuaran.RPC.Tests.Check
 
 let private replacement = string (char 0xFFFD)
@@ -604,6 +606,424 @@ let cases: Case list = [
             "media type inside quoted parameter is not a range"
             false
             (Negotiation.admits "application/json" [ """text/plain; note="x, application/json"; q=1.0""" ])
+
+    case "Negotiation enforces RFC 9110 qvalue grammar, single charset=utf-8, and quote closure"
+    <| fun expect ->
+        equal
+            expect
+            "quoted charset=utf-8 admitted"
+            (Ok Encoding.Json)
+            (Negotiation.encoding true [ "application/json; charset=\"utf-8\"" ] [])
+
+        for badContentType in
+            [
+                "application/json; charset=\"utf-8"
+                "application/json; charset=utf-8\""
+                "application/json; charset=utf-8; charset=utf-8"
+                "application/json; charset=\"utf-8\\\""
+            ] do
+            equal
+                expect
+                $"malformed Content-Type '{badContentType}' refused 415"
+                (Error 415)
+                (Negotiation.encoding true [ badContentType ] [])
+
+        for goodAccept in
+            [
+                "application/cbor;q=0.001"
+                "application/cbor;q=1.000"
+                "application/cbor;q=1."
+                "application/cbor; ext=\"a;q=0\""
+            ] do
+            equal
+                expect
+                $"valid Accept '{goodAccept}' admitted"
+                (Ok Encoding.Binary)
+                (Negotiation.encoding true [ "application/cbor" ] [ goodAccept ])
+
+        for badAccept in
+            [
+                "application/cbor;q=0., */*"
+                "application/cbor;q=0.000, */*"
+                "application/cbor;q=0.0001"
+                "application/cbor;q=1.0000"
+                "application/cbor;q=1.5"
+                "application/cbor;q=+0.5"
+                "application/cbor;q=abc"
+                "application/cbor;q=\"0.5\""
+                "application/cbor;q=0.5;q=0.8"
+                "application/cbor; ext=\"unclosed"
+                "application/cbor; charset=utf-8; charset=utf-8"
+                "application/cbor; charset=utf-8; charset=utf-8, */*"
+            ] do
+            equal
+                expect
+                $"malformed or excluded Accept '{badAccept}' refused 406"
+                (Error 406)
+                (Negotiation.encoding true [ "application/cbor" ] [ badAccept ])
+
+    case "Cbor.read checks depth-513 container limit immediately on container head ahead of truncated items"
+    <| fun expect ->
+        // 511 outer 1-element arrays (depth 1..511), a 2-element array at depth 512, and a truncated 1-element array
+        // head at depth 513 with zero item bytes left.
+        let truncatedArray = Array.create 513 0x81uy
+        truncatedArray.[511] <- 0x82uy
+
+        let expectedPath = List.replicate 512 (PathSegment.Index 0)
+
+        match Cbor.read truncatedArray with
+        | Error err ->
+            equal expect "truncated depth-513 array code" DecodeCode.LimitExceeded err.Code
+            equal expect "truncated depth-513 array path" expectedPath err.Path
+        | Ok v -> expect $"truncated depth-513 array decoded: {v}" false
+
+        // Same at depth 513 with a truncated map head (0xA1 = 1-entry map with zero entry bytes).
+        let truncatedMap = Array.create 513 0x81uy
+        truncatedMap.[512] <- 0xA1uy
+
+        match Cbor.read truncatedMap with
+        | Error err ->
+            equal expect "truncated depth-513 map code" DecodeCode.LimitExceeded err.Code
+            equal expect "truncated depth-513 map path" expectedPath err.Path
+        | Ok v -> expect $"truncated depth-513 map decoded: {v}" false
+
+    case
+        "ContractDocument.read refuses THosted, TJson, TNode, HostOnly fields, arity mismatches, open TVar, and unbounded generic expansion"
+    <| fun expect ->
+        let docWith (recordsJson: string) (unionsJson: string) (resultJson: string) : string =
+            sprintf
+                """{"version":1,"kinds":[],"nodeFields":[],"defaults":[],"enums":[],"records":%s,"unions":%s,"harden":{"gatedKind":"","placeholderField":"","placeholderKind":"","textLiteralCase":"","textLiteralField":"","transparentUnions":[],"valueLiteralCase":"","valueLiteralField":""},"contracts":[{"name":"Probe","methods":[{"id":"call","arguments":[],"result":%s,"effect":{"host":"pure","determinism":"deterministic"},"authority":["anyone"],"serves":[1]}]}]}"""
+                recordsJson
+                unionsJson
+                resultJson
+
+        let expectNoWireForm (label: string) (json: string) =
+            match ContractDocument.read json with
+            | Error(DocumentFault.NoWireForm faults) ->
+                expect $"{label}: expected non-empty NoWireForm faults" (not faults.IsEmpty)
+            | other -> expect $"{label}: expected NoWireForm, got {other}" false
+
+        let expectRefused (label: string) (json: string) =
+            match ContractDocument.read json with
+            | Error(DocumentFault.Unreadable errors) ->
+                expect
+                    $"{label}: expected SchemaFault in Unreadable, got {errors}"
+                    (errors |> List.exists (fun e -> e.Code = DecodeCode.SchemaFault))
+            | Error(DocumentFault.Vocabulary _ | DocumentFault.NotWellFormed _ | DocumentFault.NoWireForm _) -> ()
+            | Error other -> expect (sprintf "%s: unexpected fault %A" label other) false
+            | Ok doc -> expect $"{label}: expected typed refusal, got {doc.Identity}" false
+
+        expectNoWireForm "TJson result" (docWith "[]" "[]" """{"$type":"json"}""")
+
+        expectNoWireForm
+            "THosted result"
+            (docWith
+                "[]"
+                "[]"
+                """{"$type":"hosted","hostSurface":{"fsharp":"MyDate","encode":"enc","decode":"dec"},"wire":{"$type":"str"}}""")
+
+        expectNoWireForm "TNode result" (docWith "[]" "[]" """{"$type":"node"}""")
+        expectNoWireForm "TKind result" (docWith "[]" "[]" """{"$type":"kind"}""")
+        expectNoWireForm "TOp result" (docWith "[]" "[]" """{"$type":"op"}""")
+
+        expectNoWireForm
+            "TJson inside generic record argument"
+            (docWith
+                """[{"name":"Box","params":["T"],"fields":[{"name":"value","type":{"$type":"var","name":"T"},"optionality":{"$type":"required"}}]}]"""
+                "[]"
+                """{"$type":"record","name":"Box","args":[{"$type":"json"}]}""")
+
+        expectNoWireForm
+            "HostOnly field on record"
+            (docWith
+                """[{"name":"WithFn","fields":[{"name":"id","type":{"$type":"str"},"optionality":{"$type":"required"}},{"name":"cb","type":{"$type":"fn","hostSurface":{"fsharp":"int -> unit","typescript":"(n: number) => void","placeholder":"ignore"}},"optionality":{"$type":"hostOnly"}}]}]"""
+                "[]"
+                """{"$type":"record","name":"WithFn"}""")
+
+        expectNoWireForm
+            "HostOnly field on union case"
+            (docWith
+                "[]"
+                """[{"name":"Action","params":[],"cases":[{"tag":"Run","fields":[{"name":"cb","type":{"$type":"fn","hostSurface":{"fsharp":"int -> unit","typescript":"(n: number) => void","placeholder":"ignore"}},"optionality":{"$type":"hostOnly"}}]}]}]"""
+                """{"$type":"union","name":"Action","args":[]}""")
+
+        expectNoWireForm
+            "TOpaque field on record"
+            (docWith
+                """[{"name":"WithOpaque","fields":[{"name":"raw","type":{"$type":"opaque"},"optionality":{"$type":"required"}}]}]"""
+                "[]"
+                """{"$type":"record","name":"WithOpaque"}""")
+
+        expectNoWireForm
+            "non-regular expanding generic recursion past MaxTypeDepth"
+            (docWith
+                """[{"name":"Grow","params":["T"],"fields":[{"name":"next","type":{"$type":"list","of":{"$type":"record","name":"Grow","args":[{"$type":"list","of":{"$type":"var","name":"T"}}]}},"optionality":{"$type":"required"}}]}]"""
+                "[]"
+                """{"$type":"record","name":"Grow","args":[{"$type":"int"}]}""")
+
+        expectRefused "open TVar directly on result" (docWith "[]" "[]" """{"$type":"var","name":"T"}""")
+
+        expectRefused
+            "open TVar inside generic record argument"
+            (docWith
+                """[{"name":"Box","params":["T"],"fields":[{"name":"value","type":{"$type":"var","name":"T"},"optionality":{"$type":"required"}}]}]"""
+                "[]"
+                """{"$type":"record","name":"Box","args":[{"$type":"var","name":"T"}]}""")
+
+        expectRefused
+            "record type-argument arity mismatch"
+            (docWith
+                """[{"name":"Box","params":["T"],"fields":[{"name":"value","type":{"$type":"var","name":"T"},"optionality":{"$type":"required"}}]}]"""
+                "[]"
+                """{"$type":"record","name":"Box","args":[{"$type":"int"},{"$type":"str"}]}""")
+
+        expectRefused
+            "union type-argument arity mismatch"
+            (docWith
+                "[]"
+                """[{"name":"Option","params":["T"],"cases":[{"tag":"Some","fields":[{"name":"value","type":{"$type":"var","name":"T"},"optionality":{"$type":"required"}}]},{"tag":"None","fields":[]}]}]"""
+                """{"$type":"union","name":"Option","args":[]}""")
+
+    case "closed parameterised records and unions round-trip through JSON, CBOR, and Fuaran.RPC.Program dataflow plans"
+    <| fun expect ->
+        let contractText =
+            """{
+  "version": 1,
+  "kinds": [],
+  "nodeFields": [],
+  "defaults": [],
+  "enums": [],
+  "records": [
+    {
+      "name": "Entry",
+      "fields": [
+        { "name": "key", "type": { "$type": "str" }, "optionality": { "$type": "required" } },
+        { "name": "score", "type": { "$type": "int" }, "optionality": { "$type": "required" } }
+      ]
+    },
+    {
+      "name": "Page",
+      "params": ["T"],
+      "fields": [
+        { "name": "items", "type": { "$type": "list", "of": { "$type": "var", "name": "T" } }, "optionality": { "$type": "required" } },
+        { "name": "next", "type": { "$type": "union", "name": "Option", "args": [{ "$type": "str" }] }, "optionality": { "$type": "required" } },
+        { "name": "featured", "type": { "$type": "union", "name": "Option", "args": [{ "$type": "var", "name": "T" }] }, "optionality": { "$type": "required" } }
+      ]
+    },
+    {
+      "name": "Box",
+      "params": ["A"],
+      "fields": [
+        { "name": "payload", "type": { "$type": "var", "name": "A" }, "optionality": { "$type": "required" } }
+      ]
+    }
+  ],
+  "unions": [
+    {
+      "name": "Option",
+      "params": ["T"],
+      "cases": [
+        { "tag": "Some", "fields": [{ "name": "value", "type": { "$type": "var", "name": "T" }, "optionality": { "$type": "required" } }] },
+        { "tag": "None", "fields": [] }
+      ]
+    },
+    {
+      "name": "Outcome",
+      "params": ["T", "E"],
+      "cases": [
+        { "tag": "Good", "fields": [{ "name": "value", "type": { "$type": "var", "name": "T" }, "optionality": { "$type": "required" } }] },
+        { "tag": "Bad", "fields": [{ "name": "err", "type": { "$type": "var", "name": "E" }, "optionality": { "$type": "required" } }] }
+      ]
+    }
+  ],
+  "harden": {
+    "gatedKind": "",
+    "placeholderField": "",
+    "placeholderKind": "",
+    "textLiteralCase": "",
+    "textLiteralField": "",
+    "transparentUnions": [],
+    "valueLiteralCase": "",
+    "valueLiteralField": ""
+  },
+  "contracts": [
+    {
+      "name": "Directory",
+      "methods": [
+        {
+          "id": "head",
+          "arguments": [
+            { "name": "cursor", "type": { "$type": "union", "name": "Option", "args": [{ "$type": "str" }] }, "optionality": { "$type": "required" } }
+          ],
+          "result": { "$type": "record", "name": "Box", "args": [{ "$type": "record", "name": "Entry" }] },
+          "effect": { "host": "readsHost", "determinism": "deterministic" },
+          "authority": ["dir.read"],
+          "serves": [1]
+        },
+        {
+          "id": "page",
+          "arguments": [
+            { "name": "afterKey", "type": { "$type": "str" }, "optionality": { "$type": "required" } },
+            { "name": "filter", "type": { "$type": "union", "name": "Outcome", "args": [{ "$type": "int" }, { "$type": "str" }] }, "optionality": { "$type": "required" } }
+          ],
+          "result": { "$type": "record", "name": "Page", "args": [{ "$type": "record", "name": "Entry" }] },
+          "effect": { "host": "readsHost", "determinism": "deterministic" },
+          "authority": ["dir.read"],
+          "serves": [1]
+        }
+      ]
+    }
+  ]
+}"""
+
+        match ContractDocument.read contractText with
+        | Error fault -> expect $"generic contract failed to read: {fault}" false
+        | Ok doc ->
+            let pageMethod = (ContractDocument.tryMethod doc "Directory" "page").Value
+
+            let argsVal: Arguments = [ "afterKey", VStr "k-1"; "filter", VUnion("Good", [ "value", VInt 10 ]) ]
+
+            let expectedArgsJson = """{"afterKey":"k-1","filter":{"$type":"Good","value":10}}"""
+            equal expect "generic arguments JSON write" (Ok expectedArgsJson) (Request.write pageMethod argsVal)
+            equal expect "generic arguments JSON read" (Ok argsVal) (Request.read pageMethod expectedArgsJson)
+
+            match Request.writeBinary pageMethod argsVal with
+            | Error why -> expect $"generic arguments binary write failed: {why}" false
+            | Ok cborArgs ->
+                equal expect "generic arguments CBOR read" (Ok argsVal) (Request.readBinary pageMethod cborArgs)
+
+                equal
+                    expect
+                    "generic arguments textOfBinary"
+                    (Ok expectedArgsJson)
+                    (Request.textOfBinary pageMethod cborArgs)
+
+            let entryVal = VRecord [ "key", VStr "k-2"; "score", VInt 42 ]
+
+            let pageVal =
+                VRecord [
+                    "items", VList [ entryVal ]
+                    "next", VUnion("None", [])
+                    "featured", VUnion("Some", [ "value", entryVal ])
+                ]
+
+            let expectedReplyJson =
+                """{"featured":{"$type":"Some","value":{"key":"k-2","score":42}},"items":[{"key":"k-2","score":42}],"next":{"$type":"None"}}"""
+
+            equal expect "generic result JSON write" (Ok expectedReplyJson) (Reply.write pageMethod pageVal)
+            equal expect "generic result JSON read" (Ok pageVal) (Reply.read pageMethod expectedReplyJson)
+
+            match Reply.writeBinary pageMethod pageVal with
+            | Error why -> expect $"generic result binary write failed: {why}" false
+            | Ok cborReply ->
+                equal expect "generic result CBOR read" (Ok pageVal) (Reply.readBinary pageMethod cborReply)
+
+                equal
+                    expect
+                    "generic result textOfBinary"
+                    (Ok expectedReplyJson)
+                    (Reply.textOfBinary pageMethod cborReply)
+
+            // Project into Fuaran.RPC.Program and run a 2-step plan chaining Box<Entry>.payload.key -> Directory.page
+            // alongside a literal Outcome<int, str> argument (exercising both resolveTypePath and sampleJsonForType).
+            match ProgramProjector.project [ doc ] with
+            | Error fault -> expect $"ProgramProjector.project failed: {fault}" false
+            | Ok vocab ->
+                let plan: RpcPlan = {
+                    Steps = [
+                        PlanStep.Call {
+                            StepId = "s1"
+                            Method = "Directory.head"
+                            Arguments =
+                                Map.ofList [
+                                    "cursor", ValueExpr.Literal(JObj [ "$type", JStr "Some"; "value", JStr "start" ])
+                                ]
+                        }
+                        PlanStep.Call {
+                            StepId = "s2"
+                            Method = "Directory.page"
+                            Arguments =
+                                Map.ofList [
+                                    "afterKey", ValueExpr.Hole("s1", [ "payload"; "key" ])
+                                    "filter", ValueExpr.Literal(JObj [ "$type", JStr "Bad"; "err", JStr "skip" ])
+                                ]
+                        }
+                    ]
+                    Outputs = [ "nextCursor", ValueExpr.Hole("s2", [ "next" ]) ]
+                }
+
+                match ProgramProjector.lowerPlanAction vocab plan with
+                | Error faults -> expect $"lowerPlanAction failed: {faults}" false
+                | Ok _ -> ()
+
+                let invoker =
+                    RpcInvoker.ofHandlers (
+                        Map.ofList [
+                            "Directory.head",
+                            (fun _ ->
+                                async.Return(Ok(Some(JObj [ "payload", JObj [ "key", JStr "k-1"; "score", JInt 7 ] ]))))
+                            "Directory.page",
+                            (fun req ->
+                                match req with
+                                | JObj fields when List.contains ("afterKey", JStr "k-1") fields ->
+                                    async.Return(
+                                        Ok(
+                                            Some(
+                                                JObj [
+                                                    "featured", JObj [ "$type", JStr "None" ]
+                                                    "items", JArr [ JObj [ "key", JStr "k-2"; "score", JInt 42 ] ]
+                                                    "next", JObj [ "$type", JStr "Some"; "value", JStr "k-2" ]
+                                                ]
+                                            )
+                                        )
+                                    )
+                                | other ->
+                                    async.Return(
+                                        Error(
+                                            CallError.Declined
+                                                $"unexpected request: {Canonical.write Rendering.CrossHost other}"
+                                        )
+                                    ))
+                        ]
+                    )
+
+                let policy: PolicyDocument = {
+                    FormatVersion = 1
+                    PolicyId = "generic-open"
+                    PermitUndeclared = true
+                    HostCeiling = EffectCeiling.Unbounded
+                    RequireApprovalClasses = []
+                    PrincipalCeilings = []
+                    Egress = {
+                        AllowAnyOrigin = false
+                        AllowLocal = true
+                        AllowNonNetwork = false
+                        Rules = []
+                    }
+                    Actions = []
+                }
+
+                let ctx: PlanExecutionContext = {
+                    Principal = { EntityType = "User"; Id = "u-1" }
+                    Resource = { EntityType = "Directory"; Id = "d-1" }
+                    Policy = policy
+                    Budget = PlanBudget.defaults
+                    WindowCounters = Map.empty
+                    ConsumedGrantIds = Set.empty
+                    Now = Some 1_000L
+                    Grant = None
+                }
+
+                match now (ProgramExecutor.execute vocab invoker ctx plan) with
+                | PlanOutcome.Settled settled ->
+                    equal expect "executed steps" [ "s1"; "s2" ] settled.ExecutedSteps
+
+                    equal
+                        expect
+                        "generic output nextCursor"
+                        (JObj [ "nextCursor", JObj [ "$type", JStr "Some"; "value", JStr "k-2" ] ])
+                        settled.Output
+                | other -> expect $"expected Settled, got {other}" false
 ]
 
 /// The cases that read the fixture contract: the descriptor a host reads at run time, and the codecs' refusals of
@@ -627,6 +1047,7 @@ let contractCases (document: ContractDocument) : Case list =
                     "Catalogue.export"
                     "Catalogue.find"
                     "Catalogue.get"
+                    "Catalogue.page"
                     "Catalogue.probe"
                     "Catalogue.put"
                     "Catalogue.watch"
