@@ -36,4 +36,37 @@ let cases: Case list = [
             let compiled, missing = Packed.fableSources id
             expect "the project compiles sources" (not compiled.IsEmpty)
             equal expect "the entries missing from the package" [] missing
+
+    case
+        "Fuaran.RPC.Server packs Jobs.fs and Server.fs under fable/ and exports BinaryServerAnswer, Server.serveAll, ServerHost.SameOwner and JobMemory.storeWithLimits"
+    <| fun expect ->
+        let compiled, missing = Packed.fableSources "Fuaran.RPC.Server"
+        equal expect "Fuaran.RPC.Server packed fable sources" [ "Jobs.fs"; "Server.fs" ] compiled
+        equal expect "Fuaran.RPC.Server missing fable entries" [] missing
+
+        let serverAsm = typeof<Fuaran.RPC.BinaryServerAnswer>.Assembly
+        expect "BinaryServerAnswer is public" typeof<Fuaran.RPC.BinaryServerAnswer>.IsPublic
+
+        expect
+            "StreamingReply.BodyWithServerAbandon exists"
+            (typeof<Fuaran.RPC.StreamingReply>.GetProperty("BodyWithServerAbandon") <> null)
+
+        expect
+            "ServerHost.SameOwner exists"
+            (typeof<Fuaran.RPC.ServerHost<string, string>>.GetProperty("SameOwner") <> null)
+
+        expect
+            "ServerHost.ServerAbandon exists"
+            (typeof<Fuaran.RPC.ServerHost<string, string>>.GetProperty("ServerAbandon")
+             <> null)
+
+        match serverAsm.GetType("Fuaran.RPC.Server") with
+        | null -> expect "Fuaran.RPC.Server module exists" false
+        | m -> expect "Server.serveAll is public" (m.GetMethod("serveAll") <> null)
+
+        match serverAsm.GetType("Fuaran.RPC.JobMemory") with
+        | null -> expect "Fuaran.RPC.JobMemory module exists" false
+        | m ->
+            expect "JobMemory.storeWithLimits is public" (m.GetMethod("storeWithLimits") <> null)
+            expect "JobMemory.storeWithMaxActive is public" (m.GetMethod("storeWithMaxActive") <> null)
 ]

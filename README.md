@@ -155,7 +155,14 @@ through `ServerHost`: the largest body it reads (`MaxBodyBytes: BodyLimit`, expl
 `BodyLimit.Bytes n` or `BodyLimit.Unbounded` with no default filling it), the maximum concurrency of contiguous
 read-only calls in a `$batch` request (`BatchConcurrency`, defaulting to `8` in `ServerHost.defaults`; `1` runs every
 batch call strictly serially), how a started job's computation is scheduled (`ScheduleJob: (unit -> unit) -> unit`,
-defaulting to `ServerHost.scheduleNow` in `ServerHost.defaults` and set with `ServerHost.withScheduleJob`),
+defaulting to `ServerHost.scheduleBackground` in `ServerHost.defaults` — off the request thread with a clean
+`ExecutionContext` on `.NET`, or off the calling stack under Fable, with `ServerHost.scheduleNow` for deterministic
+synchronous tests — and set with `ServerHost.withScheduleJob`), how two principals are compared for `$watch` handle
+ownership (`SameOwner: 'Principal -> 'Principal -> bool`, defaulting to `ServerHost.structuralOwner` in
+`ServerHost.defaults`, supplied without `'Principal: equality` via `ServerHost.defaultsWithSameOwner`, or set with
+`ServerHost.withSameOwner` and `ServerHost.ownerBy` for per-request reference types), an optional host-wide
+server-abandonment token for open streams and watches (`ServerAbandon: CancellationToken`, defaulting to
+`CancellationToken.None` and set with `ServerHost.withServerAbandon`),
 the admission of each call or job watch (`Admit`, handed `Admission` with `Method`, `Kind`:
 `AdmissionKind.Call { Version; Arguments; Key }` for a call, `$batch` member, job start, or stream opening, or
 `AdmissionKind.Watch handle` for a `$watch`, and `Traceparent: string option` read from the request's `traceparent`
@@ -209,13 +216,19 @@ and `Wait` advancing past a seen `JobSnapshot`; the server constructs no store o
 the job's computation under `host.ScheduleJob` with a progress reporter `(float -> unit)` built for that job alone (out-of-band
 movers read and conditionally move the record through `JobStore.Read` and `JobStore.Move`, and two movers cannot both
 end one job), answers 202 with its handle, and streams `$watch` once admitted. `JobMemory<'Principal>` (with
-`JobMemory.store`, `JobMemory.storeWith`, `JobMemory.DefaultFinishedHold` = 15 minutes,
+`JobMemory.store`, `JobMemory.storeWithMaxActive`, `JobMemory.storeWith`, `JobMemory.storeWithLimits`,
+`JobMemory.DefaultFinishedHold` = 15 minutes,
 `JobMemory.DefaultMaxFinished` = 1024, and `JobMemory.Forget`) is the single-process in-memory witness: finished jobs
 past either `holdDuration` or `maxFinished` are evicted oldest-first on an injected or elapsed clock while queued and
-running jobs are never evicted, and a `$watch` on an evicted handle answers `notFound` as an unknown handle does.
-Cancelling a watch's workflow removes its waiter at once while the job runs on, and `JobMemory.Forget` drops the handle
-and wakes any active watch (ending a watched non-terminal job with an `error` frame, `notFound`). The port stores each
-job's `Owner` and the server compares it against the caller, so a watch by another principal is answered `rejected`,
+running jobs are never evicted (and an optional `maxActive` ceiling bounds concurrent non-terminal jobs), and a `$watch`
+on an evicted handle answers `notFound` as an unknown handle does.
+Cancelling a watch's workflow removes its waiter in $O(1)$ at once while the job runs on, and `JobMemory.Forget` drops the handle
+and wakes any active watch (ending a watched non-terminal job with an `error` frame, `notFound`). When a server abandons
+an open stream or watch (via `ServerHost.ServerAbandon` or `StreamingReply.BodyWithServerAbandon` /
+`StreamingReply.write`) while the caller remains connected, it stops the producer or waiter without invoking `OnFault`,
+writes a terminal `Frame.Failed CallError.Cancelled` (sections 12.6 and 13.5), closes the body cleanly, and leaves
+watched jobs running (section 13.6). The port stores each
+job's `Owner` and the server compares it against the caller through `host.SameOwner`, so a watch by another principal is answered `rejected`,
 category `notFound`, as one of a handle the store does not hold, without calling `Admit` so a leaked handle reveals
 nothing. Every watch of a held job passes `host.Admit` with the job's
 `MethodDescriptor` and `AdmissionKind.Watch handle` (inside the fault/cancellation guard, with no `RecordedReply`
@@ -223,11 +236,14 @@ replayed and no `Complete` call) before any job state is streamed. The host's
 admission is handed each call's idempotency key and may return `AdmissionResult.Replay` with a `RecordedReply` (`Result`
 for a call, `Job` for a job start's handle and opening state, or `Error` for an error envelope) so a retried keyed call,
 batch member, or job start runs once and answers byte-identical wire output, while `ServerHost.Complete` receives every
-admitted call's `CallOutcome` before the reply leaves (recording a stream's opening as `CallOutcome.StreamOpened` with
-no stream frames handed to the hook); whether to keep keys is the host's to decide. `Server.serve` and
+admitted call's `CallOutcome` before the reply leaves (and before `ScheduleJob` runs on a job start, cleaning up the
+unscheduled record if `Complete` fails or cancels; recording a stream's opening as `CallOutcome.StreamOpened` with
+no stream frames handed to the hook); whether to keep keys is the host's to decide. `Server.serveAll` (`BinaryServerAnswer`)
+dispatches every profile — core JSON, binary CBOR on `call` routes, `$batch`, `stream`, `job` start, and `$watch` — from
+one entry point. `Server.serve` and
 `Server.register` keep their signatures.
 
-`ServerTable`, `Server.serve`, `Server.serveBinary`, `Server.serveProfiles` and `JobMemory` are safe to call from any
+`ServerTable`, `Server.serve`, `Server.serveBinary`, `Server.serveProfiles`, `Server.serveAll` and `JobMemory` are safe to call from any
 number of threads (and pay no lock cost under single-threaded Fable): `JobMemory` runs `mint` and `clock` under its
 lock, and `host.ScheduleJob`, the job's work and woken watch continuations run outside every lock. A host's `mint` and
 `clock` must therefore not block waiting on another thread to enter `JobMemory`, and `ServerHost.Admit`,
@@ -261,7 +277,7 @@ RpcAdapter.map "/rpc" host jobs table principalOf app |> ignore
 `RpcAdapter.mapAsync` accepts an asynchronous or pre-route-refusing caller identifier
 (`HttpContext -> Async<Result<'Principal, CallError>>`), `RpcAdapter.mapCore`, `mapBinary`, and `mapProfiles` mount a
 subset of profiles, and `RpcAdapter.tryRoute`, `readHeaders`, `readRequest`, `writeReply`, `writeBinaryReply`,
-`writeStreamingReply`, `writeAnswer`, and `serve` expose the `HttpContext` mapping primitives directly for custom
+`writeStreamingReply`, `writeAnswer`, `writeBinaryAnswer`, and `serve` expose the `HttpContext` mapping primitives directly for custom
 middleware.
 
 **`Fuaran.RPC.MVU`** makes a contract's calls effects of a [`Fuaran.MVU`](https://www.nuget.org/packages/Fuaran.MVU)

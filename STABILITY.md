@@ -101,15 +101,49 @@ and stops cancelled calls, batches, and streams as cancelled without invoking `O
 `ServerHost.BatchConcurrency` (and the `ServerHost` module) to overlap contiguous read-only `$batch` calls across
 `WritesHost` barriers, renders `Server.errorReply` in a single pass, replaces the concrete `JobStore` class with the
 four-act `JobStore<'Principal>` record port (`JobSnapshot`, `JobRecord`, `JobMoveRefusal`) and its bounded thread-safe
-in-memory witness `JobMemory<'Principal>` (`Jobs.fs`) while moving job computation scheduling onto
-`ServerHost.ScheduleJob` (`ServerHost.scheduleNow`, `ServerHost.withScheduleJob`) and caller ownership comparison into
-`Server.serveProfiles`, updates `Server.registerProfiles` and `RegistrationFault`, and adds the `.NET`-only
-`Fuaran.RPC.AspNetCore` HTTP adapter package (`RpcAdapter`) over `Fuaran.RPC.Server`, and raises the specification pin
+in-memory witness `JobMemory<'Principal>` (`Jobs.fs`, with $O(1)$ waiter unsubscription, isolated callback wakeup, and
+optional `maxActive` active-job ceilings) while moving job computation scheduling onto
+`ServerHost.ScheduleJob` (`ServerHost.scheduleBackground` by default, `ServerHost.scheduleNow`,
+`ServerHost.withScheduleJob`), awaiting `ServerHost.Complete` on the initial `Queued` job document before scheduling
+off-thread `ExecutionContext`-isolated job work, refreshing `pumpProgress` snapshots on `Conflict`, reporting
+`JobStore` errors to `ServerHost.OnFault`, validating all call, batch, job, watch, and replayed replies totally and
+sanitising forbidden `Decode(DecodeSubject.Reply, _)` errors, replacing `'Principal: equality` on `$watch` with
+`ServerHost.SameOwner` (`defaultsWithSameOwner`, `withSameOwner`, `structuralOwner`, `ownerBy`), adding
+server-abandonment `Frame.Failed CallError.Cancelled` stream termination (`ServerHost.ServerAbandon`,
+`ServerHost.withServerAbandon`, `StreamingReply.BodyWithServerAbandon`, `StreamingReply.write`), exposing
+`BinaryServerAnswer` and `Server.serveAll`, updating `Server.registerProfiles` and `RegistrationFault`, and adds the `.NET`-only
+`Fuaran.RPC.AspNetCore` HTTP adapter package (`RpcAdapter`, including `writeBinaryAnswer`) over `Fuaran.RPC.Server`, and raises the specification pin
 to `0.6.0` with closed parameterised `records` and `unions` (`Option<T>`, `Page<T>`), RFC 9110 `Accept` / `Content-Type`
 grammar and CBOR depth-513 check-order alignment, `request/traceparent` corpus certification, and strict wire-subset
 validation at `ContractDocument.read`
-(DECISIONS D60, D61, D62, D63, D64, D65, D66, D67, D68, D69, D70, D71, D72). No existing monomorphic method or
+(DECISIONS D60, D61, D62, D63, D64, D65, D66, D67, D68, D69, D70, D71, D72, D73). No existing monomorphic method or
 corpus-pinned wire value changes its bytes.
+
+- **`Fuaran.RPC.Server` and `Fuaran.RPC.AspNetCore` — job durability ordering, off-thread `ExecutionContext` isolation, total reply/replay validation, `ServerHost.SameOwner`, server-abandonment `cancelled` frames, `Server.serveAll`, and `JobMemory` hardening**
+  (`fuaran-core#1030`, DECISIONS D73, amending D15, D16, D65, D66, D67, D68, D70 and D71). Breaking on 0.x:
+  `ServerHost<'Principal, 'Context>` gains `SameOwner: 'Principal -> 'Principal -> bool` and
+  `ServerAbandon: CancellationToken`, `ServerHost.defaults` changes its default `ScheduleJob` from
+  `ServerHost.scheduleNow` to `ServerHost.scheduleBackground` (hopping off the calling thread via
+  `ThreadPool.UnsafeQueueUserWorkItem` with suppressed `ExecutionContext` flow on `.NET` and yielding via
+  `Async.Sleep 0` under Fable so job prefixes neither block HTTP responses nor capture request `AsyncLocal`s;
+  `ServerHost.scheduleNow` remains for deterministic synchronous tests), `StreamingReply` gains
+  `BodyWithServerAbandon: CancellationToken -> (byte[] -> Async<bool>) -> Async<unit>` (with `StreamingReply.write`),
+  and `Server.serveProfiles`, `Server.serveAll`, and `RpcAdapter` (`serve`, `mapProfiles`, `mapAsync`, `map`) drop the
+  `'Principal: equality` constraint and compare `$watch` ownership through guarded `ServerHost.SameOwner`
+  (`ServerHost.defaultsWithSameOwner`, `ServerHost.withSameOwner`, `ServerHost.structuralOwner`, `ServerHost.ownerBy`).
+  On job creation, `ServerHost.Complete` is awaited on the initial `JobState.Queued` document strictly before
+  `ServerHost.ScheduleJob` runs, cleaning up the unscheduled record to terminal `JobState.Failed` without running job
+  work if `Complete` throws or cancels; `pumpProgress` re-reads `JobStore.Read` on `JobMoveRefusal.Conflict`; and
+  non-cancelled `JobStore` `Result.Error`, `Unavailable`, and unexpected `InvalidTransition` outcomes report once to
+  `ServerHost.OnFault`. Every call, `$batch` member, job terminal outcome, `$watch` frame, `stream` item, `entry.Read`
+  refusal, `AdmissionResult.Refuse`, and `AdmissionResult.Replay` (`Result`, `Job`, `Error`) validates canonical JSON
+  renderability and sanitises forbidden `CallError.Decode(DecodeSubject.Reply, _)` errors per call to
+  `CallError.Rejected(Category.System, ...)`. Cancelling `ServerHost.ServerAbandon` or
+  `StreamingReply.BodyWithServerAbandon` while the caller remains connected stops in-flight stream producers and watch
+  waiters without faulting, emits `Frame.Failed CallError.Cancelled`, and leaves watched jobs running. Additive:
+  `BinaryServerAnswer`, `Server.serveAll`, `RpcAdapter.writeBinaryAnswer`, and `JobMemory` `$O(1)$` dictionary waiters,
+  `try/finally`-isolated callback notifications, and optional `maxActive` ceilings (`5`-argument `JobMemory`
+  constructor, `JobMemory.storeWithMaxActive`, `JobMemory.storeWithLimits`).
 
 - **`Fuaran.RPC`, `Fuaran.RPC.Generator`, and `Fuaran.RPC.Program` — specification `0.6.0` pin, `request/traceparent` corpus certification, closed parameterised `records` and `unions` on `Fuaran.Core 0.48.0`, and strict wire-subset admission**
   (`fuaran-core#1029`, DECISIONS D72, amending D9, D49, D50 and D63). `<FuaranRpcSpecificationCommit>` advances from
@@ -346,10 +380,14 @@ is read (hosts that inspect only `admission.Method` need no change there; any te
 record literal adds `Traceparent = None` or `Some tp`), and on any direct `ServerHost`
 record literal add `BatchConcurrency = ServerHost.DefaultBatchConcurrency` (`8`, or `1` when read handlers or admission
 must run strictly one at a time within a batch), `Complete = ServerHost.noComplete`, and `OnFault = ServerHost.noFault`
-(or build the host with `ServerHost.defaults maxBodyBytes admit` and attach hooks via `ServerHost.withScheduleJob schedule`, `ServerHost.withComplete complete`
+(or build the host with `ServerHost.defaults maxBodyBytes admit` and attach hooks via `ServerHost.withScheduleJob schedule`, `ServerHost.withSameOwner sameOwner`,
+`ServerHost.withServerAbandon stoppingToken`, `ServerHost.withComplete complete`
 and `ServerHost.withOnFault (fun methodName principal traceparent ex -> ...)` — adding
-`ScheduleJob = ServerHost.scheduleNow` on any direct `ServerHost` record literal and updating any custom `OnFault`
-handler to take `traceparent: string option` before `exn`). On a server that implements a contract
+`ScheduleJob = ServerHost.scheduleBackground` (or `ServerHost.scheduleNow` for synchronous in-process test harnesses),
+`SameOwner = ServerHost.structuralOwner` (or a claim/key predicate via `ServerHost.ownerBy` /
+`ServerHost.defaultsWithSameOwner` for per-request reference types such as `ClaimsPrincipal` or `[<NoEquality>]`
+principals), and `ServerAbandon = CancellationToken.None` on any direct `ServerHost` record literal, and updating any
+custom `OnFault` handler to take `traceparent: string option` before `exn`). On a server that implements a contract
 declaring a `job` method, add the `(float -> unit)` progress reporter parameter to each `job` field of
 `<Contract>.Server<'Context>` (calling it with values in `[0.0, 1.0]` to report progress, or ignoring it with `_`),
 pass `<Contract>.jobs server` as the second argument to

@@ -323,6 +323,15 @@ module RpcAdapter =
         | ServerAnswer.Reply reply -> writeReplyTask context reply ct
         | ServerAnswer.Streaming reply -> writeStreamingReplyTask context reply ct
 
+    let private writeBinaryAnswerTask
+        (context: HttpContext)
+        (answer: BinaryServerAnswer)
+        (ct: CancellationToken)
+        : Task =
+        match answer with
+        | BinaryServerAnswer.Reply reply -> writeBinaryReplyTask context reply ct
+        | BinaryServerAnswer.Streaming reply -> writeStreamingReplyTask context reply ct
+
     /// Write a `ServerAnswer` (`Reply` or `Streaming`) to `context.Response`.
     let writeAnswer (context: HttpContext) (answer: ServerAnswer) : Async<unit> = async {
         let! ambientCt = Async.CancellationToken
@@ -333,13 +342,17 @@ module RpcAdapter =
         do! writeAnswerTask context answer linked.Token |> Async.AwaitTask
     }
 
-    let private isFurtherProfileRoute (table: ServerTable<'Context>) (route: string) : bool =
-        route = Batch.Route
-        || route = Job.WatchRoute
-        || (Server.tryJob table route).IsSome
-        || (Server.tryStream table route).IsSome
+    /// Write a `BinaryServerAnswer` (`Reply` or `Streaming`) to `context.Response`.
+    let writeBinaryAnswer (context: HttpContext) (answer: BinaryServerAnswer) : Async<unit> = async {
+        let! ambientCt = Async.CancellationToken
 
-    let private serveAllTask<'Principal, 'Context when 'Principal: equality>
+        use linked =
+            CancellationTokenSource.CreateLinkedTokenSource(ambientCt, context.RequestAborted)
+
+        do! writeBinaryAnswerTask context answer linked.Token |> Async.AwaitTask
+    }
+
+    let private serveAllTask<'Principal, 'Context>
         (host: ServerHost<'Principal, 'Context>)
         (jobs: JobStore<'Principal>)
         (table: ServerTable<'Context>)
@@ -350,21 +363,13 @@ module RpcAdapter =
         : Task =
         task {
             let! request = readRequestTask host.MaxBodyBytes route context ct
-
-            if isFurtherProfileRoute table route then
-                let! answer =
-                    Async.StartAsTask(Server.serveProfiles host jobs table principal request, cancellationToken = ct)
-
-                do! writeAnswerTask context answer ct
-            else
-                let! reply = Async.StartAsTask(Server.serveBinary host table principal request, cancellationToken = ct)
-
-                do! writeBinaryReplyTask context reply ct
+            let! answer = Async.StartAsTask(Server.serveAll host jobs table principal request, cancellationToken = ct)
+            do! writeBinaryAnswerTask context answer ct
         }
 
     /// Serve one HTTP request at `route` across every profile (core JSON, binary CBOR, `$batch`, `stream`, `job` start,
     /// and `$watch`) and write the answer to `context.Response`.
-    let serve<'Principal, 'Context when 'Principal: equality>
+    let serve<'Principal, 'Context>
         (host: ServerHost<'Principal, 'Context>)
         (jobs: JobStore<'Principal>)
         (table: ServerTable<'Context>)
@@ -460,7 +465,7 @@ module RpcAdapter =
 
     /// Map `prefix` onto `table` serving the core JSON, batching, streaming, and jobs profiles without the binary CBOR
     /// profile (`Server.serveProfiles`).
-    let mapProfiles<'Principal, 'Context when 'Principal: equality>
+    let mapProfiles<'Principal, 'Context>
         (prefix: string)
         (host: ServerHost<'Principal, 'Context>)
         (jobs: JobStore<'Principal>)
@@ -484,7 +489,7 @@ module RpcAdapter =
     /// Map `prefix` onto `table` across every profile (core JSON, binary CBOR, `$batch`, `stream`, `job` start, and
     /// `$watch`) when establishing the caller's principal is asynchronous or can refuse the request with a `CallError`
     /// before route lookup (specification section 5.6).
-    let mapAsync<'Principal, 'Context when 'Principal: equality>
+    let mapAsync<'Principal, 'Context>
         (prefix: string)
         (host: ServerHost<'Principal, 'Context>)
         (jobs: JobStore<'Principal>)
@@ -499,7 +504,7 @@ module RpcAdapter =
 
     /// Map `prefix` onto `table` serving every profile of the specification: core JSON, binary CBOR, `$batch`,
     /// `stream`, `job` start, and `$watch`.
-    let map<'Principal, 'Context when 'Principal: equality>
+    let map<'Principal, 'Context>
         (prefix: string)
         (host: ServerHost<'Principal, 'Context>)
         (jobs: JobStore<'Principal>)

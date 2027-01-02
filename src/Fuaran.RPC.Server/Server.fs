@@ -136,8 +136,18 @@ type ServerHost<'Principal, 'Context> = {
     /// always act as serial barriers.
     BatchConcurrency: int
     /// Handed a started job's computation beginning `(unit -> unit)` and calls it when the host lets the job begin
-    /// (`ServerHost.scheduleNow` begins each job at once).
+    /// (`ServerHost.scheduleBackground` runs it off the request thread with a clean execution context;
+    /// `ServerHost.scheduleNow` runs it at once on the calling workflow for deterministic in-process tests).
     ScheduleJob: (unit -> unit) -> unit
+    /// Whether `owner` (the principal recorded when a job started) and `caller` (the principal requesting `$watch`)
+    /// identify the same caller (specification section 13.2).
+    SameOwner: 'Principal -> 'Principal -> bool
+    /// A host-wide server-abandonment signal for open streams and job watches (specification sections 12.6 and 13.5):
+    /// cancelling this token while a caller remains connected stops open streams and watches without faulting, writes
+    /// a terminal `Frame.Failed CallError.Cancelled` if the writer accepts it, and closes the body cleanly while
+    /// leaving background jobs running. Combined with any per-stream token passed to
+    /// `StreamingReply.BodyWithServerAbandon`.
+    ServerAbandon: Threading.CancellationToken
     /// Admit a call or watch the server core has read (section 5.6, check 8; section 13.5 for `$watch`), before the
     /// method runs or the job's state is read: enforce the authority the method declares, the host's policy, any
     /// approval the call needs, the host's replay record (for `AdmissionKind.Call` only) and the method's rate limit.
@@ -175,23 +185,70 @@ module ServerHost =
     /// A fault sink that discards reported faults.
     let noFault (_: string) (_: 'Principal) (_: string option) (_: exn) : unit = ()
 
-    /// A job scheduler that begins each started job's computation at once on the calling workflow.
+    /// A job scheduler that begins each started job's computation at once on the calling workflow, for deterministic
+    /// synchronous in-process tests.
     let scheduleNow (beginWork: unit -> unit) : unit = beginWork ()
 
-    /// Build a `ServerHost` with the stated `maxBodyBytes` limit, `BatchConcurrency = DefaultBatchConcurrency` (`8`),
-    /// `ScheduleJob = scheduleNow`, `Complete = noComplete`, `OnFault = noFault`, and the admission given.
-    let defaults
+#if FABLE_COMPILER
+    /// A job scheduler that yields off the calling stack before running each started job's computation.
+    let scheduleBackground (beginWork: unit -> unit) : unit =
+        Async.StartImmediate(
+            async {
+                do! Async.Sleep 0
+                beginWork ()
+            }
+        )
+#else
+    /// A job scheduler that queues each started job's computation onto the thread pool without flowing the calling
+    /// request's `ExecutionContext` (`AsyncLocal` state).
+    let scheduleBackground (beginWork: unit -> unit) : unit =
+        Threading.ThreadPool.UnsafeQueueUserWorkItem(Threading.WaitCallback(fun _ -> beginWork ()), null)
+        |> ignore
+#endif
+
+    /// Compare two principals using structural equality (`=`), for value-typed principals (primitives, tuples, F#
+    /// records, and F# unions). Do not use for per-request reference types such as `ClaimsPrincipal` whose `=` is
+    /// reference equality; supply a claim- or key-based predicate via `defaultsWithSameOwner`, `withSameOwner`, or
+    /// `ownerBy`.
+    let structuralOwner<'Principal when 'Principal: equality> (owner: 'Principal) (caller: 'Principal) : bool =
+        owner = caller
+
+    /// Build a `SameOwner` predicate by projecting each principal to an equality-comparable owner key.
+    let ownerBy<'Principal, 'Key when 'Key: equality>
+        (keyOf: 'Principal -> 'Key)
+        (owner: 'Principal)
+        (caller: 'Principal)
+        : bool =
+        keyOf owner = keyOf caller
+
+    /// Build a `ServerHost` with the stated `maxBodyBytes` limit, explicit `sameOwner` predicate,
+    /// `BatchConcurrency = DefaultBatchConcurrency` (`8`), `ScheduleJob = scheduleBackground`,
+    /// `ServerAbandon = CancellationToken.None`, `Complete = noComplete`, `OnFault = noFault`, and the admission given.
+    let defaultsWithSameOwner<'Principal, 'Context>
         (maxBodyBytes: BodyLimit)
+        (sameOwner: 'Principal -> 'Principal -> bool)
         (admit: 'Principal -> Admission -> Async<AdmissionResult<'Context>>)
         : ServerHost<'Principal, 'Context> =
         {
             MaxBodyBytes = maxBodyBytes
             BatchConcurrency = DefaultBatchConcurrency
-            ScheduleJob = scheduleNow
+            ScheduleJob = scheduleBackground
+            SameOwner = sameOwner
+            ServerAbandon = Threading.CancellationToken.None
             Admit = admit
             Complete = noComplete
             OnFault = noFault
         }
+
+    /// Build a `ServerHost` for an equality-comparable principal type with the stated `maxBodyBytes` limit,
+    /// `BatchConcurrency = DefaultBatchConcurrency` (`8`), `ScheduleJob = scheduleBackground`,
+    /// `SameOwner = structuralOwner`, `ServerAbandon = CancellationToken.None`, `Complete = noComplete`,
+    /// `OnFault = noFault`, and the admission given.
+    let defaults<'Principal, 'Context when 'Principal: equality>
+        (maxBodyBytes: BodyLimit)
+        (admit: 'Principal -> Admission -> Async<AdmissionResult<'Context>>)
+        : ServerHost<'Principal, 'Context> =
+        defaultsWithSameOwner maxBodyBytes structuralOwner admit
 
     /// Set `MaxBodyBytes` on a `ServerHost`.
     let withMaxBodyBytes
@@ -219,6 +276,23 @@ module ServerHost =
         (host: ServerHost<'Principal, 'Context>)
         : ServerHost<'Principal, 'Context> =
         { host with ScheduleJob = scheduleJob }
+
+    /// Set `SameOwner` on a `ServerHost`.
+    let withSameOwner
+        (sameOwner: 'Principal -> 'Principal -> bool)
+        (host: ServerHost<'Principal, 'Context>)
+        : ServerHost<'Principal, 'Context> =
+        { host with SameOwner = sameOwner }
+
+    /// Set `ServerAbandon` on a `ServerHost`.
+    let withServerAbandon
+        (serverAbandon: Threading.CancellationToken)
+        (host: ServerHost<'Principal, 'Context>)
+        : ServerHost<'Principal, 'Context> =
+        {
+            host with
+                ServerAbandon = serverAbandon
+        }
 
     /// Set `Complete` on a `ServerHost`.
     let withComplete
@@ -257,23 +331,52 @@ type ServerTable<'Context> = private {
 }
 
 /// A reply whose body is written as it is produced: a stream (section 12.2) or a watch (section 13.5). The host's
-/// adapter sends the status and the header fields, then runs `Body` with a function that writes one piece of the body
-/// and answers `false` once the caller has gone: the adapter closes the reply when `Body` finishes, and the server
-/// writes nothing after a `false`.
+/// adapter sends the status and the header fields, then runs `Body` (or `BodyWithServerAbandon` with a per-stream
+/// server-abandonment token) with a function that writes one piece of the body and answers `false` once the caller has
+/// gone: the adapter closes the reply when the workflow finishes, and the server writes nothing after a `false`.
 type StreamingReply = {
     /// The HTTP status.
     Status: int
     /// The header fields to send.
     Headers: (string * string) list
-    /// Write the body, piece by piece, through the adapter's writer.
+    /// Write the body, piece by piece, through the adapter's writer (`ServerHost.ServerAbandon` is observed for server
+    /// abandonment; cancelling `Async.CancellationToken` or answering `false` from the writer models caller
+    /// abandonment and writes no `cancelled` frame).
     Body: (byte[] -> Async<bool>) -> Async<unit>
+    /// Write the body, piece by piece, through the adapter's writer while observing `serverAbandon` (combined with
+    /// `ServerHost.ServerAbandon`) for server-side abandonment (host shutdown or a server time limit, specification
+    /// sections 12.6 and 13.5): stops the in-flight stream or watch without invoking `ServerHost.OnFault`, writes a
+    /// terminal `Frame.Failed CallError.Cancelled` if the caller remains connected and the writer accepts it, and ends
+    /// the body cleanly.
+    BodyWithServerAbandon: Threading.CancellationToken -> (byte[] -> Async<bool>) -> Async<unit>
 }
+
+/// Operations over `StreamingReply`.
+[<RequireQualifiedAccess>]
+module StreamingReply =
+
+    /// Write `reply` through `writer` while observing `serverAbandon` for server-side abandonment (sections 12.6 and
+    /// 13.5).
+    let write
+        (serverAbandon: Threading.CancellationToken)
+        (writer: byte[] -> Async<bool>)
+        (reply: StreamingReply)
+        : Async<unit> =
+        reply.BodyWithServerAbandon serverAbandon writer
 
 /// What a server of the further profiles answers: a reply whose body is whole, as the core profile's always is, or
 /// one whose body is written as it is produced.
 [<RequireQualifiedAccess>]
 type ServerAnswer =
     | Reply of reply: ServerReply
+    | Streaming of reply: StreamingReply
+
+/// What a server of every profile (core JSON, binary CBOR, batching, streaming, and jobs) answers: a reply whose body
+/// is whole as bytes (`BinaryServerReply`), or one whose body is written as frames as it is produced
+/// (`StreamingReply`).
+[<RequireQualifiedAccess>]
+type BinaryServerAnswer =
+    | Reply of reply: BinaryServerReply
     | Streaming of reply: StreamingReply
 
 [<RequireQualifiedAccess>]
@@ -468,17 +571,35 @@ module Server =
     let private replyDecodeError =
         CallError.Rejected(Category.System, "a reply the host relied on could not be read")
 
+    let private unwritableResultError (d: MethodDescriptor) : CallError =
+        CallError.Rejected(Category.System, $"the result of {MethodDescriptor.name d} could not be written")
+
+    let private settledResultText (d: MethodDescriptor) (body: string) : Result<string, CallError> =
+        match Decoder.parse ReadOptions.strict body with
+        | Error _ -> Error(unwritableResultError d)
+        | Ok wire ->
+            match Json.firstRenderFault true wire with
+            | Some _ -> Error(unwritableResultError d)
+            | None ->
+                match Reply.ofJson d wire with
+                | Error _ -> Error(unwritableResultError d)
+                | Ok value ->
+                    match Reply.write d value with
+                    | Ok canonical -> Ok canonical
+                    | Error _ -> Error(unwritableResultError d)
+
     let private settledError (e: CallError) : CallError =
         match e with
         | CallError.Decode(DecodeSubject.Reply, _) -> replyDecodeError
         | _ -> sendable e
 
     /// What a run answered, as a reply carries it (section 5.4). An answer that does not match what the method declares
-    /// (a body for a method that answers nothing, none for one that answers a value) is the host's fault, and so is a
-    /// `decode` of a reply, which a server never sends (section 6.3): each is `rejected`, category `system`.
+    /// (a body for a method that answers nothing, none for one that answers a value, or a body that does not read and
+    /// render canonically at the declared result type) is the host's fault, and so is a `decode` of a reply, which a
+    /// server never sends (section 6.3): each is `rejected`, category `system`.
     let private settled (d: MethodDescriptor) (answer: Result<string option, CallError>) : CallReply =
         match answer, d.Method.Result with
-        | Ok(Some body), Some _ -> Ok(Some body)
+        | Ok(Some body), Some _ -> settledResultText d body |> Result.map Some
         | Ok None, None -> Ok None
         | Ok _, _ -> Error(mismatchError d)
         | Error e, _ -> Error(settledError e)
@@ -803,7 +924,7 @@ module Server =
                                 let! readResult = guardDecode ct host d principal traceparent entry.Read text
 
                                 match readResult with
-                                | Error refused -> return errorReply refused, None
+                                | Error refused -> return errorReply (settledError refused), None
                                 | Ok call ->
                                     let admission: Admission = {
                                         Method = d
@@ -819,8 +940,9 @@ module Server =
                                     let! decidedResult = guardAdmit ct host d principal admission
 
                                     match decidedResult with
-                                    | Error err -> return errorReply err, None
-                                    | Ok(AdmissionResult.Refuse refused) -> return errorReply refused, None
+                                    | Error err -> return errorReply (settledError err), None
+                                    | Ok(AdmissionResult.Refuse refused) ->
+                                        return errorReply (settledError refused), None
                                     | Ok(AdmissionResult.Replay recorded) ->
                                         let finalReply, binaryBody =
                                             settledRecordedCall d recorded |> prepareCallReply encoding d
@@ -899,68 +1021,161 @@ module Server =
                 Error(notOfThisBinding 406 [] $"a reply here is {media}, which Accept excludes")
             | Ok _ -> Ok())
 
-    let private settledJobReply (d: MethodDescriptor) (job: Job<string option>) : RecordedReply * ServerReply =
-        match Job.write d job with
-        | Ok body ->
-            RecordedReply.Job job,
-            ({
-                Status = Job.Accepted
-                Headers = [ "Content-Type", MediaType; "Cache-Control", "no-store" ]
-                Body = Some body
-            }
-            : ServerReply)
-        | Error reason ->
-            let err =
-                CallError.Rejected(
-                    Category.System,
-                    $"the job of {MethodDescriptor.name d} could not be written: {reason}"
-                )
+    let private sanitizeJobForMethod
+        (d: MethodDescriptor)
+        (job: Job<string option>)
+        : Result<Job<string option>, CallError> =
+        let invalidJob () =
+            CallError.Rejected(Category.System, $"the job of {MethodDescriptor.name d} could not be written")
 
-            RecordedReply.Error err, errorReply err
+        if not (Job.isHandle job.Handle) then
+            Error(invalidJob ())
+        else
+            match job.State with
+            | JobState.Queued -> Ok job
+            | JobState.Running None -> Ok job
+            | JobState.Running(Some p) when p >= 0.0 && p <= 1.0 ->
+                let normalized = if p = 0.0 then 0.0 else p
+
+                Ok {
+                    job with
+                        State = JobState.Running(Some normalized)
+                }
+            | JobState.Running(Some _) -> Error(invalidJob ())
+            | JobState.Succeeded result ->
+                match d.Method.Result, result with
+                | Some _, Some body ->
+                    match settledResultText d body with
+                    | Ok canonical ->
+                        Ok {
+                            job with
+                                State = JobState.Succeeded(Some canonical)
+                        }
+                    | Error _ -> Error(invalidJob ())
+                | None, None -> Ok job
+                | _ -> Error(invalidJob ())
+            | JobState.Failed e ->
+                Ok {
+                    job with
+                        State = JobState.Failed(settledError e)
+                }
+
+    let private settledJobReply (d: MethodDescriptor) (job: Job<string option>) : RecordedReply * ServerReply =
+        match sanitizeJobForMethod d job with
+        | Error err -> RecordedReply.Error err, errorReply err
+        | Ok sanitized ->
+            match Job.write d sanitized with
+            | Ok body ->
+                RecordedReply.Job sanitized,
+                ({
+                    Status = Job.Accepted
+                    Headers = [ "Content-Type", MediaType; "Cache-Control", "no-store" ]
+                    Body = Some body
+                }
+                : ServerReply)
+            | Error reason ->
+                let err =
+                    CallError.Rejected(
+                        Category.System,
+                        $"the job of {MethodDescriptor.name d} could not be written: {reason}"
+                    )
+
+                RecordedReply.Error err, errorReply err
 
     /// The reply that starts a job (section 13.1): status 202 and the job document of the job as it stands.
     let jobReply (d: MethodDescriptor) (job: Job<string option>) : ServerReply = snd (settledJobReply d job)
 
-    /// A reply of frames (section 12.2): `produce` is handed a function that writes one frame at the next position
-    /// and answers `false` once the caller has gone, after which it writes nothing.
-    let private framed (produce: (Frame<JVal> -> Async<bool>) -> Async<unit>) : StreamingReply = {
-        Status = 200
-        Headers = [ "Content-Type", Stream.MediaType; "Cache-Control", "no-store" ]
-        Body =
-            fun write -> async {
-                let mutable position = 0
-                let mutable gone = false
+    let private withCombinedToken
+        (a: Threading.CancellationToken)
+        (b: Threading.CancellationToken)
+        (body: Threading.CancellationToken -> Async<'T>)
+        : Async<'T> =
+        if a.IsCancellationRequested then
+            body a
+        elif b.IsCancellationRequested then
+            body b
+        else
+            async {
+                use linked = new Threading.CancellationTokenSource()
 
-                let send (frame: Frame<JVal>) = async {
-                    if gone then
-                        return false
-                    else
-                        let bytes =
-                            match Stream.writeFrame position frame with
-                            | Ok bytes -> bytes
-                            | Error _ ->
-                                match
-                                    Stream.writeFrame
-                                        position
-                                        (Frame.Failed(
-                                            CallError.Rejected(Category.System, "a frame could not be written")
-                                        ))
-                                with
-                                | Ok bytes -> bytes
-                                | Error reason -> failwith reason
+                let cancelLinked () =
+                    try
+                        linked.Cancel()
+                    with _ ->
+                        ()
 
-                        let! open' = write bytes
-                        position <- position + 1
+                use _regA = a.Register(Action cancelLinked)
+                use _regB = b.Register(Action cancelLinked)
 
-                        if not open' then
-                            gone <- true
+                if a.IsCancellationRequested || b.IsCancellationRequested then
+                    cancelLinked ()
 
-                        return open'
-                }
-
-                do! produce send
+                return! body linked.Token
             }
-    }
+
+#if FABLE_COMPILER
+    let private withSuppressedExecutionContext (act: unit -> 'T) : 'T = act ()
+#else
+    let private withSuppressedExecutionContext (act: unit -> 'T) : 'T =
+        if Threading.ExecutionContext.IsFlowSuppressed() then
+            act ()
+        else
+            use _flow = Threading.ExecutionContext.SuppressFlow()
+            act ()
+#endif
+
+    /// A reply of frames (section 12.2): `produce` is handed the effective server-abandonment token and a function
+    /// that writes one frame at the next position and answers `false` once the caller has gone, after which it writes
+    /// nothing.
+    let private framed
+        (hostServerAbandon: Threading.CancellationToken)
+        (produce: Threading.CancellationToken -> (Frame<JVal> -> Async<bool>) -> Async<unit>)
+        : StreamingReply =
+        let writeWith (perStreamServerAbandon: Threading.CancellationToken) (write: byte[] -> Async<bool>) = async {
+            let mutable position = 0
+            let mutable gone = false
+
+            let send (frame: Frame<JVal>) = async {
+                if gone then
+                    return false
+                else
+                    let sanitized =
+                        match frame with
+                        | Frame.Failed e -> Frame.Failed(settledError e)
+                        | other -> other
+
+                    let bytes =
+                        match Stream.writeFrame position sanitized with
+                        | Ok bytes -> bytes
+                        | Error _ ->
+                            match
+                                Stream.writeFrame
+                                    position
+                                    (Frame.Failed(CallError.Rejected(Category.System, "a frame could not be written")))
+                            with
+                            | Ok bytes -> bytes
+                            | Error reason -> failwith reason
+
+                    let! open' = write bytes
+                    position <- position + 1
+
+                    if not open' then
+                        gone <- true
+
+                    return open'
+            }
+
+            do!
+                withCombinedToken hostServerAbandon perStreamServerAbandon (fun serverAbandon ->
+                    produce serverAbandon send)
+        }
+
+        {
+            Status = 200
+            Headers = [ "Content-Type", Stream.MediaType; "Cache-Control", "no-store" ]
+            Body = writeWith Threading.CancellationToken.None
+            BodyWithServerAbandon = writeWith
+        }
 
     /// One resolved call of a batch, answered as the same call alone would be (section 11.3).
     let private batchCallEntry
@@ -991,7 +1206,7 @@ module Server =
                             (Canonical.write Rendering.CrossHost call.Arguments)
 
                     match readResult with
-                    | Error refused -> return Error(sendable refused)
+                    | Error refused -> return Error(settledError refused)
                     | Ok read ->
                         let admission: Admission = {
                             Method = d
@@ -1007,8 +1222,8 @@ module Server =
                         let! decidedResult = guardAdmit ct host d principal admission
 
                         match decidedResult with
-                        | Error err -> return Error err
-                        | Ok(AdmissionResult.Refuse refused) -> return Error(sendable refused)
+                        | Error err -> return Error(settledError err)
+                        | Ok(AdmissionResult.Refuse refused) -> return Error(settledError refused)
                         | Ok(AdmissionResult.Replay recorded) -> return settledRecordedCall d recorded
                         | Ok(AdmissionResult.Run context) ->
                             let! rawAnswer =
@@ -1289,7 +1504,8 @@ module Server =
                     | Error _ -> return failed
         }
 
-    /// The frames of a stream the host's method produces, ending with `end` or with an `error` frame.
+    /// The frames of a stream the host's method produces, ending with `end`, with an `error` frame, or with
+    /// `Frame.Failed CallError.Cancelled` when the server abandons the stream (section 12.6).
     let private streamOf
         (host: ServerHost<'Principal, 'Context>)
         (d: MethodDescriptor)
@@ -1297,48 +1513,91 @@ module Server =
         (traceparent: string option)
         (run: (string -> Async<bool>) -> Async<Result<unit, CallError>>)
         : StreamingReply =
-        framed (fun send -> async {
-            let! ct = Async.CancellationToken
-            let mutable broken = false
+        framed host.ServerAbandon (fun serverAbandon send -> async {
+            let! callerCt = Async.CancellationToken
 
-            let emit (text: string) = async {
-                match Stream.itemValue text with
-                | Ok value -> return! send (Frame.Item value)
-                | Error _ ->
-                    broken <- true
-                    return false
-            }
+            if callerCt.IsCancellationRequested then
+                return! cancelAsync (OperationCanceledException())
+            elif serverAbandon.IsCancellationRequested then
+                let! _ = send (Frame.Failed CallError.Cancelled)
+                return ()
+            else
+                let mutable broken = false
 
-            let! outcome =
-                guardHostAsync
-                    ct
-                    host
-                    d
-                    principal
-                    traceparent
-                    (Error hostFailed)
-                    (Error CallError.Cancelled)
-                    (fun () -> run emit)
+                let emit (text: string) = async {
+                    if callerCt.IsCancellationRequested || serverAbandon.IsCancellationRequested then
+                        return false
+                    else
+                        match
+                            settledResultText d text
+                            |> Result.bind (fun canonical ->
+                                Stream.itemValue canonical |> Result.mapError (fun _ -> unwritableResultError d))
+                        with
+                        | Ok value -> return! send (Frame.Item value)
+                        | Error _ ->
+                            broken <- true
+                            return false
+                }
 
-            let terminal =
-                match outcome with
-                | _ when broken -> Frame.Failed(CallError.Rejected(Category.System, "a result could not be written"))
-                | Ok() -> Frame.End
-                | Error e -> Frame.Failed(settledError e)
+                let! outcome =
+                    withCombinedToken callerCt serverAbandon (fun workCt ->
+                        Async.FromContinuations(fun (resume, _, ccont) ->
+                            Async.StartWithContinuations(
+                                guardHostAsync
+                                    workCt
+                                    host
+                                    d
+                                    principal
+                                    traceparent
+                                    (Error hostFailed)
+                                    (Error CallError.Cancelled)
+                                    (fun () -> run emit),
+                                (fun res ->
+                                    if callerCt.IsCancellationRequested then
+                                        ccont (OperationCanceledException())
+                                    elif serverAbandon.IsCancellationRequested then
+                                        resume (Error CallError.Cancelled)
+                                    else
+                                        resume res),
+                                (fun ex ->
+                                    if callerCt.IsCancellationRequested then
+                                        ccont (toOce ex)
+                                    elif serverAbandon.IsCancellationRequested then
+                                        resume (Error CallError.Cancelled)
+                                    else
+                                        reportFault host (MethodDescriptor.name d) principal traceparent ex
+                                        resume (Error hostFailed)),
+                                (fun oce ->
+                                    if callerCt.IsCancellationRequested then
+                                        ccont oce
+                                    else
+                                        resume (Error CallError.Cancelled)),
+                                callerCt
+                            )))
 
-            let! _ = send terminal
-            return ()
+                if callerCt.IsCancellationRequested then
+                    return! cancelAsync (OperationCanceledException())
+                else
+                    let terminal =
+                        match outcome with
+                        | _ when serverAbandon.IsCancellationRequested -> Frame.Failed CallError.Cancelled
+                        | _ when broken ->
+                            Frame.Failed(CallError.Rejected(Category.System, "a result could not be written"))
+                        | Ok() -> Frame.End
+                        | Error e -> Frame.Failed(settledError e)
+
+                    let! _ = send terminal
+                    return ()
         })
 
-    let private guardStoreCall
+    let private guardStoreResult
         (ct: Threading.CancellationToken)
         (host: ServerHost<'Principal, 'Context>)
         (faultMethod: string)
         (principal: 'Principal)
         (traceparent: string option)
-        (onFault: 'T)
-        (act: unit -> Async<'T>)
-        : Async<'T> =
+        (act: unit -> Async<Result<'T, string>>)
+        : Async<Result<'T, string>> =
         async {
             if ct.IsCancellationRequested then
                 return! cancelAsync (OperationCanceledException())
@@ -1349,13 +1608,44 @@ module Server =
                     if ct.IsCancellationRequested then
                         return! cancelAsync (OperationCanceledException())
                     else
-                        return answer
+                        match answer with
+                        | Ok _ -> return answer
+                        | Error reason ->
+                            reportFault host faultMethod principal traceparent (InvalidOperationException reason)
+                            return Error reason
                 with ex ->
                     if ct.IsCancellationRequested then
                         return! cancelAsync (toOce ex)
                     else
                         reportFault host faultMethod principal traceparent ex
-                        return onFault
+                        return Error "the host failed"
+        }
+
+    let private guardSameOwner
+        (ct: Threading.CancellationToken)
+        (host: ServerHost<'Principal, 'Context>)
+        (faultMethod: string)
+        (caller: 'Principal)
+        (traceparent: string option)
+        (owner: 'Principal)
+        : Async<Result<bool, unit>> =
+        async {
+            if ct.IsCancellationRequested then
+                return! cancelAsync (OperationCanceledException())
+            else
+                try
+                    let same = host.SameOwner owner caller
+
+                    if ct.IsCancellationRequested then
+                        return! cancelAsync (OperationCanceledException())
+                    else
+                        return Ok same
+                with ex ->
+                    if ct.IsCancellationRequested then
+                        return! cancelAsync (toOce ex)
+                    else
+                        reportFault host faultMethod caller traceparent ex
+                        return Error()
         }
 
     let private tryJobMethod (table: ServerTable<'Context>) (methodName: string) : MethodDescriptor option =
@@ -1370,9 +1660,10 @@ module Server =
     let private notFoundJobReply: ServerReply =
         errorReply (CallError.Rejected(Category.NotFound, "no job is held under this handle"))
 
-    /// Run a started job's computation under `host.ScheduleJob`, moving its record in `jobs` through `Running` and its
-    /// terminal state while serialising per-job progress updates and preserving any terminal state another mover landed
-    /// first.
+    /// Build and schedule a started job's computation under `host.ScheduleJob` after `Complete` has durably recorded
+    /// the opening `Queued` document, moving its record in `jobs` through `Running` and its settled terminal state
+    /// while serialising per-job progress updates, recovering from transient `Conflict` moves, reporting `JobStore`
+    /// faults to `host.OnFault`, and isolating background work from the calling request's `ExecutionContext`.
     let private scheduleJobWork
         (host: ServerHost<'Principal, 'Context>)
         (jobs: JobStore<'Principal>)
@@ -1381,7 +1672,7 @@ module Server =
         (traceparent: string option)
         (started: JobRecord<'Principal>)
         (guardedWork: (float -> unit) -> Async<Result<string option, CallError>>)
-        : Job<string option> =
+        : unit =
         let methodName = MethodDescriptor.name d
         let handle = started.Handle
         let runnerSync = obj ()
@@ -1397,7 +1688,17 @@ module Server =
             : Async<Result<JobSnapshot, JobMoveRefusal>> =
             async {
                 try
-                    return! jobs.Move handle expected next
+                    let! moved = jobs.Move handle expected next
+
+                    match moved with
+                    | Error(JobMoveRefusal.Unavailable reason)
+                    | Error(JobMoveRefusal.InvalidTransition reason) ->
+                        reportFault host methodName principal traceparent (InvalidOperationException reason)
+                    | Ok _
+                    | Error JobMoveRefusal.Conflict
+                    | Error JobMoveRefusal.NotFound -> ()
+
+                    return moved
                 with ex ->
                     reportFault host methodName principal traceparent ex
                     return Error(JobMoveRefusal.Unavailable "the host failed")
@@ -1405,28 +1706,58 @@ module Server =
 
         let safeRead () : Async<Result<JobRecord<'Principal> option, string>> = async {
             try
-                return! jobs.Read handle
+                let! readResult = jobs.Read handle
+
+                match readResult with
+                | Error reason -> reportFault host methodName principal traceparent (InvalidOperationException reason)
+                | Ok _ -> ()
+
+                return readResult
             with ex ->
                 reportFault host methodName principal traceparent ex
                 return Error "the host failed"
         }
 
-        let rec pumpProgress (expected: JobSnapshot) (next: JobState<string option>) : Async<unit> = async {
+        let rec pumpProgress (retriesLeft: int) (expected: JobSnapshot) (next: JobState<string option>) : Async<unit> = async {
             let! moved = safeMove expected next
+
+            let! refreshed =
+                match moved with
+                | Error JobMoveRefusal.Conflict -> async {
+                    let! actual = safeRead ()
+                    return Some actual
+                  }
+                | _ -> async.Return None
 
             let nextStep, wakeIdle =
                 lock runnerSync (fun () ->
-                    match moved with
-                    | Ok snap -> currentSnap <- snap
-                    | Error JobMoveRefusal.NotFound ->
+                    match moved, refreshed with
+                    | Ok snap, _ -> currentSnap <- snap
+                    | Error JobMoveRefusal.Conflict, Some(Ok(Some actual)) ->
+                        currentSnap <- actual.Snapshot
+
+                        if Job.isTerminal actual.Snapshot.State then
+                            isRunning <- false
+                            pendingProgress <- None
+                    | Error JobMoveRefusal.Conflict, Some(Ok None)
+                    | Error JobMoveRefusal.NotFound, _ ->
                         isRunning <- false
                         pendingProgress <- None
-                    | Error _ -> ()
+                    | Error _, _ -> ()
 
                     match pendingProgress with
                     | Some desired when isRunning && desired <> currentSnap.State ->
                         pendingProgress <- None
-                        Some(currentSnap, desired), None
+                        Some(2, currentSnap, desired), None
+                    | None when
+                        (match moved, refreshed with
+                         | Error JobMoveRefusal.Conflict, Some(Ok(Some _)) -> true
+                         | _ -> false)
+                        && isRunning
+                        && retriesLeft > 0
+                        && next <> currentSnap.State
+                        ->
+                        Some(retriesLeft - 1, currentSnap, next), None
                     | _ ->
                         pendingProgress <- None
                         moveInFlight <- false
@@ -1439,7 +1770,7 @@ module Server =
             | None -> ()
 
             match nextStep with
-            | Some(exp, nxt) -> return! pumpProgress exp nxt
+            | Some(rem, exp, nxt) -> return! pumpProgress rem exp nxt
             | None -> return ()
         }
 
@@ -1462,7 +1793,8 @@ module Server =
                             Some(currentSnap, desired))
 
                 match immediate with
-                | Some(exp, nxt) -> Async.StartImmediate(pumpProgress exp nxt)
+                | Some(exp, nxt) ->
+                    withSuppressedExecutionContext (fun () -> Async.StartImmediate(pumpProgress 2 exp nxt))
                 | None -> ()
 
         let rec finishTerminal
@@ -1486,56 +1818,56 @@ module Server =
             }
 
         let beginWork () : unit =
-            Async.StartImmediate(
-                async {
-                    let initialExpected = lock runnerSync (fun () -> currentSnap)
-                    let! entered = safeMove initialExpected (JobState.Running None)
+            withSuppressedExecutionContext (fun () ->
+                Async.StartImmediate(
+                    async {
+                        let initialExpected = lock runnerSync (fun () -> currentSnap)
+                        let! entered = safeMove initialExpected (JobState.Running None)
 
-                    let canRun =
-                        match entered with
-                        | Ok snap ->
-                            lock runnerSync (fun () ->
-                                currentSnap <- snap
-                                isRunning <- true)
+                        let canRun =
+                            match entered with
+                            | Ok snap ->
+                                lock runnerSync (fun () ->
+                                    currentSnap <- snap
+                                    isRunning <- true)
 
-                            true
-                        | Error _ -> false
+                                true
+                            | Error _ -> false
 
-                    if canRun then
-                        let! outcome = guardedWork reportProgress
+                        if canRun then
+                            let! outcome = guardedWork reportProgress
 
-                        do!
-                            Async.FromContinuations(fun (resume, _, _) ->
-                                let doneNow =
-                                    lock runnerSync (fun () ->
-                                        isRunning <- false
-                                        pendingProgress <- None
+                            do!
+                                Async.FromContinuations(fun (resume, _, _) ->
+                                    let doneNow =
+                                        lock runnerSync (fun () ->
+                                            isRunning <- false
+                                            pendingProgress <- None
 
-                                        if moveInFlight then
-                                            idleWaiter <- Some resume
-                                            false
-                                        else
-                                            true)
+                                            if moveInFlight then
+                                                idleWaiter <- Some resume
+                                                false
+                                            else
+                                                true)
 
-                                if doneNow then
-                                    resume ())
+                                    if doneNow then
+                                        resume ())
 
-                        let terminal =
-                            match outcome with
-                            | Ok result -> JobState.Succeeded result
-                            | Error e -> JobState.Failed e
+                            let terminal =
+                                match settled d outcome with
+                                | Ok result -> JobState.Succeeded result
+                                | Error e -> JobState.Failed e
 
-                        let expectedAtFinish = lock runnerSync (fun () -> currentSnap)
-                        do! finishTerminal 4 expectedAtFinish terminal
-                }
-            )
+                            let expectedAtFinish = lock runnerSync (fun () -> currentSnap)
+                            do! finishTerminal 4 expectedAtFinish terminal
+                    }
+                ))
 
-        host.ScheduleJob beginWork
-        let replyState = lock runnerSync (fun () -> currentSnap.State)
-        { Handle = handle; State = replyState }
+        withSuppressedExecutionContext (fun () -> host.ScheduleJob beginWork)
 
-    /// The frames of a watch (section 13.5): the job as it stands, each change, the terminal state, then `end`; or an
-    /// `error` frame (`notFound`) if the store forgets a non-terminal job while it is watched.
+    /// The frames of a watch (section 13.5): the job as it stands, each change, the terminal state, then `end`; an
+    /// `error` frame (`notFound`) if the store forgets a non-terminal job while it is watched; or `Frame.Failed
+    /// CallError.Cancelled` when the server abandons the watch while leaving the job itself untouched (section 13.6).
     let private watchOf
         (host: ServerHost<'Principal, 'Context>)
         (jobs: JobStore<'Principal>)
@@ -1547,157 +1879,215 @@ module Server =
         : StreamingReply =
         let methodName = MethodDescriptor.name d
 
-        framed (fun send ->
-            let rec follow (ct: Threading.CancellationToken) (snapshot: JobSnapshot) = async {
-                let item =
-                    match
-                        Job.toJson d {
-                            Handle = handle
-                            State = snapshot.State
-                        }
-                    with
-                    | Ok value -> Frame.Item value
-                    | Error _ ->
-                        Frame.Failed(CallError.Rejected(Category.System, "the job's state could not be written"))
-
-                let! open' = send item
-
-                match item with
-                | Frame.Failed _ -> return ()
-                | _ when not open' -> return ()
-                | _ when Job.isTerminal snapshot.State ->
-                    let! _ = send Frame.End
+        framed host.ServerAbandon (fun serverAbandon send ->
+            let rec follow (callerCt: Threading.CancellationToken) (snapshot: JobSnapshot) = async {
+                if callerCt.IsCancellationRequested then
+                    return! cancelAsync (OperationCanceledException())
+                elif serverAbandon.IsCancellationRequested then
+                    let! _ = send (Frame.Failed CallError.Cancelled)
                     return ()
-                | _ ->
-                    let! waited =
-                        guardStoreCall ct host methodName principal traceparent (Error "the host failed") (fun () ->
-                            jobs.Wait handle snapshot)
+                else
+                    let item =
+                        match
+                            sanitizeJobForMethod d {
+                                Handle = handle
+                                State = snapshot.State
+                            }
+                            |> Result.mapError (fun _ -> "the job's state could not be written")
+                            |> Result.bind (Job.toJson d)
+                        with
+                        | Ok value -> Frame.Item value
+                        | Error _ ->
+                            Frame.Failed(CallError.Rejected(Category.System, "the job's state could not be written"))
 
-                    match waited with
-                    | Ok(Some nextSnapshot) -> return! follow ct nextSnapshot
-                    | Ok None ->
-                        let! _ =
-                            send (
-                                Frame.Failed(CallError.Rejected(Category.NotFound, "no job is held under this handle"))
-                            )
+                    let! open' = send item
 
+                    match item with
+                    | Frame.Failed _ -> return ()
+                    | _ when not open' -> return ()
+                    | _ when Job.isTerminal snapshot.State ->
+                        let! _ = send Frame.End
                         return ()
-                    | Error _ ->
-                        let! _ = send (Frame.Failed hostFailed)
+                    | _ when serverAbandon.IsCancellationRequested ->
+                        let! _ = send (Frame.Failed CallError.Cancelled)
                         return ()
+                    | _ ->
+                        let! waited =
+                            withCombinedToken callerCt serverAbandon (fun waitCt ->
+                                Async.FromContinuations(fun (resume, _, ccont) ->
+                                    if callerCt.IsCancellationRequested then
+                                        ccont (OperationCanceledException())
+                                    elif serverAbandon.IsCancellationRequested then
+                                        resume ValueNone
+                                    else
+                                        Async.StartWithContinuations(
+                                            jobs.Wait handle snapshot,
+                                            (fun result ->
+                                                if callerCt.IsCancellationRequested then
+                                                    ccont (OperationCanceledException())
+                                                elif serverAbandon.IsCancellationRequested then
+                                                    resume ValueNone
+                                                else
+                                                    match result with
+                                                    | Error reason ->
+                                                        reportFault
+                                                            host
+                                                            methodName
+                                                            principal
+                                                            traceparent
+                                                            (InvalidOperationException reason)
+                                                    | Ok _ -> ()
+
+                                                    resume (ValueSome result)),
+                                            (fun ex ->
+                                                if callerCt.IsCancellationRequested then
+                                                    ccont (toOce ex)
+                                                elif serverAbandon.IsCancellationRequested then
+                                                    resume ValueNone
+                                                else
+                                                    reportFault host methodName principal traceparent ex
+                                                    resume (ValueSome(Error "the host failed"))),
+                                            (fun oce ->
+                                                if callerCt.IsCancellationRequested then
+                                                    ccont oce
+                                                else
+                                                    resume ValueNone),
+                                            waitCt
+                                        )))
+
+                        match waited with
+                        | ValueNone ->
+                            let! _ = send (Frame.Failed CallError.Cancelled)
+                            return ()
+                        | ValueSome(Ok(Some nextSnapshot)) -> return! follow callerCt nextSnapshot
+                        | ValueSome(Ok None) ->
+                            let! _ =
+                                send (
+                                    Frame.Failed(
+                                        CallError.Rejected(Category.NotFound, "no job is held under this handle")
+                                    )
+                                )
+
+                            return ()
+                        | ValueSome(Error _) ->
+                            let! _ = send (Frame.Failed hostFailed)
+                            return ()
             }
 
             async {
-                let! ct = Async.CancellationToken
-                return! follow ct initial
+                let! callerCt = Async.CancellationToken
+                return! follow callerCt initial
             })
 
-    /// Serve one request as a server of the further profiles (sections 11 to 13), each JSON only: every call
-    /// `serve` serves, with the same answer, and as well a batch at `$batch`, a method of shape `stream`, a method of
-    /// shape `job` and a watch at `$watch`. Each request is checked as section 5.6 checks a call, with the
-    /// differences each profile states: a batch states its versions per call and is answered call by call, in
-    /// order; a stream and a watch are answered with frames once every check has passed; a job is started in
-    /// `jobs` for the principal and answered 202.
-    let serveProfiles<'Principal, 'Context when 'Principal: equality>
+    let private serveProfilesCore<'Principal, 'Context>
+        (servesBinary: bool)
         (host: ServerHost<'Principal, 'Context>)
         (jobs: JobStore<'Principal>)
         (table: ServerTable<'Context>)
         (principal: 'Principal)
         (request: ServerRequest)
-        : Async<ServerAnswer> =
+        : Async<Result<ServerReply * byte[] option, StreamingReply>> =
         async {
             let! ct = Async.CancellationToken
+            let unary (reply: ServerReply) = Ok(reply, None)
 
             match request.Route, tryJob table request.Route, tryStream table request.Route with
             | Batch.Route, _, _ ->
                 let! reply = batch host table principal request
-                return ServerAnswer.Reply reply
+                return unary reply
             | Job.WatchRoute, _, _ ->
                 match framedFor Stream.MediaType request with
-                | Error reply -> return ServerAnswer.Reply reply
+                | Error reply -> return unary reply
                 | Ok() ->
                     match bodyText host request |> Result.bind Job.readHandle with
-                    | Error refusal -> return ServerAnswer.Reply(refusedAt refusal)
+                    | Error refusal -> return unary (refusedAt refusal)
                     | Ok handle ->
                         let traceparent = statedTraceparent request.Headers
 
                         let! initialRead =
-                            guardStoreCall
-                                ct
-                                host
-                                Job.WatchRoute
-                                principal
-                                traceparent
-                                (Error "the host failed")
-                                (fun () -> jobs.Read handle)
+                            guardStoreResult ct host Job.WatchRoute principal traceparent (fun () -> jobs.Read handle)
 
                         match initialRead with
-                        | Error _ -> return ServerAnswer.Reply failed
-                        | Ok None -> return ServerAnswer.Reply notFoundJobReply
-                        | Ok(Some record) when record.Owner <> principal -> return ServerAnswer.Reply notFoundJobReply
+                        | Error _ -> return unary failed
+                        | Ok None -> return unary notFoundJobReply
                         | Ok(Some record) ->
-                            match tryJobMethod table record.Method with
-                            | None -> return ServerAnswer.Reply failed
-                            | Some d ->
-                                let admission: Admission = {
-                                    Method = d
-                                    Kind = AdmissionKind.Watch handle
-                                    Traceparent = traceparent
-                                }
+                            let! initialSame = guardSameOwner ct host Job.WatchRoute principal traceparent record.Owner
 
-                                let! decidedResult = guardAdmit ct host d principal admission
+                            match initialSame with
+                            | Error() -> return unary failed
+                            | Ok false -> return unary notFoundJobReply
+                            | Ok true ->
+                                match tryJobMethod table record.Method with
+                                | None -> return unary failed
+                                | Some d ->
+                                    let admission: Admission = {
+                                        Method = d
+                                        Kind = AdmissionKind.Watch handle
+                                        Traceparent = traceparent
+                                    }
 
-                                match decidedResult with
-                                | Error err -> return ServerAnswer.Reply(errorReply err)
-                                | Ok(AdmissionResult.Refuse refused) -> return ServerAnswer.Reply(errorReply refused)
-                                | Ok(AdmissionResult.Replay _) ->
-                                    return
-                                        ServerAnswer.Reply(
-                                            errorReply (
-                                                CallError.Rejected(
-                                                    Category.System,
-                                                    $"the host answered a recorded reply for a watch of {MethodDescriptor.name d}"
+                                    let! decidedResult = guardAdmit ct host d principal admission
+
+                                    match decidedResult with
+                                    | Error err -> return unary (errorReply (settledError err))
+                                    | Ok(AdmissionResult.Refuse refused) ->
+                                        return unary (errorReply (settledError refused))
+                                    | Ok(AdmissionResult.Replay _) ->
+                                        return
+                                            unary (
+                                                errorReply (
+                                                    CallError.Rejected(
+                                                        Category.System,
+                                                        $"the host answered a recorded reply for a watch of {MethodDescriptor.name d}"
+                                                    )
                                                 )
                                             )
-                                        )
-                                | Ok(AdmissionResult.Run _) ->
-                                    let! confirmedRead =
-                                        guardStoreCall
-                                            ct
-                                            host
-                                            (MethodDescriptor.name d)
-                                            principal
-                                            traceparent
-                                            (Error "the host failed")
-                                            (fun () -> jobs.Read handle)
+                                    | Ok(AdmissionResult.Run _) ->
+                                        let methodName = MethodDescriptor.name d
 
-                                    match confirmedRead with
-                                    | Error _ -> return ServerAnswer.Reply failed
-                                    | Ok None -> return ServerAnswer.Reply notFoundJobReply
-                                    | Ok(Some current) when current.Owner <> principal ->
-                                        return ServerAnswer.Reply notFoundJobReply
-                                    | Ok(Some current) ->
-                                        return
-                                            ServerAnswer.Streaming(
-                                                watchOf host jobs d principal traceparent handle current.Snapshot
-                                            )
+                                        let! confirmedRead =
+                                            guardStoreResult ct host methodName principal traceparent (fun () ->
+                                                jobs.Read handle)
+
+                                        match confirmedRead with
+                                        | Error _ -> return unary failed
+                                        | Ok None -> return unary notFoundJobReply
+                                        | Ok(Some current) ->
+                                            let! confirmedSame =
+                                                guardSameOwner ct host methodName principal traceparent current.Owner
+
+                                            match confirmedSame with
+                                            | Error() -> return unary failed
+                                            | Ok false -> return unary notFoundJobReply
+                                            | Ok true ->
+                                                return
+                                                    Error(
+                                                        watchOf
+                                                            host
+                                                            jobs
+                                                            d
+                                                            principal
+                                                            traceparent
+                                                            handle
+                                                            current.Snapshot
+                                                    )
             | _, Some entry, _ ->
                 let d = entry.Method
 
                 match framedFor MediaType request with
-                | Error reply -> return ServerAnswer.Reply reply
+                | Error reply -> return unary reply
                 | Ok() ->
                     match Negotiation.serve d.Method.Serves (statedVersion request.Headers) with
-                    | Error unsupported -> return ServerAnswer.Reply(errorReply unsupported)
+                    | Error unsupported -> return unary (errorReply unsupported)
                     | Ok version ->
                         match bodyText host request with
-                        | Error refusal -> return ServerAnswer.Reply(refusedAt refusal)
+                        | Error refusal -> return unary (refusedAt refusal)
                         | Ok text ->
                             let traceparent = statedTraceparent request.Headers
                             let! readResult = guardDecode ct host d principal traceparent entry.Read text
 
                             match readResult with
-                            | Error refused -> return ServerAnswer.Reply(errorReply refused)
+                            | Error refused -> return unary (errorReply (settledError refused))
                             | Ok job ->
                                 let admission: Admission = {
                                     Method = d
@@ -1713,53 +2103,177 @@ module Server =
                                 let! decidedResult = guardAdmit ct host d principal admission
 
                                 match decidedResult with
-                                | Error err -> return ServerAnswer.Reply(errorReply err)
-                                | Ok(AdmissionResult.Refuse refused) -> return ServerAnswer.Reply(errorReply refused)
+                                | Error err -> return unary (errorReply (settledError err))
+                                | Ok(AdmissionResult.Refuse refused) -> return unary (errorReply (settledError refused))
                                 | Ok(AdmissionResult.Replay(RecordedReply.Job recordedJob)) ->
-                                    return ServerAnswer.Reply(jobReply d recordedJob)
+                                    return unary (jobReply d recordedJob)
                                 | Ok(AdmissionResult.Replay(RecordedReply.Error err)) ->
-                                    return ServerAnswer.Reply(errorReply (settledError err))
+                                    return unary (errorReply (settledError err))
                                 | Ok(AdmissionResult.Replay(RecordedReply.Result _)) ->
-                                    return ServerAnswer.Reply(errorReply (mismatchError d))
+                                    return unary (errorReply (mismatchError d))
                                 | Ok(AdmissionResult.Run context) ->
                                     let methodName = MethodDescriptor.name d
 
-                                    let! startedOutcome = async {
-                                        if ct.IsCancellationRequested then
-                                            return! cancelAsync (OperationCanceledException())
-                                        else
+                                    if ct.IsCancellationRequested then
+                                        return! cancelAsync (OperationCanceledException())
+                                    else
+                                        let! preparedWork = async {
                                             try
                                                 let runWork = job.Run context
 
-                                                let guardedWork
-                                                    (progress: float -> unit)
-                                                    : Async<Result<string option, CallError>> =
-                                                    guardHostAsync
-                                                        Threading.CancellationToken.None
+                                                if ct.IsCancellationRequested then
+                                                    return! cancelAsync (OperationCanceledException())
+                                                else
+                                                    return Ok runWork
+                                            with ex ->
+                                                if ct.IsCancellationRequested then
+                                                    return! cancelAsync (toOce ex)
+                                                else
+                                                    reportFault host methodName principal traceparent ex
+                                                    return Error()
+                                        }
+
+                                        match preparedWork with
+                                        | Error() ->
+                                            let! completed =
+                                                guardComplete
+                                                    ct
+                                                    host
+                                                    d
+                                                    principal
+                                                    admission
+                                                    (CallOutcome.Replied(RecordedReply.Error hostFailed))
+
+                                            match completed with
+                                            | Ok() -> return unary failed
+                                            | Error err -> return unary (errorReply (settledError err))
+                                        | Ok runWork ->
+                                            let guardedWork
+                                                (progress: float -> unit)
+                                                : Async<Result<string option, CallError>> =
+                                                guardHostAsync
+                                                    Threading.CancellationToken.None
+                                                    host
+                                                    d
+                                                    principal
+                                                    traceparent
+                                                    (Error hostFailed)
+                                                    (Error CallError.Cancelled)
+                                                    (fun () -> runWork progress)
+
+                                            let! startResult =
+                                                guardStoreResult ct host methodName principal traceparent (fun () ->
+                                                    jobs.Start principal methodName)
+
+                                            match startResult with
+                                            | Error _ ->
+                                                let! completed =
+                                                    guardComplete
+                                                        ct
                                                         host
                                                         d
                                                         principal
-                                                        traceparent
-                                                        (Error hostFailed)
-                                                        (Error CallError.Cancelled)
-                                                        (fun () -> runWork progress)
+                                                        admission
+                                                        (CallOutcome.Replied(RecordedReply.Error hostFailed))
 
-                                                let! startResult =
-                                                    guardStoreCall
-                                                        ct
+                                                match completed with
+                                                | Ok() -> return unary failed
+                                                | Error err -> return unary (errorReply (settledError err))
+                                            | Ok started ->
+                                                let cleanupUnscheduled (terminalError: CallError) : Async<unit> =
+                                                    Async.FromContinuations(fun (resume, _, _) ->
+                                                        Async.StartWithContinuations(
+                                                            async {
+                                                                try
+                                                                    let! _ =
+                                                                        jobs.Move
+                                                                            started.Handle
+                                                                            started.Snapshot
+                                                                            (JobState.Failed terminalError)
+
+                                                                    return ()
+                                                                with _ ->
+                                                                    return ()
+                                                            },
+                                                            resume,
+                                                            (fun _ -> resume ()),
+                                                            (fun _ -> resume ()),
+                                                            Threading.CancellationToken.None
+                                                        ))
+
+                                                let recorded, jobStartReply =
+                                                    settledJobReply d (JobRecord.toJob started)
+
+                                                match recorded with
+                                                | RecordedReply.Error _ ->
+                                                    reportFault
                                                         host
                                                         methodName
                                                         principal
                                                         traceparent
-                                                        (Error "the host failed")
-                                                        (fun () -> jobs.Start principal methodName)
+                                                        (InvalidOperationException
+                                                            $"the initial job record of {methodName} could not be written")
 
-                                                match startResult with
-                                                | Error _ ->
-                                                    return CallOutcome.Replied(RecordedReply.Error hostFailed), failed
-                                                | Ok started ->
-                                                    try
-                                                        let running =
+                                                    do! cleanupUnscheduled hostFailed
+
+                                                    let! completed =
+                                                        guardComplete
+                                                            ct
+                                                            host
+                                                            d
+                                                            principal
+                                                            admission
+                                                            (CallOutcome.Replied recorded)
+
+                                                    match completed with
+                                                    | Ok() -> return unary jobStartReply
+                                                    | Error err -> return unary (errorReply (settledError err))
+                                                | RecordedReply.Job _
+                                                | RecordedReply.Result _ ->
+                                                    let! completed =
+                                                        Async.FromContinuations(fun (resume, econt, ccont) ->
+                                                            Async.StartWithContinuations(
+                                                                guardComplete
+                                                                    ct
+                                                                    host
+                                                                    d
+                                                                    principal
+                                                                    admission
+                                                                    (CallOutcome.Replied recorded),
+                                                                (fun res ->
+                                                                    match res with
+                                                                    | Ok() -> resume (Ok())
+                                                                    | Error _ ->
+                                                                        Async.StartWithContinuations(
+                                                                            cleanupUnscheduled hostFailed,
+                                                                            (fun () -> resume (Error hostFailed)),
+                                                                            (fun _ -> resume (Error hostFailed)),
+                                                                            (fun _ -> resume (Error hostFailed)),
+                                                                            Threading.CancellationToken.None
+                                                                        )),
+                                                                (fun ex ->
+                                                                    Async.StartWithContinuations(
+                                                                        cleanupUnscheduled hostFailed,
+                                                                        (fun () -> econt ex),
+                                                                        (fun _ -> econt ex),
+                                                                        (fun _ -> econt ex),
+                                                                        Threading.CancellationToken.None
+                                                                    )),
+                                                                (fun oce ->
+                                                                    Async.StartWithContinuations(
+                                                                        cleanupUnscheduled CallError.Cancelled,
+                                                                        (fun () -> ccont oce),
+                                                                        (fun _ -> ccont oce),
+                                                                        (fun _ -> ccont oce),
+                                                                        Threading.CancellationToken.None
+                                                                    )),
+                                                                ct
+                                                            ))
+
+                                                    match completed with
+                                                    | Error err -> return unary (errorReply (settledError err))
+                                                    | Ok() ->
+                                                        try
                                                             scheduleJobWork
                                                                 host
                                                                 jobs
@@ -1769,66 +2283,32 @@ module Server =
                                                                 started
                                                                 guardedWork
 
-                                                        let recorded, jobStartReply = settledJobReply d running
-                                                        return CallOutcome.Replied recorded, jobStartReply
-                                                    with ex ->
-                                                        try
-                                                            Async.StartImmediate(
-                                                                async {
-                                                                    try
-                                                                        let! _ =
-                                                                            jobs.Move
-                                                                                started.Handle
-                                                                                started.Snapshot
-                                                                                (JobState.Failed hostFailed)
+                                                            return unary jobStartReply
+                                                        with ex ->
+                                                            do! cleanupUnscheduled hostFailed
 
-                                                                        return ()
-                                                                    with _ ->
-                                                                        return ()
-                                                                }
-                                                            )
-                                                        with _ ->
-                                                            ()
-
-                                                        if ct.IsCancellationRequested then
-                                                            return! cancelAsync (toOce ex)
-                                                        else
-                                                            reportFault host methodName principal traceparent ex
-
-                                                            return
-                                                                CallOutcome.Replied(RecordedReply.Error hostFailed),
-                                                                failed
-                                            with ex ->
-                                                if ct.IsCancellationRequested then
-                                                    return! cancelAsync (toOce ex)
-                                                else
-                                                    reportFault host methodName principal traceparent ex
-                                                    return CallOutcome.Replied(RecordedReply.Error hostFailed), failed
-                                    }
-
-                                    let outcome, reply = startedOutcome
-                                    let! completed = guardComplete ct host d principal admission outcome
-
-                                    match completed with
-                                    | Ok() -> return ServerAnswer.Reply reply
-                                    | Error err -> return ServerAnswer.Reply(errorReply err)
+                                                            if ct.IsCancellationRequested then
+                                                                return! cancelAsync (toOce ex)
+                                                            else
+                                                                reportFault host methodName principal traceparent ex
+                                                                return unary failed
             | _, _, Some entry ->
                 let d = entry.Method
 
                 match framedFor Stream.MediaType request with
-                | Error reply -> return ServerAnswer.Reply reply
+                | Error reply -> return unary reply
                 | Ok() ->
                     match Negotiation.serve d.Method.Serves (statedVersion request.Headers) with
-                    | Error unsupported -> return ServerAnswer.Reply(errorReply unsupported)
+                    | Error unsupported -> return unary (errorReply unsupported)
                     | Ok version ->
                         match bodyText host request with
-                        | Error refusal -> return ServerAnswer.Reply(refusedAt refusal)
+                        | Error refusal -> return unary (refusedAt refusal)
                         | Ok text ->
                             let traceparent = statedTraceparent request.Headers
                             let! readResult = guardDecode ct host d principal traceparent entry.Read text
 
                             match readResult with
-                            | Error refused -> return ServerAnswer.Reply(errorReply refused)
+                            | Error refused -> return unary (errorReply (settledError refused))
                             | Ok stream ->
                                 let admission: Admission = {
                                     Method = d
@@ -1844,12 +2324,12 @@ module Server =
                                 let! decidedResult = guardAdmit ct host d principal admission
 
                                 match decidedResult with
-                                | Error err -> return ServerAnswer.Reply(errorReply err)
-                                | Ok(AdmissionResult.Refuse refused) -> return ServerAnswer.Reply(errorReply refused)
+                                | Error err -> return unary (errorReply (settledError err))
+                                | Ok(AdmissionResult.Refuse refused) -> return unary (errorReply (settledError refused))
                                 | Ok(AdmissionResult.Replay(RecordedReply.Error err)) ->
-                                    return ServerAnswer.Reply(errorReply (settledError err))
+                                    return unary (errorReply (settledError err))
                                 | Ok(AdmissionResult.Replay(RecordedReply.Result _ | RecordedReply.Job _)) ->
-                                    return ServerAnswer.Reply(errorReply (mismatchError d))
+                                    return unary (errorReply (mismatchError d))
                                 | Ok(AdmissionResult.Run context) ->
                                     let! openedOutcome = async {
                                         if ct.IsCancellationRequested then
@@ -1860,7 +2340,7 @@ module Server =
 
                                                 return
                                                     CallOutcome.StreamOpened,
-                                                    ServerAnswer.Streaming(streamOf host d principal traceparent run)
+                                                    Error(streamOf host d principal traceparent run)
                                             with ex ->
                                                 if ct.IsCancellationRequested then
                                                     return! cancelAsync (toOce ex)
@@ -1869,7 +2349,7 @@ module Server =
 
                                                     return
                                                         CallOutcome.Replied(RecordedReply.Error hostFailed),
-                                                        ServerAnswer.Reply failed
+                                                        unary failed
                                     }
 
                                     let outcome, opened = openedOutcome
@@ -1877,8 +2357,51 @@ module Server =
 
                                     match completed with
                                     | Ok() -> return opened
-                                    | Error err -> return ServerAnswer.Reply(errorReply err)
+                                    | Error err -> return unary (errorReply (settledError err))
             | _ ->
-                let! reply = serve host table principal request
-                return ServerAnswer.Reply reply
+                let! reply, binary = answer servesBinary host table principal request
+                return Ok(reply, binary)
+        }
+
+    /// Serve one request as a server of the further profiles (sections 11 to 13), each JSON only: every call
+    /// `serve` serves, with the same answer, and as well a batch at `$batch`, a method of shape `stream`, a method of
+    /// shape `job` and a watch at `$watch`. Each request is checked as section 5.6 checks a call, with the
+    /// differences each profile states: a batch states its versions per call and is answered call by call, in
+    /// order; a stream and a watch are answered with frames once every check has passed; a job is started in
+    /// `jobs` for the principal, recorded through `ServerHost.Complete`, scheduled through `ServerHost.ScheduleJob`,
+    /// and answered 202.
+    let serveProfiles<'Principal, 'Context>
+        (host: ServerHost<'Principal, 'Context>)
+        (jobs: JobStore<'Principal>)
+        (table: ServerTable<'Context>)
+        (principal: 'Principal)
+        (request: ServerRequest)
+        : Async<ServerAnswer> =
+        async {
+            let! outcome = serveProfilesCore false host jobs table principal request
+
+            return
+                match outcome with
+                | Ok(reply, _) -> ServerAnswer.Reply reply
+                | Error streaming -> ServerAnswer.Streaming streaming
+        }
+
+    /// Serve one request across every profile of the specification (core JSON, binary CBOR, `$batch`, `stream`, `job`
+    /// start, and `$watch`): every request `serveProfiles` serves, plus `application/cbor` requests on methods of
+    /// shape `call` as `serveBinary` serves them (while JSON-only profile routes continue to refuse `application/cbor`
+    /// with 415 at check 3).
+    let serveAll<'Principal, 'Context>
+        (host: ServerHost<'Principal, 'Context>)
+        (jobs: JobStore<'Principal>)
+        (table: ServerTable<'Context>)
+        (principal: 'Principal)
+        (request: ServerRequest)
+        : Async<BinaryServerAnswer> =
+        async {
+            let! outcome = serveProfilesCore true host jobs table principal request
+
+            return
+                match outcome with
+                | Ok(reply, binary) -> BinaryServerAnswer.Reply(inBinary binary reply)
+                | Error streaming -> BinaryServerAnswer.Streaming streaming
         }

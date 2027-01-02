@@ -27,6 +27,12 @@ open Sample.Stock
 
 type private Principal = { Name: string; Holds: string list }
 
+[<Sealed; NoEquality; NoComparison>]
+type private NoEqRequestPrincipal(authenticated: bool, userId: string, holds: string list) =
+    member _.Authenticated = authenticated
+    member _.UserId = userId
+    member _.Holds = holds
+
 let private clerk: Principal = {
     Name = "clerk"
     Holds = [ "stock.read"; "stock.write"; "stock.export" ]
@@ -1302,6 +1308,81 @@ let adapterCases: Case list = [
                 do! RpcAdapter.serve host jobs fullTable clerk "Inventory/count" directCtx
                 equal expect "direct serve status" 200 directCtx.Response.StatusCode
                 equal expect "direct serve body" "7" (Encoding.UTF8.GetString(replyBuffer.ToArray()))
+            }
+        )
+
+    case
+        "RpcAdapter.map and writeBinaryAnswer serve NoEquality per-request principals across JSON, CBOR, jobs and cross-request watches via SameOwner"
+    <| fun expect ->
+        runAsync (
+            async {
+                let impl = defaultImplementation ()
+                let table = tableOf impl
+
+                let jobs =
+                    JobMemory.store<NoEqRequestPrincipal> (fun () -> Guid.NewGuid().ToString "N")
+
+                let sameUser (owner: NoEqRequestPrincipal) (caller: NoEqRequestPrincipal) =
+                    owner.Authenticated && caller.Authenticated && owner.UserId = caller.UserId
+
+                let admitNoEq (p: NoEqRequestPrincipal) (a: Admission) = async {
+                    let missing =
+                        a.Method.Method.Authority
+                        |> List.filter (fun auth -> not (List.contains auth p.Holds))
+
+                    return
+                        if List.isEmpty missing then
+                            AdmissionResult.Run p.UserId
+                        else
+                            AdmissionResult.Refuse(CallError.Rejected(Category.Auth, "missing authority"))
+                }
+
+                let host =
+                    ServerHost.defaultsWithSameOwner (BodyLimit.Bytes 4096) sameUser admitNoEq
+
+                let principalFromCtx (ctx: HttpContext) =
+                    match ctx.Request.Headers.TryGetValue "X-Caller" with
+                    | true, values when values.Count > 0 ->
+                        match values.[0] with
+                        | null -> NoEqRequestPrincipal(false, "", clerk.Holds)
+                        | u when not (String.IsNullOrWhiteSpace u) -> NoEqRequestPrincipal(true, u, clerk.Holds)
+                        | _ -> NoEqRequestPrincipal(false, "", clerk.Holds)
+                    | _ -> NoEqRequestPrincipal(false, "", clerk.Holds)
+
+                use rig =
+                    startRig (fun app -> RpcAdapter.map "/rpc" host jobs table principalFromCtx app |> ignore)
+
+                let aliceClient = rig.ClientFor "alice"
+                let bobClient = rig.ClientFor "bob"
+
+                let! binGot = Client.sendBinary aliceClient (Inventory.Calls.get { Sku = "A-1" })
+                equal expect "CBOR get with NoEquality principal" (Ok stockLine) binGot
+
+                let exportCall = Inventory.Calls.export ()
+                let! started = Client.startJob aliceClient None exportCall
+
+                match started with
+                | Error e -> expect $"startJob failed: %A{e}" false
+                | Ok job ->
+                    let watched = ResizeArray<Job<byte[]>>()
+
+                    let! aliceWatch =
+                        Client.watch aliceClient exportCall.Method exportCall.Read job.Handle (StreamStop()) watched.Add
+
+                    equal expect "alice cross-request watch succeeded" (Ok()) aliceWatch
+
+                    equal
+                        expect
+                        "alice watch terminal result"
+                        (Some(JobState.Succeeded [| 1uy; 2uy; 3uy |]))
+                        (watched |> Seq.tryLast |> Option.map _.State)
+
+                    let! bobWatch =
+                        Client.watch bobClient exportCall.Method exportCall.Read job.Handle (StreamStop()) ignore
+
+                    match bobWatch with
+                    | Error(CallError.Rejected(Category.NotFound, _)) -> ()
+                    | other -> expect $"expected NotFound for bob watch, got %A{other}" false
             }
         )
 ]

@@ -52,6 +52,19 @@ let private noAuthority (d: MethodDescriptor) : MethodDescriptor = {
         Method = { d.Method with Authority = [] }
 }
 
+[<Sealed; NoEquality; NoComparison>]
+type private NoEqualityPrincipal(authenticated: bool, subjectId: string, requestId: int, holds: string list) =
+    member _.Authenticated = authenticated
+    member _.SubjectId = subjectId
+    member _.RequestId = requestId
+    member _.Holds = holds
+
+[<Sealed>]
+type private ReferencePrincipal(authenticated: bool, subjectId: string, holds: string list) =
+    member _.Authenticated = authenticated
+    member _.SubjectId = subjectId
+    member _.Holds = holds
+
 let private findJobFor (jobs: JobStore<'Principal>) (owner: 'Principal) (handle: string) : Job<string option> option =
     match now (jobs.Read handle) with
     | Ok(Some record) when record.Owner = owner -> Some(JobRecord.toJob record)
@@ -3053,6 +3066,7 @@ let private sharedCases: Case list = [
 
         let recordingHost =
             ServerHost.defaults BodyLimit.Unbounded admit
+            |> ServerHost.withScheduleJob ServerHost.scheduleNow
             |> ServerHost.withOnFault recordFault
 
         // 1. Single call (JSON): sync throw, async throw, and non-throwing decline / refusal / decode.
@@ -3761,6 +3775,7 @@ let private sharedCases: Case list = [
 
         let explodingSinkHost =
             ServerHost.defaults BodyLimit.Unbounded admit
+            |> ServerHost.withScheduleJob ServerHost.scheduleNow
             |> ServerHost.withOnFault (fun _ _ _ _ ->
                 sinkHits.Value <- sinkHits.Value + 1
                 failwith "sink-itself-exploded")
@@ -4340,6 +4355,7 @@ let private sharedCases: Case list = [
                 | AdmissionKind.Watch _, Some decide -> return! decide principal admission
                 | _ -> return! admit principal admission
             })
+            |> ServerHost.withScheduleJob ServerHost.scheduleNow
             |> ServerHost.withComplete (fun _ admission _ -> async { completions.Add admission })
             |> ServerHost.withOnFault (fun m p _ ex -> faults.Add(m, p, ex))
 
@@ -6049,6 +6065,7 @@ let private sharedCases: Case list = [
                 admitCalls.Value <- admitCalls.Value + 1
                 return! admit principal admission
             })
+            |> ServerHost.withScheduleJob ServerHost.scheduleNow
 
         let entry: JobEntry<string> = {
             Method = d
@@ -6134,6 +6151,1513 @@ let private sharedCases: Case list = [
                     Frame.End
                 ])
                 (Stream.read (Job.ofJson d) (Array.concat chunks))
+
+    case
+        "job start awaits Complete on initial Queued document before scheduling work, and cleans up unscheduled jobs on Complete failure or cancellation"
+    <| fun expect ->
+        let d = Inventory.Methods.export.Method
+        let mutable seqNo = 0
+
+        let mint () =
+            seqNo <- seqNo + 1
+            $"job-order-{seqNo}"
+
+        // 1. Complete runs strictly before ScheduleJob and sees State = Queued; work begins only after Complete resolves.
+        let orderJobs = JobMemory.storeWithMaxActive<Principal> 1 mint
+        let scheduled = ResizeArray<unit -> unit>()
+        let workRuns = ref 0
+        let resumeComplete = ref (fun () -> ())
+        let completeSnapshot = ref None
+
+        let orderEntry: JobEntry<string> = {
+            Method = d
+            Read =
+                fun _ ->
+                    Ok {
+                        Arguments = []
+                        Run =
+                            fun _ _ -> async {
+                                workRuns.Value <- workRuns.Value + 1
+                                return Ok(Some "\"AQID\"")
+                            }
+                    }
+        }
+
+        let orderProfiles =
+            match Server.registerProfiles [] [ orderEntry ] [] with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let deferredCompleteHost =
+            ServerHost.defaults (BodyLimit.Bytes 4096) admit
+            |> ServerHost.withScheduleJob scheduled.Add
+            |> ServerHost.withComplete (fun _ _ outcome ->
+                Async.FromContinuations(fun (resume, _, _) ->
+                    completeSnapshot.Value <- Some(scheduled.Count, workRuns.Value, outcome)
+                    resumeComplete.Value <- fun () -> resume ()))
+
+        let settledReply = ref None
+
+        Async.StartWithContinuations(
+            Server.serveProfiles deferredCompleteHost orderJobs orderProfiles clerk (request "Inventory/export" "{}"),
+            (fun ans -> settledReply.Value <- Some ans),
+            (fun ex -> failwith $"unexpected exception: {ex.Message}"),
+            (fun _ -> failwith "unexpected cancellation")
+        )
+
+        equal
+            expect
+            "while Complete is suspended: ScheduleJob=0, workRuns=0, outcome is Queued"
+            (Some(
+                0,
+                0,
+                CallOutcome.Replied(
+                    RecordedReply.Job {
+                        Handle = "job-order-1"
+                        State = JobState.Queued
+                    }
+                )
+            ))
+            completeSnapshot.Value
+
+        equal expect "reply has not left while Complete is awaiting" true settledReply.Value.IsNone
+        resumeComplete.Value()
+
+        match awaitSettled (fun () -> settledReply.Value) with
+        | ServerAnswer.Reply r ->
+            equal expect "job start reply status 202" 202 r.Status
+
+            equal
+                expect
+                "job start reply document is Queued"
+                (Ok {
+                    Handle = "job-order-1"
+                    State = JobState.Queued
+                })
+                (Job.read d (defaultArg r.Body ""))
+        | other -> expect (sprintf "expected 202 Reply after Complete resolved, got %A" other) false
+
+        equal expect "ScheduleJob invoked once after Complete finished" 1 scheduled.Count
+        equal expect "work has not run until scheduled callback executes" 0 workRuns.Value
+        scheduled.[0] ()
+        equal expect "scheduled callback executed job work once" 1 workRuns.Value
+
+        // 2. Throwing Complete, internally cancelled Complete, and request-cancelled Complete under maxActive = 1:
+        //    none calls ScheduleJob or runs work, and each cleans up its unscheduled Queued record so maxActive = 1 is free.
+        let capJobs = JobMemory.storeWithMaxActive<Principal> 1 mint
+        let capScheduled = ResizeArray<unit -> unit>()
+        let capWorkRuns = ref 0
+        let capFaults = ResizeArray<string * string>()
+
+        let capEntry: JobEntry<string> = {
+            Method = d
+            Read =
+                fun _ ->
+                    Ok {
+                        Arguments = []
+                        Run =
+                            fun _ _ -> async {
+                                capWorkRuns.Value <- capWorkRuns.Value + 1
+                                return Ok(Some "\"AQID\"")
+                            }
+                    }
+        }
+
+        let capProfiles =
+            match Server.registerProfiles [] [ capEntry ] [] with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let throwCompleteHost =
+            ServerHost.defaults (BodyLimit.Bytes 4096) admit
+            |> ServerHost.withScheduleJob capScheduled.Add
+            |> ServerHost.withComplete (fun _ _ _ -> async { return failwith "complete-db-down" })
+            |> ServerHost.withOnFault (fun m _ _ ex -> capFaults.Add(m, ex.Message))
+
+        match
+            now (Server.serveProfiles throwCompleteHost capJobs capProfiles clerk (request "Inventory/export" "{}"))
+        with
+        | ServerAnswer.Reply r ->
+            equal expect "throwing Complete status 500" 500 r.Status
+
+            equal
+                expect
+                "throwing Complete envelope is System"
+                (Ok(CallError.Rejected(Category.System, "the host failed")))
+                (envelope r)
+        | ServerAnswer.Streaming _ -> expect "throwing Complete must not stream" false
+
+        equal expect "throwing Complete scheduled nothing" 0 capScheduled.Count
+        equal expect "throwing Complete ran no work" 0 capWorkRuns.Value
+
+        equal
+            expect
+            "throwing Complete reported once to OnFault"
+            [ "Inventory.export", "complete-db-down" ]
+            (List.ofSeq capFaults)
+
+        equal
+            expect
+            "unscheduled record after throwing Complete moved to terminal Failed"
+            (Some(JobState.Failed(CallError.Rejected(Category.System, "the host failed"))))
+            (findJobFor capJobs clerk "job-order-2" |> Option.map _.State)
+
+        let internalCancelCompleteHost =
+            ServerHost.defaults (BodyLimit.Bytes 4096) admit
+            |> ServerHost.withScheduleJob capScheduled.Add
+            |> ServerHost.withComplete (fun _ _ _ ->
+                Async.FromContinuations(fun (_, _, ccont) -> ccont (System.OperationCanceledException())))
+            |> ServerHost.withOnFault (fun m _ _ ex -> capFaults.Add(m, ex.Message))
+
+        match
+            now (
+                Server.serveProfiles
+                    internalCancelCompleteHost
+                    capJobs
+                    capProfiles
+                    clerk
+                    (request "Inventory/export" "{}")
+            )
+        with
+        | ServerAnswer.Reply r ->
+            equal expect "internally cancelled Complete status 500" 500 r.Status
+
+            equal
+                expect
+                "internally cancelled Complete envelope is System"
+                (Ok(CallError.Rejected(Category.System, "the host failed")))
+                (envelope r)
+        | ServerAnswer.Streaming _ -> expect "internally cancelled Complete must not stream" false
+
+        equal expect "internally cancelled Complete scheduled nothing" 0 capScheduled.Count
+        equal expect "internally cancelled Complete ran no work" 0 capWorkRuns.Value
+
+        use reqCts = new System.Threading.CancellationTokenSource()
+        let reqCancelled = ref false
+
+        let requestCancelCompleteHost =
+            ServerHost.defaults (BodyLimit.Bytes 4096) admit
+            |> ServerHost.withScheduleJob capScheduled.Add
+            |> ServerHost.withComplete (fun _ _ _ -> async {
+                reqCts.Cancel()
+                return raise (System.OperationCanceledException())
+            })
+            |> ServerHost.withOnFault (fun m _ _ ex -> capFaults.Add(m, ex.Message))
+
+        Async.StartWithContinuations(
+            Server.serveProfiles requestCancelCompleteHost capJobs capProfiles clerk (request "Inventory/export" "{}"),
+            (fun _ -> expect "request-cancelled Complete must not return reply" false),
+            (fun ex -> expect $"request-cancelled Complete must not error: {ex.Message}" false),
+            (fun _ -> reqCancelled.Value <- true),
+            reqCts.Token
+        )
+
+        equal expect "request-cancelled Complete ended via ccont" true reqCancelled.Value
+        equal expect "request-cancelled Complete scheduled nothing" 0 capScheduled.Count
+        equal expect "request-cancelled Complete added no fault" 1 capFaults.Count
+
+        equal
+            expect
+            "unscheduled record after request-cancelled Complete moved to Failed Cancelled"
+            (Some(JobState.Failed CallError.Cancelled))
+            (findJobFor capJobs clerk "job-order-4" |> Option.map _.State)
+
+        // Because all three failed/cancelled Complete attempts cleaned up their records, maxActive = 1 admits a new job!
+        let healthyHost =
+            ServerHost.defaults (BodyLimit.Bytes 4096) admit
+            |> ServerHost.withScheduleJob ServerHost.scheduleNow
+
+        match now (Server.serveProfiles healthyHost capJobs capProfiles clerk (request "Inventory/export" "{}")) with
+        | ServerAnswer.Reply r -> equal expect "subsequent job start under maxActive=1 succeeds with 202" 202 r.Status
+        | ServerAnswer.Streaming _ -> expect "healthy job start must not stream" false
+
+        equal expect "healthy job work ran once" 1 capWorkRuns.Value
+
+    case
+        "pumpProgress recovers from Conflict by re-reading JobStore.Read, and JobStore errors/Unavailable/InvalidTransition report to OnFault"
+    <| fun expect ->
+        let d = Inventory.Methods.export.Method
+        let faults = ResizeArray<string * Principal * string option * string>()
+        let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+
+        // 1. pumpProgress conflict recovery: external version bump mid-progress triggers Conflict, safeRead refreshes
+        //    currentSnap, retries the conflicted progress, lands subsequent progress updates, and finishes Succeeded.
+        let backing = JobMemory<Principal>(fun () -> "job-conflict-1").Store
+        let mutable injectConflictOnce = true
+        let readCalls = ref 0
+
+        let conflictPort: JobStore<Principal> = {
+            Start = backing.Start
+            Move =
+                fun handle expected next -> async {
+                    match next with
+                    | JobState.Running(Some p) when injectConflictOnce && p = 0.25 ->
+                        injectConflictOnce <- false
+                        // External mover advances snapshot version first so the server's move sees Conflict.
+                        let! _ = backing.Move handle expected (JobState.Running(Some 0.1))
+                        return! backing.Move handle expected next
+                    | _ -> return! backing.Move handle expected next
+                }
+            Read =
+                fun handle -> async {
+                    readCalls.Value <- readCalls.Value + 1
+                    return! backing.Read handle
+                }
+            Wait = backing.Wait
+        }
+
+        let reportRef = ref ignore
+        let finishRef = ref (fun () -> ())
+
+        let conflictEntry: JobEntry<string> = {
+            Method = d
+            Read =
+                fun _ ->
+                    Ok {
+                        Arguments = []
+                        Run =
+                            fun _ report ->
+                                Async.FromContinuations(fun (resume, _, _) ->
+                                    reportRef.Value <- report
+                                    finishRef.Value <- fun () -> resume (Ok(Some "\"AQID\"")))
+                    }
+        }
+
+        let conflictProfiles =
+            match Server.registerProfiles [] [ conflictEntry ] [] with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let conflictHost =
+            ServerHost.defaults (BodyLimit.Bytes 4096) admit
+            |> ServerHost.withScheduleJob ServerHost.scheduleNow
+            |> ServerHost.withOnFault (fun m p t ex -> faults.Add(m, p, t, ex.Message))
+
+        let startReq = request "Inventory/export" "{}" |> withHeader Trace.Header tp
+
+        match now (Server.serveProfiles conflictHost conflictPort conflictProfiles clerk startReq) with
+        | ServerAnswer.Reply r -> equal expect "conflict test job start 202" 202 r.Status
+        | ServerAnswer.Streaming _ -> expect "unexpected stream" false
+
+        reportRef.Value 0.25
+        equal expect "Conflict triggered JobStore.Read refresh" 1 readCalls.Value
+
+        equal
+            expect
+            "conflicted progress 0.25 retried and landed over refreshed snapshot"
+            (Some(JobState.Running(Some 0.25)))
+            (findJobFor backing clerk "job-conflict-1" |> Option.map _.State)
+
+        reportRef.Value 0.75
+
+        equal
+            expect
+            "subsequent progress 0.75 landed cleanly after refresh"
+            (Some(JobState.Running(Some 0.75)))
+            (findJobFor backing clerk "job-conflict-1" |> Option.map _.State)
+
+        finishRef.Value()
+
+        let settledTerminal =
+            awaitSettled (fun () ->
+                match findJobFor backing clerk "job-conflict-1" with
+                | Some({ State = JobState.Succeeded _ } as j) -> Some j.State
+                | _ -> None)
+
+        equal expect "terminal Succeeded landed cleanly" (JobState.Succeeded(Some "\"AQID\"")) settledTerminal
+
+        equal expect "normal Conflict recovery produced zero OnFault reports" 0 faults.Count
+
+        // 2. JobStore Start Error, Read Error, Wait Error, Move Unavailable, and Move InvalidTransition all report to OnFault.
+        let failingStartPort: JobStore<Principal> = {
+            Start = fun _ _ -> async.Return(Error "start-storage-offline")
+            Move = fun _ _ _ -> async.Return(Error(JobMoveRefusal.Unavailable "unused"))
+            Read = fun _ -> async.Return(Error "read-storage-offline")
+            Wait = fun _ _ -> async.Return(Error "wait-storage-offline")
+        }
+
+        match now (Server.serveProfiles conflictHost failingStartPort conflictProfiles clerk startReq) with
+        | ServerAnswer.Reply r ->
+            equal expect "Start Error status 500" 500 r.Status
+
+            expect
+                "Start Error leaks no storage message"
+                (not ((defaultArg r.Body "").Contains "start-storage-offline"))
+        | ServerAnswer.Streaming _ -> expect "unexpected stream" false
+
+        let watchReq = {
+            Method = "POST"
+            Route = Job.WatchRoute
+            Headers = [
+                "Content-Type", "application/json"
+                "Accept", Stream.MediaType
+                Trace.Header, tp
+            ]
+            Body = Hash.utf8Bytes """{"handle":"job-conflict-1"}"""
+        }
+
+        match now (Server.serveProfiles conflictHost failingStartPort conflictProfiles clerk watchReq) with
+        | ServerAnswer.Reply r -> equal expect "Read Error on watch status 500" 500 r.Status
+        | ServerAnswer.Streaming _ -> expect "unexpected stream" false
+
+        let activeRecord: JobRecord<Principal> = {
+            Handle = "job-fault-port"
+            Owner = clerk
+            Method = "Inventory.export"
+            Snapshot = {
+                Version = 0
+                Token = ""
+                State = JobState.Queued
+            }
+        }
+
+        let mutable moveStep = 0
+
+        let moveAndWaitFaultPort: JobStore<Principal> = {
+            Start = fun _ _ -> async.Return(Ok activeRecord)
+            Move =
+                fun _ _ _ -> async {
+                    moveStep <- moveStep + 1
+
+                    return
+                        if moveStep = 1 then
+                            Error(JobMoveRefusal.Unavailable "move-store-unavailable")
+                        else
+                            Error(JobMoveRefusal.InvalidTransition "move-bad-transition")
+                }
+            Read = fun _ -> async.Return(Ok(Some activeRecord))
+            Wait = fun _ _ -> async.Return(Error "wait-broken-pipe")
+        }
+
+        let simpleEntry: JobEntry<string> = {
+            Method = d
+            Read =
+                fun _ ->
+                    Ok {
+                        Arguments = []
+                        Run = fun _ _ -> async.Return(Ok(Some "\"AQID\""))
+                    }
+        }
+
+        let simpleProfiles =
+            match Server.registerProfiles [] [ simpleEntry ] [] with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let _ =
+            now (Server.serveProfiles conflictHost moveAndWaitFaultPort simpleProfiles clerk startReq)
+
+        // Force InvalidTransition branch directly via a second start where step = 2.
+        let _ =
+            now (Server.serveProfiles conflictHost moveAndWaitFaultPort simpleProfiles clerk startReq)
+
+        let faultWatchReq = {
+            watchReq with
+                Body = Hash.utf8Bytes """{"handle":"job-fault-port"}"""
+        }
+
+        match now (Server.serveProfiles conflictHost moveAndWaitFaultPort simpleProfiles clerk faultWatchReq) with
+        | ServerAnswer.Reply r -> expect $"expected watch stream, got {r.Status}" false
+        | ServerAnswer.Streaming s ->
+            let chunks = ResizeArray<byte[]>()
+
+            now (
+                s.Body(fun b -> async {
+                    chunks.Add b
+                    return true
+                })
+            )
+
+            match Stream.read (Job.ofJson d) (Array.concat chunks) with
+            | Ok [ Frame.Item _; Frame.Failed(CallError.Rejected(Category.System, "the host failed")) ] -> ()
+            | other -> expect (sprintf "expected item then system error frame on Wait Error, got %A" other) false
+
+        equal
+            expect
+            "all five JobStore fault classes reported to OnFault with traceparent"
+            [
+                "Inventory.export", Some tp, "start-storage-offline"
+                "$watch", Some tp, "read-storage-offline"
+                "Inventory.export", Some tp, "move-store-unavailable"
+                "Inventory.export", Some tp, "move-bad-transition"
+                "Inventory.export", Some tp, "wait-broken-pipe"
+            ]
+            (faults |> Seq.map (fun (m, _, t, msg) -> m, t, msg) |> List.ofSeq)
+
+    case
+        "corrupt or unrenderable results and forbidden Decode(Reply) errors downgrade per-call to Rejected(System) across single, binary, batch, Complete, jobs, Replay and watch"
+    <| fun expect ->
+        let loneSurrogate = string (char 0xD800)
+        let rawSurrogateJson = "\"" + loneSurrogate + "\""
+        let escapedSurrogateJson = "\"\\uD800\""
+
+        let forbiddenReplyDecode =
+            CallError.Decode(DecodeSubject.Reply, [ DecodeError.make DecodeCode.InvalidJson "reply" "bad" ])
+
+        let corruptCallError = CallError.Declined("bad-" + loneSurrogate)
+
+        let customGetEntry: DispatchEntry<string> = {
+            Method = Inventory.Methods.get.Method
+            Read =
+                fun text ->
+                    match Request.read Inventory.Methods.get.Method text with
+                    | Error refusal -> Error(CallError.Decode(DecodeSubject.Arguments, [ refusal ]))
+                    | Ok [ "sku", VStr "decode-reply-in-read" ] -> Error forbiddenReplyDecode
+                    | Ok([ "sku", VStr sku ] as args) ->
+                        Ok {
+                            Arguments = args
+                            Run =
+                                fun _ -> async {
+                                    return
+                                        match sku with
+                                        | "raw-surrogate" -> Ok(Some rawSurrogateJson)
+                                        | "escaped-surrogate" -> Ok(Some escapedSurrogateJson)
+                                        | "malformed-json" -> Ok(Some "{not-json")
+                                        | "wrong-schema" -> Ok(Some "123")
+                                        | "decode-reply-err" -> Error forbiddenReplyDecode
+                                        | "corrupt-err" -> Error corruptCallError
+                                        | "A-1" -> Ok(Some lineText)
+                                        | _ -> Error(CallError.Rejected(Category.NotFound, "no such stock line"))
+                                }
+                        }
+                    | Ok _ -> Error(CallError.Rejected(Category.Validation, "missing sku"))
+        }
+
+        let customExportEntry: JobEntry<string> = {
+            Method = Inventory.Methods.export.Method
+            Read =
+                fun text ->
+                    if text.Contains "read-reply-decode" then
+                        Error forbiddenReplyDecode
+                    else
+                        Ok {
+                            Arguments = []
+                            Run =
+                                fun mode _ -> async {
+                                    return
+                                        match mode with
+                                        | "job-raw-surrogate" -> Ok(Some rawSurrogateJson)
+                                        | "job-escaped-surrogate" -> Ok(Some escapedSurrogateJson)
+                                        | "job-wrong-schema" -> Ok(Some "123")
+                                        | "job-decode-reply" -> Error forbiddenReplyDecode
+                                        | "job-corrupt-err" -> Error corruptCallError
+                                        | _ -> Ok(Some "\"AQID\"")
+                                }
+                        }
+        }
+
+        let customWatchStreamEntry: StreamEntry<string> = {
+            Method = Inventory.Methods.watch.Method
+            Read =
+                fun _ ->
+                    Ok {
+                        Arguments = []
+                        Run =
+                            fun mode emit -> async {
+                                match mode with
+                                | "stream-raw-surrogate" ->
+                                    let! _ = emit rawSurrogateJson
+                                    return Ok()
+                                | "stream-decode-reply" -> return Error forbiddenReplyDecode
+                                | _ ->
+                                    let! _ = emit lineText
+                                    return Ok()
+                            }
+                    }
+        }
+
+        let otherEntries =
+            Inventory.entries implementation
+            |> List.filter (fun e -> MethodDescriptor.name e.Method <> "Inventory.get")
+
+        let profiles =
+            match
+                Server.registerProfiles (customGetEntry :: otherEntries) [ customExportEntry ] [
+                    customWatchStreamEntry
+                ]
+            with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let recordedOutcomes = ResizeArray<string * CallOutcome>()
+        let mutable nextMode = "ok"
+        let mutable nextAdmitOverride: AdmissionResult<string> option = None
+
+        let sanitisingHost =
+            ServerHost.defaults BodyLimit.Unbounded (fun p a -> async {
+                match nextAdmitOverride with
+                | Some decision ->
+                    nextAdmitOverride <- None
+                    return decision
+                | None ->
+                    match! admit p a with
+                    | AdmissionResult.Run _ -> return AdmissionResult.Run nextMode
+                    | AdmissionResult.Refuse e -> return AdmissionResult.Refuse e
+                    | AdmissionResult.Replay r -> return AdmissionResult.Replay r
+            })
+            |> ServerHost.withScheduleJob ServerHost.scheduleNow
+            |> ServerHost.withComplete (fun _ a outcome -> async {
+                recordedOutcomes.Add(MethodDescriptor.name a.Method, outcome)
+            })
+
+        let assertSystemRejection (label: string) (reply: ServerReply) =
+            equal expect $"{label}: status 500" 500 reply.Status
+
+            match envelope reply with
+            | Ok(CallError.Rejected(Category.System, _)) -> ()
+            | other -> expect (sprintf "%s: expected Rejected(System), got %A" label other) false
+
+            expect
+                $"{label}: never emits subject reply"
+                (not ((defaultArg reply.Body "").Contains "\"subject\":\"reply\""))
+
+        // 1. Single calls (JSON & CBOR) downgrade every corrupt/forbidden variant BEFORE Complete runs.
+        for badSku in
+            [
+                "decode-reply-in-read"
+                "raw-surrogate"
+                "escaped-surrogate"
+                "malformed-json"
+                "wrong-schema"
+                "decode-reply-err"
+                "corrupt-err"
+            ] do
+            recordedOutcomes.Clear()
+
+            let r =
+                now (Server.serve sanitisingHost profiles clerk (request "Inventory/get" $"""{{"sku":"{badSku}"}}"""))
+
+            assertSystemRejection $"single JSON {badSku}" r
+
+            if badSku <> "decode-reply-in-read" then
+                match List.ofSeq recordedOutcomes with
+                | [ "Inventory.get", CallOutcome.Replied(RecordedReply.Error(CallError.Rejected(Category.System, _))) ] ->
+                    ()
+                | other -> expect (sprintf "Complete for %s received corrupt outcome: %A" badSku other) false
+
+            let cborBody =
+                match Request.writeBinary Inventory.Methods.get.Method [ "sku", VStr badSku ] with
+                | Ok b -> b
+                | Error reason -> failwith reason
+
+            let binR =
+                now (
+                    Server.serveBinary sanitisingHost profiles clerk {
+                        Method = "POST"
+                        Route = "Inventory/get"
+                        Headers = [ "Content-Type", Encoding.mediaType Encoding.Binary; Negotiation.Header, "2" ]
+                        Body = cborBody
+                    }
+                )
+
+            equal expect $"single CBOR {badSku} status 500" 500 binR.Status
+
+        // 2. $batch with all corrupt/forbidden variants mixed alongside healthy A-1 and count calls answers 200 and isolates each bad slot.
+        let batchCalls = [
+            {
+                Method = "Inventory.get"
+                Schema = 2
+                Arguments = JObj [ "sku", JStr "A-1" ]
+                Key = None
+            }
+            {
+                Method = "Inventory.get"
+                Schema = 2
+                Arguments = JObj [ "sku", JStr "raw-surrogate" ]
+                Key = None
+            }
+            {
+                Method = "Inventory.get"
+                Schema = 2
+                Arguments = JObj [ "sku", JStr "escaped-surrogate" ]
+                Key = None
+            }
+            {
+                Method = "Inventory.get"
+                Schema = 2
+                Arguments = JObj [ "sku", JStr "malformed-json" ]
+                Key = None
+            }
+            {
+                Method = "Inventory.get"
+                Schema = 2
+                Arguments = JObj [ "sku", JStr "wrong-schema" ]
+                Key = None
+            }
+            {
+                Method = "Inventory.get"
+                Schema = 2
+                Arguments = JObj [ "sku", JStr "decode-reply-err" ]
+                Key = None
+            }
+            {
+                Method = "Inventory.get"
+                Schema = 2
+                Arguments = JObj [ "sku", JStr "decode-reply-in-read" ]
+                Key = None
+            }
+            {
+                Method = "Inventory.count"
+                Schema = 2
+                Arguments = JObj []
+                Key = None
+            }
+        ]
+
+        let batchBody =
+            match Batch.write batchCalls with
+            | Ok t -> Hash.utf8Bytes t
+            | Error e -> failwith e
+
+        let jobs =
+            let mutable n = 0
+
+            JobMemory.store<Principal> (fun () ->
+                n <- n + 1
+                $"job-san-{n}")
+
+        match
+            now (
+                Server.serveProfiles sanitisingHost jobs profiles clerk {
+                    Method = "POST"
+                    Route = Batch.Route
+                    Headers = [ "Content-Type", "application/json" ]
+                    Body = batchBody
+                }
+            )
+        with
+        | ServerAnswer.Streaming _ -> expect "batch must not stream" false
+        | ServerAnswer.Reply r ->
+            equal expect "batch with corrupt single replies still answers HTTP 200" 200 r.Status
+
+            let methods =
+                List.replicate 7 Inventory.Methods.get.Method
+                @ [ Inventory.Methods.count.Method ]
+
+            match r.Body |> Option.map (Batch.outcomes methods) with
+            | Some(Ok [ Ok(Some firstOk); Error e1; Error e2; Error e3; Error e4; Error e5; Error e6; Ok(Some lastOk) ]) ->
+                equal expect "healthy batch member 0" lineText firstOk
+                equal expect "healthy batch member 7" "7" lastOk
+
+                for idx, err in [ 1, e1; 2, e2; 3, e3; 4, e4; 5, e5; 6, e6 ] do
+                    match err with
+                    | CallError.Rejected(Category.System, _) -> ()
+                    | other -> expect (sprintf "batch slot %d expected Rejected(System), got %A" idx other) false
+            | other -> expect (sprintf "unexpected batch outcomes: %A" other) false
+
+        // 3. AdmissionResult.Refuse(Decode(Reply)) and Replay(Result corrupt) sanitise to Rejected(System).
+        nextAdmitOverride <- Some(AdmissionResult.Refuse forbiddenReplyDecode)
+
+        assertSystemRejection
+            "Refuse(Decode(Reply))"
+            (now (Server.serve sanitisingHost profiles clerk (request "Inventory/count" "{}")))
+
+        for badReplay in [ rawSurrogateJson; escapedSurrogateJson; "{bad"; "\"not-an-int\"" ] do
+            nextAdmitOverride <- Some(AdmissionResult.Replay(RecordedReply.Result(Some badReplay)))
+
+            assertSystemRejection
+                $"Replay(Result {badReplay})"
+                (now (Server.serve sanitisingHost profiles clerk (request "Inventory/count" "{}")))
+
+        // 4. Job terminal outcomes and Replay(RecordedReply.Job) sanitise through settled / settledError.
+        let watchJobFrames (handle: string) =
+            match
+                now (
+                    Server.serveProfiles sanitisingHost jobs profiles clerk {
+                        Method = "POST"
+                        Route = Job.WatchRoute
+                        Headers = [ "Content-Type", "application/json"; "Accept", Stream.MediaType ]
+                        Body = Hash.utf8Bytes $"""{{"handle":"{handle}"}}"""
+                    }
+                )
+            with
+            | ServerAnswer.Streaming s ->
+                let buf = ResizeArray<byte[]>()
+
+                now (
+                    s.Body(fun b -> async {
+                        buf.Add b
+                        return true
+                    })
+                )
+
+                Stream.read (Job.ofJson Inventory.Methods.export.Method) (Array.concat buf)
+            | ServerAnswer.Reply r -> failwith $"expected watch stream, got {r.Status}"
+
+        for badJobMode in
+            [
+                "job-raw-surrogate"
+                "job-escaped-surrogate"
+                "job-wrong-schema"
+                "job-decode-reply"
+                "job-corrupt-err"
+            ] do
+            nextMode <- badJobMode
+
+            match now (Server.serveProfiles sanitisingHost jobs profiles clerk (request "Inventory/export" "{}")) with
+            | ServerAnswer.Reply r ->
+                equal expect $"{badJobMode} started 202" 202 r.Status
+
+                let startedJob =
+                    match Job.read Inventory.Methods.export.Method (defaultArg r.Body "") with
+                    | Ok j -> j
+                    | Error e -> failwithf "%A" e
+
+                match watchJobFrames startedJob.Handle with
+                | Ok [ Frame.Item {
+                                      State = JobState.Failed(CallError.Rejected(Category.System, _))
+                                  }
+                       Frame.End ] -> ()
+                | other -> expect (sprintf "%s watch expected sanitised Failed(System), got %A" badJobMode other) false
+            | ServerAnswer.Streaming _ -> expect "unexpected stream" false
+
+        nextMode <- "ok"
+
+        // Replay(RecordedReply.Job) with Decode(Reply) or unrenderable error sanitises to Failed(System) 202;
+        // invalid handle, invalid progress, or corrupt Succeeded result downgrades to 500 Rejected(System).
+        for badFailedErr in [ forbiddenReplyDecode; corruptCallError ] do
+            nextAdmitOverride <-
+                Some(
+                    AdmissionResult.Replay(
+                        RecordedReply.Job {
+                            Handle = "replay-job-err"
+                            State = JobState.Failed badFailedErr
+                        }
+                    )
+                )
+
+            match now (Server.serveProfiles sanitisingHost jobs profiles clerk (request "Inventory/export" "{}")) with
+            | ServerAnswer.Reply r ->
+                equal expect "Replay(Job Failed) status 202" 202 r.Status
+
+                match Job.read Inventory.Methods.export.Method (defaultArg r.Body "") with
+                | Ok {
+                         Handle = "replay-job-err"
+                         State = JobState.Failed(CallError.Rejected(Category.System, _))
+                     } -> ()
+                | other -> expect (sprintf "expected sanitised Failed(System) job doc, got %A" other) false
+            | ServerAnswer.Streaming _ -> expect "unexpected stream" false
+
+        for corruptJob in
+            [
+                {
+                    Handle = "invalid handle!"
+                    State = JobState.Queued
+                }
+                {
+                    Handle = "replay-job-bad-prog"
+                    State = JobState.Running(Some 1.5)
+                }
+                {
+                    Handle = "replay-job-bad-res"
+                    State = JobState.Succeeded(Some rawSurrogateJson)
+                }
+                {
+                    Handle = "replay-job-wrong-type"
+                    State = JobState.Succeeded(Some "123")
+                }
+            ] do
+            nextAdmitOverride <- Some(AdmissionResult.Replay(RecordedReply.Job corruptJob))
+
+            match now (Server.serveProfiles sanitisingHost jobs profiles clerk (request "Inventory/export" "{}")) with
+            | ServerAnswer.Reply r -> assertSystemRejection $"Replay(Job {corruptJob.Handle})" r
+            | ServerAnswer.Streaming _ -> expect "unexpected stream" false
+
+    case
+        "ServerHost.SameOwner matches per-request reference-typed and NoEquality principals without structural equality, and contains SameOwner exceptions"
+    <| fun expect ->
+        // 1. NoEquality principal type over defaultsWithSameOwner.
+        let sameNoEq (owner: NoEqualityPrincipal) (caller: NoEqualityPrincipal) : bool =
+            owner.Authenticated
+            && caller.Authenticated
+            && owner.SubjectId = caller.SubjectId
+
+        let admitNoEq (p: NoEqualityPrincipal) (a: Admission) : Async<AdmissionResult<string>> = async {
+            let missing =
+                a.Method.Method.Authority
+                |> List.filter (fun auth -> not (List.contains auth p.Holds))
+
+            return
+                if List.isEmpty missing then
+                    AdmissionResult.Run p.SubjectId
+                else
+                    AdmissionResult.Refuse(CallError.Rejected(Category.Auth, "missing authority"))
+        }
+
+        let noEqJobs = JobMemory.store<NoEqualityPrincipal> (fun () -> "job-noeq-1")
+
+        let noEqHost =
+            ServerHost.defaultsWithSameOwner (BodyLimit.Bytes 4096) sameNoEq admitNoEq
+            |> ServerHost.withScheduleJob ServerHost.scheduleNow
+
+        let profiles =
+            match
+                Server.registerProfiles
+                    (Inventory.entries implementation)
+                    (Inventory.jobs implementation)
+                    (Inventory.streams implementation)
+            with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let aliceReq1 = NoEqualityPrincipal(true, "user-alice", 1, clerk.Holds)
+        let aliceReq2 = NoEqualityPrincipal(true, "user-alice", 2, clerk.Holds)
+        let bobReq = NoEqualityPrincipal(true, "user-bob", 3, clerk.Holds)
+        let anon1 = NoEqualityPrincipal(false, "", 4, clerk.Holds)
+        let anon2 = NoEqualityPrincipal(false, "", 5, clerk.Holds)
+
+        expect "aliceReq1 and aliceReq2 are distinct instances" (not (obj.ReferenceEquals(aliceReq1, aliceReq2)))
+
+        match now (Server.serveAll noEqHost noEqJobs profiles aliceReq1 (request "Inventory/export" "{}")) with
+        | BinaryServerAnswer.Reply r -> equal expect "NoEquality job start 202" 202 r.Status
+        | BinaryServerAnswer.Streaming _ -> expect "unexpected stream" false
+
+        let watchReq handle = {
+            Method = "POST"
+            Route = Job.WatchRoute
+            Headers = [ "Content-Type", "application/json"; "Accept", Stream.MediaType ]
+            Body = Hash.utf8Bytes $"""{{"handle":"{handle}"}}"""
+        }
+
+        match now (Server.serveAll noEqHost noEqJobs profiles aliceReq2 (watchReq "job-noeq-1")) with
+        | BinaryServerAnswer.Streaming s ->
+            let buf = ResizeArray<byte[]>()
+
+            now (
+                s.Body(fun b -> async {
+                    buf.Add b
+                    return true
+                })
+            )
+
+            match Stream.read (Job.ofJson Inventory.Methods.export.Method) (Array.concat buf) with
+            | Ok [ Frame.Item {
+                                  State = JobState.Succeeded(Some "\"AQID\"")
+                              }
+                   Frame.End ] -> ()
+            | other -> expect (sprintf "expected aliceReq2 watch Succeeded, got %A" other) false
+        | BinaryServerAnswer.Reply r -> expect $"expected aliceReq2 watch Streaming, got {r.Status}" false
+
+        match now (Server.serveAll noEqHost noEqJobs profiles bobReq (watchReq "job-noeq-1")) with
+        | BinaryServerAnswer.Reply r -> equal expect "bobReq watch rejected 404" 404 r.Status
+        | BinaryServerAnswer.Streaming _ -> expect "bobReq must not stream" false
+
+        // Anonymous job cannot be watched even by another anonymous request when SameOwner requires Authenticated.
+        let anonJobs = JobMemory.store<ReferencePrincipal> (fun () -> "job-anon-1")
+        let faults = ResizeArray<string * string>()
+        let mutable throwInSameOwner = false
+
+        let refHost =
+            ServerHost.defaults (BodyLimit.Bytes 4096) (fun (p: ReferencePrincipal) a -> async {
+                let missing =
+                    a.Method.Method.Authority
+                    |> List.filter (fun auth -> not (List.contains auth p.Holds))
+
+                return
+                    if List.isEmpty missing then
+                        AdmissionResult.Run p.SubjectId
+                    else
+                        AdmissionResult.Refuse(CallError.Rejected(Category.Auth, "missing"))
+            })
+            |> ServerHost.withScheduleJob ServerHost.scheduleNow
+            |> ServerHost.withSameOwner (fun owner caller ->
+                if throwInSameOwner then
+                    failwith "same-owner-boom"
+
+                owner.Authenticated
+                && caller.Authenticated
+                && owner.SubjectId = caller.SubjectId)
+            |> ServerHost.withOnFault (fun m _ _ ex -> faults.Add(m, ex.Message))
+
+        let refAnon1 = ReferencePrincipal(false, "", clerk.Holds)
+        let refAnon2 = ReferencePrincipal(false, "", clerk.Holds)
+        expect "ReferencePrincipal instances differ by = (reference equality)" (refAnon1 <> refAnon2)
+
+        let _ =
+            now (Server.serveProfiles refHost anonJobs profiles refAnon1 (request "Inventory/export" "{}"))
+
+        match now (Server.serveProfiles refHost anonJobs profiles refAnon2 (watchReq "job-anon-1")) with
+        | ServerAnswer.Reply r -> equal expect "anonymous cross-request watch rejected 404" 404 r.Status
+        | ServerAnswer.Streaming _ -> expect "anonymous watch must not stream" false
+
+        throwInSameOwner <- true
+
+        match now (Server.serveProfiles refHost anonJobs profiles refAnon2 (watchReq "job-anon-1")) with
+        | ServerAnswer.Reply r ->
+            equal expect "throwing SameOwner contained as 500" 500 r.Status
+            expect "throwing SameOwner leaks no text" (not ((defaultArg r.Body "").Contains "same-owner-boom"))
+        | ServerAnswer.Streaming _ -> expect "throwing SameOwner must not stream" false
+
+        equal expect "throwing SameOwner reported once to OnFault" [ "$watch", "same-owner-boom" ] (List.ofSeq faults)
+
+        // Also verify ServerHost.ownerBy projection helper over ReferencePrincipal.
+        let byKey =
+            ServerHost.ownerBy (fun (p: ReferencePrincipal) -> p.Authenticated, p.SubjectId)
+
+        let refAlice1 = ReferencePrincipal(true, "alice", clerk.Holds)
+        let refAlice2 = ReferencePrincipal(true, "alice", clerk.Holds)
+        equal expect "ownerBy matches distinct instances for same key" true (byKey refAlice1 refAlice2)
+
+    case
+        "server abandonment emits Frame.Failed CallError.Cancelled on streams and watches without faulting or cancelling watched jobs"
+    <| fun expect ->
+        let faults = ResizeArray<string * string>()
+        let streamTokenObserved = ref false
+        let resumeStream = ref (fun () -> ())
+
+        let impl: Inventory.Server<string> = {
+            implementation with
+                watch =
+                    fun _ _ deliver -> async {
+                        let! ok = deliver line
+                        expect "first stream item delivered" ok
+                        let! ct = Async.CancellationToken
+
+                        return!
+                            Async.FromContinuations(fun (resume, _, ccont) ->
+                                let _ =
+                                    ct.Register(
+                                        System.Action(fun () ->
+                                            streamTokenObserved.Value <- true
+                                            ccont (System.OperationCanceledException()))
+                                    )
+
+                                resumeStream.Value <- fun () -> resume (Ok()))
+                    }
+        }
+
+        let profiles =
+            match Server.registerProfiles (Inventory.entries impl) (Inventory.jobs impl) (Inventory.streams impl) with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let jobs = JobMemory.store<Principal> (fun () -> "job-abandon-1")
+
+        let streamReq: ServerRequest = {
+            Method = "POST"
+            Route = "Inventory/watch"
+            Headers = [
+                "Content-Type", "application/json"
+                "Accept", Stream.MediaType
+                Negotiation.Header, "2"
+            ]
+            Body = Hash.utf8Bytes """{"filter":{"$type":"All"}}"""
+        }
+
+        // 1. Per-stream StreamingReply.write / BodyWithServerAbandon cancels in-flight stream producer and writes Cancelled frame.
+        let baseHost =
+            ServerHost.defaults (BodyLimit.Bytes 4096) admit
+            |> ServerHost.withOnFault (fun m _ _ ex -> faults.Add(m, ex.Message))
+
+        match now (Server.serveAll baseHost jobs profiles clerk streamReq) with
+        | BinaryServerAnswer.Reply r -> expect $"expected stream, got {r.Status}" false
+        | BinaryServerAnswer.Streaming s ->
+            use serverStop = new System.Threading.CancellationTokenSource()
+            let chunks = ResizeArray<byte[]>()
+            let finished = ref false
+
+            Async.StartWithContinuations(
+                StreamingReply.write
+                    serverStop.Token
+                    (fun bytes -> async {
+                        chunks.Add bytes
+                        return true
+                    })
+                    s,
+                (fun () -> finished.Value <- true),
+                (fun ex -> expect $"unexpected error: {ex.Message}" false),
+                (fun _ -> expect "server abandonment must complete cleanly, not ccont caller" false)
+            )
+
+            equal expect "one item frame written before server abandonment" 1 chunks.Count
+            equal expect "stream still open before serverStop.Cancel()" false finished.Value
+            serverStop.Cancel()
+
+            equal
+                expect
+                "stream body completed cleanly on server abandonment"
+                true
+                (awaitSettled (fun () -> if finished.Value then Some true else None))
+
+            equal expect "stream producer observed cancellation" true streamTokenObserved.Value
+
+            match Stream.read (Reply.ofJson Inventory.Methods.watch.Method) (Array.concat chunks) with
+            | Ok [ Frame.Item _; Frame.Failed CallError.Cancelled ] -> ()
+            | other -> expect (sprintf "expected [Item; Failed Cancelled], got %A" other) false
+
+        // 2. Host-wide ServerHost.withServerAbandon works through plain StreamingReply.Body too.
+        use hostShutdown = new System.Threading.CancellationTokenSource()
+        let shutdownHost = baseHost |> ServerHost.withServerAbandon hostShutdown.Token
+
+        // Watch an active parked job: server abandonment emits Failed Cancelled, unsubscribes waiter, and leaves job running!
+        let jobFinish = ref (fun () -> ())
+
+        let parkedJobEntry: JobEntry<string> = {
+            Method = Inventory.Methods.export.Method
+            Read =
+                fun _ ->
+                    Ok {
+                        Arguments = []
+                        Run =
+                            fun _ report ->
+                                Async.FromContinuations(fun (resume, _, _) ->
+                                    report 0.4
+                                    jobFinish.Value <- fun () -> resume (Ok(Some "\"AQID\"")))
+                    }
+        }
+
+        let jobProfiles =
+            match Server.registerProfiles [] [ parkedJobEntry ] [] with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let syncShutdownHost =
+            shutdownHost |> ServerHost.withScheduleJob ServerHost.scheduleNow
+
+        let _ =
+            now (Server.serveProfiles syncShutdownHost jobs jobProfiles clerk (request "Inventory/export" "{}"))
+
+        let watchReq: ServerRequest = {
+            Method = "POST"
+            Route = Job.WatchRoute
+            Headers = [ "Content-Type", "application/json"; "Accept", Stream.MediaType ]
+            Body = Hash.utf8Bytes """{"handle":"job-abandon-1"}"""
+        }
+
+        match now (Server.serveProfiles syncShutdownHost jobs jobProfiles clerk watchReq) with
+        | ServerAnswer.Reply r -> expect $"expected watch stream, got {r.Status}" false
+        | ServerAnswer.Streaming watchStream ->
+            let watchChunks = ResizeArray<byte[]>()
+            let watchDone = ref false
+
+            Async.StartWithContinuations(
+                watchStream.Body(fun b -> async {
+                    watchChunks.Add b
+                    return true
+                }),
+                (fun () -> watchDone.Value <- true),
+                (fun ex -> expect $"watch error: {ex.Message}" false),
+                (fun _ -> expect "watch server abandonment must not ccont caller" false)
+            )
+
+            equal expect "initial Running(0.4) frame written" 1 watchChunks.Count
+            equal expect "watch waiting before hostShutdown" false watchDone.Value
+            hostShutdown.Cancel()
+
+            equal
+                expect
+                "watch closed cleanly on hostShutdown"
+                true
+                (awaitSettled (fun () -> if watchDone.Value then Some true else None))
+
+            match Stream.read (Job.ofJson Inventory.Methods.export.Method) (Array.concat watchChunks) with
+            | Ok [ Frame.Item {
+                                  Handle = "job-abandon-1"
+                                  State = JobState.Running(Some 0.4)
+                              }
+                   Frame.Failed CallError.Cancelled ] -> ()
+            | other -> expect (sprintf "expected Running(0.4) then Failed Cancelled, got %A" other) false
+
+        // Background job was NOT cancelled by abandoning the watch: finishing it transitions to Succeeded, readable on a fresh host!
+        jobFinish.Value()
+
+        awaitSettled (fun () ->
+            match findJobFor jobs clerk "job-abandon-1" with
+            | Some { State = JobState.Succeeded _ } -> Some()
+            | _ -> None)
+
+        let freshHost = baseHost |> ServerHost.withScheduleJob ServerHost.scheduleNow
+
+        match now (Server.serveProfiles freshHost jobs jobProfiles clerk watchReq) with
+        | ServerAnswer.Streaming secondWatch ->
+            let buf = ResizeArray<byte[]>()
+
+            now (
+                secondWatch.Body(fun b -> async {
+                    buf.Add b
+                    return true
+                })
+            )
+
+            match Stream.read (Job.ofJson Inventory.Methods.export.Method) (Array.concat buf) with
+            | Ok [ Frame.Item {
+                                  Handle = "job-abandon-1"
+                                  State = JobState.Succeeded(Some "\"AQID\"")
+                              }
+                   Frame.End ] -> ()
+            | other -> expect (sprintf "expected job still Succeeded on re-watch, got %A" other) false
+        | ServerAnswer.Reply r -> expect $"expected second watch stream, got {r.Status}" false
+
+        equal expect "server abandonment produced zero OnFault calls" 0 faults.Count
+
+    case
+        "Server.serveAll dispatches JSON, CBOR, batch, job, watch and stream profiles, and JobMemory isolates throwing callbacks, scales waiters in O(1), and enforces maxActive"
+    <| fun expect ->
+        let profiles =
+            match
+                Server.registerProfiles
+                    (Inventory.entries implementation)
+                    (Inventory.jobs implementation)
+                    (Inventory.streams implementation)
+            with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let mutable seqNo = 0
+
+        let jobs =
+            JobMemory.store<Principal> (fun () ->
+                seqNo <- seqNo + 1
+                $"job-all-{seqNo}")
+
+        let allHost = host |> ServerHost.withScheduleJob ServerHost.scheduleNow
+
+        // 1. Server.serveAll across all five profiles + check-order on CBOR to JSON-only and unknown routes.
+        match now (Server.serveAll allHost jobs profiles clerk (request "Inventory/count" "{}")) with
+        | BinaryServerAnswer.Reply r ->
+            equal expect "serveAll JSON call status 200" 200 r.Status
+            equal expect "serveAll JSON call body" (Some "7") (r.Body |> Option.bind Utf8.decode)
+        | BinaryServerAnswer.Streaming _ -> expect "unexpected stream" false
+
+        let cborGetArgs =
+            match Request.writeBinary Inventory.Methods.get.Method [ "sku", VStr "A-1" ] with
+            | Ok b -> b
+            | Error e -> failwith e
+
+        match
+            now (
+                Server.serveAll allHost jobs profiles clerk {
+                    Method = "POST"
+                    Route = "Inventory/get"
+                    Headers = [ "Content-Type", Encoding.mediaType Encoding.Binary; Negotiation.Header, "2" ]
+                    Body = cborGetArgs
+                }
+            )
+        with
+        | BinaryServerAnswer.Reply r ->
+            equal expect "serveAll CBOR call status 200" 200 r.Status
+
+            equal
+                expect
+                "serveAll CBOR Content-Type"
+                [ Encoding.mediaType Encoding.Binary ]
+                (r.Headers |> List.filter (fun (k, _) -> k = "Content-Type") |> List.map snd)
+
+            equal
+                expect
+                "serveAll CBOR body decodes to StockLine"
+                (Ok line)
+                (MethodBinding.readBinaryResult Inventory.Methods.get r.Body)
+        | BinaryServerAnswer.Streaming _ -> expect "unexpected stream" false
+
+        // Unknown route with CBOR Content-Type still fails Check 1 (404 unknownMethod), while JSON-only profile routes fail Check 3 (415).
+        match
+            now (
+                Server.serveAll allHost jobs profiles clerk {
+                    Method = "POST"
+                    Route = "Inventory/noSuchMethod"
+                    Headers = [ "Content-Type", Encoding.mediaType Encoding.Binary; Negotiation.Header, "2" ]
+                    Body = [||]
+                }
+            )
+        with
+        | BinaryServerAnswer.Reply r -> equal expect "serveAll unknown route with CBOR is 404" 404 r.Status
+        | BinaryServerAnswer.Streaming _ -> expect "unexpected stream" false
+
+        for jsonOnlyRoute in [ Batch.Route; Job.WatchRoute; "Inventory/export"; "Inventory/watch" ] do
+            match
+                now (
+                    Server.serveAll allHost jobs profiles clerk {
+                        Method = "POST"
+                        Route = jsonOnlyRoute
+                        Headers = [ "Content-Type", Encoding.mediaType Encoding.Binary; Negotiation.Header, "2" ]
+                        Body = [||]
+                    }
+                )
+            with
+            | BinaryServerAnswer.Reply r -> equal expect $"serveAll CBOR on {jsonOnlyRoute} is 415" 415 r.Status
+            | BinaryServerAnswer.Streaming _ -> expect $"CBOR on {jsonOnlyRoute} must not stream" false
+
+        // 2. JobMemory callback isolation in releaseAll and HeldJob notifications:
+        //    even if waiter 1's continuation and econt throw synchronously, waiter 2 on the same job AND waiters on
+        //    subsequent evicted jobs all wake cleanly without crashing Start/Move/Forget.
+        let mutable clockSec = 0
+        let mutable isoSeq = 0
+
+        let isoMem =
+            JobMemory<Principal>(
+                (fun () ->
+                    isoSeq <- isoSeq + 1
+                    $"job-iso-{isoSeq}"),
+                (fun () -> System.TimeSpan.FromSeconds(float clockSec)),
+                System.TimeSpan.FromSeconds 10.0,
+                1,
+                None
+            )
+
+        let isoPort = isoMem.Store
+
+        let r1 =
+            match now (isoPort.Start clerk "Inventory.export") with
+            | Ok r -> r
+            | Error e -> failwith e
+
+        let r2 =
+            match now (isoPort.Start clerk "Inventory.export") with
+            | Ok r -> r
+            | Error e -> failwith e
+
+        let wokenSameJob = ref false
+        let waiter1Faulted = ref false
+
+        let waiterEcont (ex: exn) =
+            waiter1Faulted.Value <- true
+#if FABLE_COMPILER
+            raise ex
+#else
+            ignore ex
+#endif
+
+        // Waiter 1 on r1 throws when woken!
+        Async.StartWithContinuations(
+            async {
+                let! _ = isoPort.Wait r1.Handle r1.Snapshot
+                return failwith "waiter-1-cont-boom"
+            },
+            ignore,
+            waiterEcont,
+            ignore
+        )
+
+        Async.StartWithContinuations(
+            isoPort.Wait r1.Handle r1.Snapshot,
+            (fun res ->
+                wokenSameJob.Value <-
+                    match res with
+                    | Ok(Some _) -> true
+                    | _ -> false),
+            ignore,
+            ignore
+        )
+
+        match now (isoPort.Move r1.Handle r1.Snapshot (JobState.Succeeded(Some "\"AQID\""))) with
+        | Ok _ -> ()
+        | Error e -> expect (sprintf "r1 move failed: %A" e) false
+
+        equal
+            expect
+            "second waiter on r1 still woke after waiter 1 threw"
+            true
+            (awaitSettled (fun () ->
+                if wokenSameJob.Value && waiter1Faulted.Value then
+                    Some true
+                else
+                    None))
+
+        // Now move r1 and r2 to terminal and attach throwing + healthy waiters to test releaseAll eviction across multiple jobs.
+        let r3 =
+            match now (isoPort.Start clerk "Inventory.export") with
+            | Ok r -> r
+            | Error e -> failwith e
+
+        let s2Done =
+            match now (isoPort.Move r2.Handle r2.Snapshot (JobState.Succeeded(Some "\"AQID\""))) with
+            | Ok s -> s
+            | Error e -> failwithf "%A" e
+
+        let s3Done =
+            match now (isoPort.Move r3.Handle r3.Snapshot (JobState.Succeeded(Some "\"AQID\""))) with
+            | Ok s -> s
+            | Error e -> failwithf "%A" e
+
+        // Re-create two fresh jobs in a maxFinished=2 store so both evict together via holdDuration in releaseAll.
+        let mutable evSeq = 0
+        let mutable evSec = 0
+
+        let evPort =
+            JobMemory.storeWithLimits<Principal>
+                (fun () ->
+                    evSeq <- evSeq + 1
+                    $"job-ev-{evSeq}")
+                (fun () -> System.TimeSpan.FromSeconds(float evSec))
+                (System.TimeSpan.FromSeconds 5.0)
+                10
+                None
+
+        let e1 =
+            match now (evPort.Start clerk "Inventory.export") with
+            | Ok r -> r
+            | Error e -> failwith e
+
+        let e2 =
+            match now (evPort.Start clerk "Inventory.export") with
+            | Ok r -> r
+            | Error e -> failwith e
+
+        let e1Term =
+            match now (evPort.Move e1.Handle e1.Snapshot (JobState.Succeeded(Some "\"AQID\""))) with
+            | Ok s -> s
+            | Error e -> failwithf "%A" e
+
+        let e2Term =
+            match now (evPort.Move e2.Handle e2.Snapshot (JobState.Succeeded(Some "\"AQID\""))) with
+            | Ok s -> s
+            | Error e -> failwithf "%A" e
+
+        ignore (s2Done, s3Done)
+        let ev1Faulted = ref false
+        let ev2WokeNone = ref false
+
+        let ev1Econt (ex: exn) =
+            ev1Faulted.Value <- true
+#if FABLE_COMPILER
+            raise ex
+#else
+            ignore ex
+#endif
+
+        Async.StartWithContinuations(
+            async {
+                let! _ = evPort.Wait e1.Handle e1Term
+                return failwith "evicted-1-boom"
+            },
+            ignore,
+            ev1Econt,
+            ignore
+        )
+
+        Async.StartWithContinuations(
+            evPort.Wait e2.Handle e2Term,
+            (fun res -> ev2WokeNone.Value <- (res = Ok None)),
+            ignore,
+            ignore
+        )
+
+        evSec <- 20
+
+        match now (evPort.Start clerk "Inventory.export") with
+        | Ok e3 -> equal expect "Start succeeded cleanly despite throwing evicted waiter" "job-ev-3" e3.Handle
+        | Error err -> expect $"Start failed during releaseAll: {err}" false
+
+        equal
+            expect
+            "second evicted job's waiter still woke with Ok None"
+            true
+            (awaitSettled (fun () ->
+                if ev2WokeNone.Value && ev1Faulted.Value then
+                    Some true
+                else
+                    None))
+
+        // 3. O(1) dictionary waiter unsubscription over 2,000 cancelled waiters + 1 live waiter.
+        let dictJobs = JobMemory.store<Principal> (fun () -> "job-dict-waiters")
+
+        let dictStarted =
+            match now (dictJobs.Start clerk "Inventory.export") with
+            | Ok r -> r
+            | Error e -> failwith e
+
+        let cancelledCount = ref 0
+
+        for _ in 1..2000 do
+            use cts = new System.Threading.CancellationTokenSource()
+
+            Async.StartWithContinuations(
+                dictJobs.Wait dictStarted.Handle dictStarted.Snapshot,
+                (fun _ -> expect "cancelled waiter must not resume" false),
+                ignore,
+                (fun _ -> lock dictJobs (fun () -> cancelledCount.Value <- cancelledCount.Value + 1)),
+                cts.Token
+            )
+
+            cts.Cancel()
+
+        equal
+            expect
+            "all 2000 waiters cancelled cleanly"
+            2000
+            (awaitSettled (fun () ->
+                let c = lock dictJobs (fun () -> cancelledCount.Value)
+                if c = 2000 then Some c else None))
+
+        let survivingWoke = ref None
+
+        Async.StartWithContinuations(
+            dictJobs.Wait dictStarted.Handle dictStarted.Snapshot,
+            (fun res -> survivingWoke.Value <- Some res),
+            ignore,
+            ignore
+        )
+
+        match now (dictJobs.Move dictStarted.Handle dictStarted.Snapshot (JobState.Succeeded(Some "\"AQID\""))) with
+        | Ok moved ->
+            equal
+                expect
+                "surviving waiter received Succeeded snapshot"
+                (Ok(Some moved))
+                (awaitSettled (fun () -> survivingWoke.Value))
+        | Error e -> expect (sprintf "move failed: %A" e) false
+
+        // 4. Optional maxActive ceiling: enforces cap without calling mint, frees slots on terminal Move and Forget, clamps negative to 0.
+        let mutable activeMints = 0
+
+        let boundedMem =
+            JobMemory<Principal>(
+                (fun () ->
+                    activeMints <- activeMints + 1
+                    $"job-cap-{activeMints}"),
+                (fun () -> System.TimeSpan.Zero),
+                System.TimeSpan.FromMinutes 15.0,
+                100,
+                Some 2
+            )
+
+        let boundedPort = boundedMem.Store
+
+        let a1 =
+            match now (boundedPort.Start clerk "Inventory.export") with
+            | Ok r -> r
+            | Error e -> failwith e
+
+        let a2 =
+            match now (boundedPort.Start clerk "Inventory.export") with
+            | Ok r -> r
+            | Error e -> failwith e
+
+        match now (boundedPort.Start clerk "Inventory.export") with
+        | Error _ -> equal expect "rejected 3rd active job did not invoke mint" 2 activeMints
+        | Ok r -> expect $"expected 3rd active job to be refused at maxActive=2, got {r.Handle}" false
+
+        // Moving a1 to terminal Succeeded frees an active slot even while a1 remains held as a finished job.
+        match now (boundedPort.Move a1.Handle a1.Snapshot (JobState.Succeeded(Some "\"AQID\""))) with
+        | Ok _ -> ()
+        | Error e -> expect (sprintf "a1 finish failed: %A" e) false
+
+        let a3 =
+            match now (boundedPort.Start clerk "Inventory.export") with
+            | Ok r -> r
+            | Error e -> failwith $"expected slot freed after a1 finished: {e}"
+
+        equal expect "a3 minted handle 3" "job-cap-3" a3.Handle
+
+        // Forgetting active job a2 also frees an active slot immediately.
+        boundedMem.Forget a2.Handle
+
+        match now (boundedPort.Start clerk "Inventory.export") with
+        | Ok a4 -> equal expect "a4 started after Forget freed a2's active slot" "job-cap-4" a4.Handle
+        | Error e -> expect $"expected slot freed after Forget: {e}" false
+
+        let zeroActivePort =
+            JobMemory.storeWithLimits<Principal>
+                (fun () -> "never")
+                (fun () -> System.TimeSpan.Zero)
+                System.TimeSpan.Zero
+                10
+                (Some -5)
+
+        match now (zeroActivePort.Start clerk "Inventory.export") with
+        | Error _ -> ()
+        | Ok r -> expect $"negative maxActive must clamp to 0 and refuse Start, got {r.Handle}" false
 ]
 
 #if FABLE_COMPILER
@@ -6963,6 +8487,112 @@ let private threadedCases: Case list = [
                             false
 
         equal expect "every concurrent two-mover race settled with one winner and one Conflict" 0 failures
+
+    case
+        "background jobs launched by ServerHost.defaults run off the request thread and do not capture request AsyncLocal values"
+    <| fun expect ->
+        let requestScope = System.Threading.AsyncLocal<string option>()
+        let d = Inventory.Methods.export.Method
+        use allowPrefixFinish = new System.Threading.ManualResetEventSlim(false)
+        use jobCompleted = new System.Threading.ManualResetEventSlim(false)
+        let observedPrefixThread = ref 0
+        let observedPrefixLocal = ref (Some "uninitialized")
+        let observedAsyncLocal = ref (Some "uninitialized")
+
+        let entry: JobEntry<string> = {
+            Method = d
+            Read =
+                fun _ ->
+                    Ok {
+                        Arguments = []
+                        Run =
+                            fun _ _ ->
+                                // Synchronous prefix BEFORE returning Async workflow or hitting first let!:
+                                observedPrefixThread.Value <- System.Environment.CurrentManagedThreadId
+                                observedPrefixLocal.Value <- requestScope.Value
+                                allowPrefixFinish.Wait(3000) |> ignore
+
+                                async {
+                                    do! Async.Sleep 10
+                                    observedAsyncLocal.Value <- requestScope.Value
+                                    jobCompleted.Set()
+                                    return Ok(Some "\"AQID\"")
+                                }
+                    }
+        }
+
+        let profiles =
+            match Server.registerProfiles [] [ entry ] [] with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let mutable seqNo = 0
+
+        let jobs =
+            JobMemory.store<Principal> (fun () ->
+                let n = System.Threading.Interlocked.Increment(&seqNo)
+                $"job-asynclocal-{n}")
+
+        let defaultHost = ServerHost.defaults (BodyLimit.Bytes 4096) admit
+        let callingThread = System.Environment.CurrentManagedThreadId
+        requestScope.Value <- Some "request-tenant-42"
+
+        // Even though the job's synchronous prefix blocks on allowPrefixFinish, serveAll returns 202 immediately on callingThread!
+        let reply =
+            Async.RunSynchronously(Server.serveAll defaultHost jobs profiles clerk (request "Inventory/export" "{}"))
+
+        match reply with
+        | BinaryServerAnswer.Reply r ->
+            equal expect "serveAll returned 202 before synchronous prefix unblocked" 202 r.Status
+        | BinaryServerAnswer.Streaming _ -> expect "unexpected stream" false
+
+        equal expect "calling thread kept its own AsyncLocal" (Some "request-tenant-42") requestScope.Value
+        allowPrefixFinish.Set()
+        expect "background job completed within 3s" (jobCompleted.Wait 3000)
+
+        expect
+            "background job ran on a different thread from the request thread"
+            (observedPrefixThread.Value <> 0 && observedPrefixThread.Value <> callingThread)
+
+        equal expect "background job synchronous prefix saw clean AsyncLocal (None)" None observedPrefixLocal.Value
+        equal expect "background job async continuation saw clean AsyncLocal (None)" None observedAsyncLocal.Value
+
+        // Custom Task.Run scheduler is ALSO isolated from request AsyncLocal flow via ExecutionContext.SuppressFlow.
+        use customDone = new System.Threading.ManualResetEventSlim(false)
+        let customObserved = ref (Some "uninitialized")
+
+        let customTaskEntry: JobEntry<string> = {
+            Method = d
+            Read =
+                fun _ ->
+                    Ok {
+                        Arguments = []
+                        Run =
+                            fun _ _ -> async {
+                                customObserved.Value <- requestScope.Value
+                                customDone.Set()
+                                return Ok(Some "\"AQID\"")
+                            }
+                    }
+        }
+
+        let customProfiles =
+            match Server.registerProfiles [] [ customTaskEntry ] [] with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let taskRunHost =
+            defaultHost
+            |> ServerHost.withScheduleJob (fun start -> System.Threading.Tasks.Task.Run(fun () -> start ()) |> ignore)
+
+        let _ =
+            Async.RunSynchronously(
+                Server.serveAll taskRunHost jobs customProfiles clerk (request "Inventory/export" "{}")
+            )
+
+        expect "Task.Run custom scheduler completed within 3s" (customDone.Wait 3000)
+        equal expect "Task.Run custom scheduler saw clean AsyncLocal (None)" None customObserved.Value
+        requestScope.Value <- None
 ]
 #endif
 

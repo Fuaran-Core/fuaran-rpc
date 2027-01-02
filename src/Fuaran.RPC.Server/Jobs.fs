@@ -85,7 +85,7 @@ type private JobWaitStep =
 [<Sealed>]
 type internal HeldJob<'Principal>(owner: 'Principal, methodName: string, handle: string) =
     let sync = obj ()
-    let waiting = ResizeArray<int * (unit -> unit)>()
+    let waiting = Dictionary<int, unit -> unit>()
     let mutable nextWaiter = 0
     let mutable version = 0
     let mutable state: JobState<string option> = JobState.Queued
@@ -97,21 +97,37 @@ type internal HeldJob<'Principal>(owner: 'Principal, methodName: string, handle:
         State = state
     }
 
-    let removeWaiter (id: int) : unit =
-        let mutable i = 0
-
-        while i < waiting.Count do
-            if fst waiting.[i] = id then
-                waiting.RemoveAt i
-            else
-                i <- i + 1
+    let removeWaiter (id: int) : unit = waiting.Remove id |> ignore
 
     let drainWaiters () : (unit -> unit)[] =
-        let woken = Array.init waiting.Count (fun i -> snd waiting.[i])
-        waiting.Clear()
-        woken
+        if waiting.Count = 0 then
+            [||]
+        else
+            let woken = Array.zeroCreate waiting.Count
+            let mutable idx = 0
+
+            for KeyValue(_, wake) in waiting do
+                woken.[idx] <- wake
+                idx <- idx + 1
+
+            waiting.Clear()
+            woken
+
+    let rec notifyFrom (index: int) (woken: (unit -> unit)[]) : unit =
+        if index < woken.Length then
+            try
+                try
+                    woken.[index] ()
+                with _ ->
+                    ()
+            finally
+                notifyFrom (index + 1) woken
 
     member _.Handle = handle
+
+    member val CountedActive: bool = true with get, set
+
+    member _.IsTerminal: bool = lock sync (fun () -> forgotten || Job.isTerminal state)
 
     member _.Record() : JobRecord<'Principal> option =
         lock sync (fun () ->
@@ -147,9 +163,7 @@ type internal HeldJob<'Principal>(owner: 'Principal, methodName: string, handle:
                     state <- normalizedNext
                     Ok(snapshotLocked ()), drainWaiters ())
 
-        for wake in woken do
-            wake ()
-
+        notifyFrom 0 woken
         outcome
 
     /// Mark the job forgotten and wake whoever waits outside the lock.
@@ -162,8 +176,7 @@ type internal HeldJob<'Principal>(owner: 'Principal, methodName: string, handle:
                     forgotten <- true
                     drainWaiters ())
 
-        for wake in woken do
-            wake ()
+        notifyFrom 0 woken
 
     /// The job's snapshot once it has moved past `seen`, or `None` once the store has forgotten the job with no newer
     /// state; at once when either already holds.
@@ -216,7 +229,7 @@ type internal HeldJob<'Principal>(owner: 'Principal, methodName: string, handle:
 
                                         resume next
 
-                                waiting.Add(id, wake)
+                                waiting.[id] <- wake
                                 JobWaitStep.Parked id)
 
                     match step with
@@ -279,11 +292,13 @@ module private JobMemoryDefaults =
 /// another process does not see them. `mint` is the host's source of handles: each must be a handle (specification
 /// section 13.2) that cannot be guessed from the others, which one holding 128 bits drawn at random meets. Finished
 /// jobs are held on `clock` for up to `holdDuration` and at most `maxFinished` finished jobs at once; past either
-/// bound the oldest finished jobs are let go, while queued and running jobs are never let go. `Forget` lets any job
-/// go immediately. Safe to call from any number of threads: `mint` and `clock` run under the store's lock, and woken
-/// watch continuations run outside every lock.
+/// bound the oldest finished jobs are let go, while queued and running jobs are never let go. When `maxActive` is
+/// `Some limit`, `Start` refuses to start a new job while `limit` non-terminal (`Queued` or `Running`) jobs are
+/// already held. `Forget` lets any job go immediately. Safe to call from any number of threads: `mint` and `clock`
+/// run under the store's lock, and woken watch continuations run outside every lock with per-callback fault isolation.
 [<Sealed>]
-type JobMemory<'Principal>(mint: unit -> string, clock: unit -> TimeSpan, holdDuration: TimeSpan, maxFinished: int) =
+type JobMemory<'Principal>
+    (mint: unit -> string, clock: unit -> TimeSpan, holdDuration: TimeSpan, maxFinished: int, maxActive: int option) =
     let holdDuration =
         if holdDuration < TimeSpan.Zero then
             TimeSpan.Zero
@@ -291,12 +306,22 @@ type JobMemory<'Principal>(mint: unit -> string, clock: unit -> TimeSpan, holdDu
             holdDuration
 
     let maxFinished = if maxFinished < 0 then 0 else maxFinished
+
+    let maxActive =
+        maxActive |> Option.map (fun limit -> if limit < 0 then 0 else limit)
+
     let sync = obj ()
     let jobs = Dictionary<string, HeldJob<'Principal>>()
     let finishedByHandle = Dictionary<string, FinishedNode<'Principal>>()
     let mutable finishedHead: FinishedNode<'Principal> option = None
     let mutable finishedTail: FinishedNode<'Principal> option = None
     let mutable finishedCount = 0
+    let mutable activeCount = 0
+
+    let markInactiveLocked (held: HeldJob<'Principal>) : unit =
+        if held.CountedActive then
+            held.CountedActive <- false
+            activeCount <- activeCount - 1
 
     let unlinkFinished (node: FinishedNode<'Principal>) : unit =
         match node.Prev with
@@ -313,6 +338,7 @@ type JobMemory<'Principal>(mint: unit -> string, clock: unit -> TimeSpan, holdDu
         finishedCount <- finishedCount - 1
 
     let enqueueFinished (handle: string) (held: HeldJob<'Principal>) (finishedAt: TimeSpan) : unit =
+        markInactiveLocked held
         let node = FinishedNode<'Principal>(handle, held, finishedAt)
         node.Prev <- finishedTail
 
@@ -324,6 +350,15 @@ type JobMemory<'Principal>(mint: unit -> string, clock: unit -> TimeSpan, holdDu
         finishedByHandle.[handle] <- node
         finishedCount <- finishedCount + 1
 
+    let reconcileTerminalLocked (now: TimeSpan) : unit =
+        for KeyValue(handle, held) in jobs do
+            if
+                held.CountedActive
+                && held.IsTerminal
+                && not (finishedByHandle.ContainsKey handle)
+            then
+                enqueueFinished handle held now
+
     let evictLocked (now: TimeSpan) : HeldJob<'Principal> list =
         let mutable evicted = []
         let mutable keepGoing = true
@@ -332,15 +367,24 @@ type JobMemory<'Principal>(mint: unit -> string, clock: unit -> TimeSpan, holdDu
             match finishedHead with
             | Some oldest when now - oldest.FinishedAt >= holdDuration || finishedCount > maxFinished ->
                 unlinkFinished oldest
+                markInactiveLocked oldest.Held
                 jobs.Remove oldest.Handle |> ignore
                 evicted <- oldest.Held :: evicted
             | _ -> keepGoing <- false
 
         evicted
 
-    let releaseAll (evicted: HeldJob<'Principal> list) : unit =
-        for held in evicted do
-            held.Forget()
+    let rec releaseAll (evicted: HeldJob<'Principal> list) : unit =
+        match evicted with
+        | [] -> ()
+        | held :: rest ->
+            try
+                try
+                    held.Forget()
+                with _ ->
+                    ()
+            finally
+                releaseAll rest
 
     let validateNext (next: JobState<string option>) : Result<JobState<string option>, JobMoveRefusal> =
         match next with
@@ -360,29 +404,47 @@ type JobMemory<'Principal>(mint: unit -> string, clock: unit -> TimeSpan, holdDu
         else
             let evicted, created =
                 lock sync (fun () ->
-                    let evicted = evictLocked (clock ())
-                    let handle = mint ()
+                    let now = clock ()
+                    let evicted1 = evictLocked now
 
-                    if not (Job.isHandle handle) then
-                        evicted, Error $"the host minted '{handle}', which is not a handle"
-                    elif jobs.ContainsKey handle then
-                        evicted, Error "the host minted a handle it already holds"
-                    else
-                        let held = HeldJob<'Principal>(owner, methodName, handle)
-                        jobs.[handle] <- held
+                    let overLimit =
+                        match maxActive with
+                        | None -> None
+                        | Some limit ->
+                            if activeCount >= limit then
+                                reconcileTerminalLocked now
 
-                        let initial: JobRecord<'Principal> = {
-                            Handle = handle
-                            Owner = owner
-                            Method = methodName
-                            Snapshot = {
-                                Version = 0
-                                Token = ""
-                                State = JobState.Queued
+                            if activeCount >= limit then Some limit else None
+
+                    let evicted2 = evictLocked now
+                    let evicted = evicted2 @ evicted1
+
+                    match overLimit with
+                    | Some limit -> evicted, Error $"the store already holds the maximum of {limit} active job(s)"
+                    | None ->
+                        let handle = mint ()
+
+                        if not (Job.isHandle handle) then
+                            evicted, Error $"the host minted '{handle}', which is not a handle"
+                        elif jobs.ContainsKey handle then
+                            evicted, Error "the host minted a handle it already holds"
+                        else
+                            let held = HeldJob<'Principal>(owner, methodName, handle)
+                            jobs.[handle] <- held
+                            activeCount <- activeCount + 1
+
+                            let initial: JobRecord<'Principal> = {
+                                Handle = handle
+                                Owner = owner
+                                Method = methodName
+                                Snapshot = {
+                                    Version = 0
+                                    Token = ""
+                                    State = JobState.Queued
+                                }
                             }
-                        }
 
-                        evicted, Ok initial)
+                            evicted, Ok initial)
 
             releaseAll evicted
             return created
@@ -480,8 +542,13 @@ type JobMemory<'Principal>(mint: unit -> string, clock: unit -> TimeSpan, holdDu
         Wait = wait
     }
 
+    /// An in-memory job store with explicit finished-job retention bounds and no active-job ceiling.
+    new(mint: unit -> string, clock: unit -> TimeSpan, holdDuration: TimeSpan, maxFinished: int) =
+        JobMemory<'Principal>(mint, clock, holdDuration, maxFinished, None)
+
     /// An in-memory job store using an elapsed clock from construction, holding finished jobs for up to
-    /// `JobMemory.DefaultFinishedHold` (15 minutes) and at most `JobMemory.DefaultMaxFinished` (1024) finished jobs.
+    /// `JobMemory.DefaultFinishedHold` (15 minutes) and at most `JobMemory.DefaultMaxFinished` (1024) finished jobs,
+    /// with no active-job ceiling.
     new(mint: unit -> string) =
         let started = DateTime.UtcNow
 
@@ -489,14 +556,15 @@ type JobMemory<'Principal>(mint: unit -> string, clock: unit -> TimeSpan, holdDu
             mint,
             (fun () -> DateTime.UtcNow - started),
             JobMemoryDefaults.defaultFinishedHold,
-            JobMemoryDefaults.defaultMaxFinished
+            JobMemoryDefaults.defaultMaxFinished,
+            None
         )
 
     /// The `JobStore` port backed by this in-memory store.
     member _.Store: JobStore<'Principal> = port
 
-    /// Let a job go immediately: its handle is removed at once, its slot in the finished-job bound is freed, and any
-    /// active `Wait` on it wakes with `Ok None`.
+    /// Let a job go immediately: its handle is removed at once, its slot in the active- or finished-job bound is freed,
+    /// and any active `Wait` on it wakes with `Ok None`.
     member _.Forget(handle: string) : unit =
         let removed =
             lock sync (fun () ->
@@ -506,6 +574,7 @@ type JobMemory<'Principal>(mint: unit -> string, clock: unit -> TimeSpan, holdDu
 
                 match jobs.TryGetValue handle with
                 | true, held ->
+                    markInactiveLocked held
                     jobs.Remove handle |> ignore
                     Some held
                 | _ -> None)
@@ -528,14 +597,40 @@ module JobMemory =
     let DefaultMaxFinished: int = JobMemoryDefaults.defaultMaxFinished
 
     /// Build an in-memory `JobStore` port using `mint`, an elapsed clock from construction,
-    /// `DefaultFinishedHold` (15 minutes), and `DefaultMaxFinished` (`1024`).
+    /// `DefaultFinishedHold` (15 minutes), and `DefaultMaxFinished` (`1024`), with no active-job ceiling.
     let store<'Principal> (mint: unit -> string) : JobStore<'Principal> = JobMemory<'Principal>(mint).Store
 
-    /// Build an in-memory `JobStore` port using `mint`, `clock`, `holdDuration`, and `maxFinished`.
+    /// Build an in-memory `JobStore` port using `mint`, an elapsed clock from construction, `DefaultFinishedHold`
+    /// (15 minutes), `DefaultMaxFinished` (`1024`), and an active-job ceiling of `maxActive` non-terminal jobs.
+    let storeWithMaxActive<'Principal> (maxActive: int) (mint: unit -> string) : JobStore<'Principal> =
+        let started = DateTime.UtcNow
+
+        JobMemory<'Principal>(
+            mint,
+            (fun () -> DateTime.UtcNow - started),
+            JobMemoryDefaults.defaultFinishedHold,
+            JobMemoryDefaults.defaultMaxFinished,
+            Some maxActive
+        )
+            .Store
+
+    /// Build an in-memory `JobStore` port using `mint`, `clock`, `holdDuration`, and `maxFinished`, with no active-job
+    /// ceiling.
     let storeWith<'Principal>
         (mint: unit -> string)
         (clock: unit -> TimeSpan)
         (holdDuration: TimeSpan)
         (maxFinished: int)
         : JobStore<'Principal> =
-        JobMemory<'Principal>(mint, clock, holdDuration, maxFinished).Store
+        JobMemory<'Principal>(mint, clock, holdDuration, maxFinished, None).Store
+
+    /// Build an in-memory `JobStore` port using `mint`, `clock`, `holdDuration`, `maxFinished`, and optional
+    /// `maxActive` ceiling on concurrent non-terminal jobs.
+    let storeWithLimits<'Principal>
+        (mint: unit -> string)
+        (clock: unit -> TimeSpan)
+        (holdDuration: TimeSpan)
+        (maxFinished: int)
+        (maxActive: int option)
+        : JobStore<'Principal> =
+        JobMemory<'Principal>(mint, clock, holdDuration, maxFinished, maxActive).Store

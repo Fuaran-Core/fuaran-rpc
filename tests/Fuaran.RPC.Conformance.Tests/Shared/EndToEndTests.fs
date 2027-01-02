@@ -26,6 +26,13 @@ open Sample.Stock
 [<Literal>]
 let private Base = "https://stock.test/rpc"
 
+[<Sealed; NoEquality; NoComparison>]
+type private RequestSession(authenticated: bool, userId: string, requestNo: int, holds: string list) =
+    member _.Authenticated = authenticated
+    member _.UserId = userId
+    member _.RequestNo = requestNo
+    member _.Holds = holds
+
 /// A transport that serves each request in process, as `principal`: what a host's HTTP adapter would do, with no
 /// network between.
 let private inProcess (principal: Principal) : IHttpTransport =
@@ -1557,6 +1564,7 @@ let cases (host: Host) : Case list = [
                                         CallError.Rejected(Category.User, "key reused with different call")
                                     )
             })
+            |> ServerHost.withScheduleJob ServerHost.scheduleNow
             |> ServerHost.withComplete (fun principal admission outcome -> async {
                 match admission.Kind, outcome with
                 | AdmissionKind.Call call, CallOutcome.Replied reply ->
@@ -1802,6 +1810,7 @@ let cases (host: Host) : Case list = [
 
                 return! admit principal admission
             })
+            |> ServerHost.withScheduleJob ServerHost.scheduleNow
             |> ServerHost.withComplete (fun _ admission _ -> async {
                 lock sync (fun () -> completed.Add(MethodDescriptor.name admission.Method, admission.Traceparent))
             })
@@ -1998,4 +2007,326 @@ let cases (host: Host) : Case list = [
         equal expect "every completion received tpCall" true (cmpList |> List.forall (fun (_, tp) -> tp = Some tpCall))
 
         equal expect "fault sink received tpCall" [ "Inventory.count", Some tpCall, "e2e-trace-boom" ] fltList
+
+    case
+        "end-to-end Client over unified Server.serveAll handles JSON, CBOR, batch, NoEquality per-request SameOwner watches, and server-abandoned streams"
+    <| fun expect ->
+        let mutable reqCounter = 0
+        let mutable mintCounter = 0
+        let resumeStream = ref (fun () -> ())
+        let finishParkedJob = ref (fun () -> ())
+        let mutable parkNextJob = false
+        let mutable parkNextStream = false
+        let faults = ResizeArray<string * string>()
+
+        let impl: Inventory.Server<string> = {
+            implementation with
+                export =
+                    fun _ () report ->
+                        if parkNextJob then
+                            parkNextJob <- false
+
+                            Async.FromContinuations(fun (resume, _, _) ->
+                                report 0.5
+                                finishParkedJob.Value <- fun () -> resume (Ok [| 1uy; 2uy; 3uy |]))
+                        else
+                            async {
+                                report 0.5
+                                return Ok [| 1uy; 2uy; 3uy |]
+                            }
+                watch =
+                    fun _ _ deliver ->
+                        if parkNextStream then
+                            parkNextStream <- false
+
+                            async {
+                                let! _ = deliver line
+                                let! ct = Async.CancellationToken
+
+                                return!
+                                    Async.FromContinuations(fun (resume, _, ccont) ->
+                                        let _ =
+                                            ct.Register(
+                                                System.Action(fun () -> ccont (System.OperationCanceledException()))
+                                            )
+
+                                        resumeStream.Value <- fun () -> resume (Ok()))
+                            }
+                        else
+                            async {
+                                let! _ = deliver line
+                                return Ok()
+                            }
+        }
+
+        let allTable =
+            match Server.registerProfiles (Inventory.entries impl) (Inventory.jobs impl) (Inventory.streams impl) with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let jobs =
+            JobMemory.store<RequestSession> (fun () ->
+                mintCounter <- mintCounter + 1
+                $"e2e-all-job-{mintCounter}")
+
+        let sameSession (owner: RequestSession) (caller: RequestSession) : bool =
+            owner.Authenticated && caller.Authenticated && owner.UserId = caller.UserId
+
+        let admitSession (p: RequestSession) (a: Admission) : Async<AdmissionResult<string>> = async {
+            let missing =
+                a.Method.Method.Authority
+                |> List.filter (fun auth -> not (List.contains auth p.Holds))
+
+            return
+                if List.isEmpty missing then
+                    AdmissionResult.Run p.UserId
+                else
+                    AdmissionResult.Refuse(CallError.Rejected(Category.Auth, "missing authority"))
+        }
+
+        let allHost =
+            ServerHost.defaultsWithSameOwner (BodyLimit.Bytes 8192) sameSession admitSession
+            |> ServerHost.withScheduleJob ServerHost.scheduleNow
+            |> ServerHost.withOnFault (fun m _ _ ex -> faults.Add(m, ex.Message))
+
+        let mutable activeServerAbandon = System.Threading.CancellationToken.None
+
+        let makeClientFor (authenticated: bool) (userId: string) (holds: string list) : Client =
+            let mintPrincipal () =
+                reqCounter <- reqCounter + 1
+                RequestSession(authenticated, userId, reqCounter, holds)
+
+            let routeOf (url: string) = url.Substring(Base.Length + 1)
+
+            let transport: IHttpTransport =
+                { new IHttpTransport with
+                    member _.Send req = async {
+                        let! ans =
+                            Server.serveAll allHost jobs allTable (mintPrincipal ()) {
+                                Method = req.Method
+                                Route = routeOf req.Url
+                                Headers = req.Headers
+                                Body = Hash.utf8Bytes (defaultArg req.Body "")
+                            }
+
+                        return
+                            match ans with
+                            | BinaryServerAnswer.Reply r -> {
+                                StatusCode = r.Status
+                                Headers = r.Headers
+                                Body = r.Body |> Option.bind Utf8.decode |> Option.defaultValue ""
+                              }
+                            | BinaryServerAnswer.Streaming _ -> failwith "unexpected stream on Send"
+                    }
+
+                    member _.SendBytes req = async {
+                        let! ans =
+                            Server.serveAll allHost jobs allTable (mintPrincipal ()) {
+                                Method = req.Method
+                                Route = routeOf req.Url
+                                Headers = req.Headers
+                                Body = defaultArg req.Body [||]
+                            }
+
+                        return
+                            match ans with
+                            | BinaryServerAnswer.Reply r -> {
+                                HttpByteResponse.StatusCode = r.Status
+                                Headers = r.Headers
+                                Body = defaultArg r.Body [||]
+                              }
+                            | BinaryServerAnswer.Streaming _ -> failwith "unexpected stream on SendBytes"
+                    }
+
+                    member _.Stream(_, _) = async { return failwith "unused Stream" }
+
+                    member _.StreamBytes req = async {
+                        let! ans =
+                            Server.serveAll allHost jobs allTable (mintPrincipal ()) {
+                                Method = req.Method
+                                Route = routeOf req.Url
+                                Headers = req.Headers
+                                Body = defaultArg req.Body [||]
+                            }
+
+                        return
+                            match ans with
+                            | BinaryServerAnswer.Reply r ->
+                                let abandoned = ref false
+
+                                Subjects.streamResponse
+                                    r.Status
+                                    (r.Headers |> Headers.tryFind "Content-Type" |> Option.defaultValue "")
+                                    64
+                                    (defaultArg r.Body [||])
+                                    abandoned
+                            | BinaryServerAnswer.Streaming s ->
+                                let chunks = ResizeArray<byte[]>()
+                                let streamToken = activeServerAbandon
+
+                                now (
+                                    StreamingReply.write
+                                        streamToken
+                                        (fun b -> async {
+                                            chunks.Add b
+                                            return true
+                                        })
+                                        s
+                                )
+
+                                let abandoned = ref false
+
+                                Subjects.streamResponse
+                                    s.Status
+                                    (s.Headers |> Headers.tryFind "Content-Type" |> Option.defaultValue "")
+                                    32
+                                    (Array.concat chunks)
+                                    abandoned
+                    }
+                }
+
+            Client.create Base transport
+
+        let clerkClient = makeClientFor true "clerk" clerk.Holds
+        let bobClient = makeClientFor true "bob" clerk.Holds
+
+        // 1. JSON, CBOR, and $batch over the single Server.serveAll dispatcher.
+        equal expect "JSON get" (Ok line) (now (Client.send clerkClient (Inventory.Calls.get { Sku = "A-1" })))
+
+        equal expect "CBOR get" (Ok line) (now (Client.sendBinary clerkClient (Inventory.Calls.get { Sku = "A-1" })))
+
+        equal
+            expect
+            "CBOR 204 put"
+            (Ok())
+            (now (Client.sendBinary clerkClient (Inventory.Calls.put { Line = line; Note = None })))
+
+        let countCall = Inventory.Calls.count ()
+
+        let countBody =
+            match countCall.Body with
+            | Ok b -> b
+            | Error e -> failwithf "%A" e
+
+        match
+            now (
+                Client.sendBatch clerkClient [
+                    {
+                        Method = countCall.Method
+                        Body = countBody
+                        Key = None
+                    }
+                ]
+            )
+        with
+        | [ Ok(Some "7") ] -> ()
+        | other -> expect (sprintf "unexpected batch reply: %A" other) false
+
+        // 2. Job started on one RequestSession instance and watched on a distinct RequestSession instance for "clerk",
+        //    while "bob" receives NotFound.
+        let exportCall = Inventory.Calls.export ()
+
+        match now (Client.startJob clerkClient None exportCall) with
+        | Error e -> expect (sprintf "startJob failed: %A" e) false
+        | Ok started ->
+            let clerkStates = ResizeArray<Job<byte[]>>()
+
+            equal
+                expect
+                "same-user fresh RequestSession watch succeeds"
+                (Ok())
+                (now (
+                    Client.watch
+                        clerkClient
+                        exportCall.Method
+                        exportCall.Read
+                        started.Handle
+                        (StreamStop())
+                        clerkStates.Add
+                ))
+
+            equal
+                expect
+                "terminal job result"
+                (Some(JobState.Succeeded [| 1uy; 2uy; 3uy |]))
+                (clerkStates |> Seq.tryLast |> Option.map _.State)
+
+            match
+                now (Client.watch bobClient exportCall.Method exportCall.Read started.Handle (StreamStop()) ignore)
+            with
+            | Error(CallError.Rejected(Category.NotFound, _)) -> ()
+            | other -> expect (sprintf "expected NotFound for bobClient watch, got %A" other) false
+
+        // 3. Server abandonment on stream and watch delivers Error CallError.Cancelled to Client while watched job keeps running.
+        use preCancelledStop = new System.Threading.CancellationTokenSource()
+        preCancelledStop.Cancel()
+        activeServerAbandon <- preCancelledStop.Token
+        parkNextStream <- true
+
+        let streamItems = ResizeArray<Types.StockLine>()
+
+        equal
+            expect
+            "server-abandoned stream ends as Error CallError.Cancelled"
+            (Error CallError.Cancelled)
+            (now (
+                Client.stream
+                    clerkClient
+                    (Inventory.Calls.watch { Filter = Types.Filter.All })
+                    (StreamStop())
+                    streamItems.Add
+            ))
+
+        parkNextJob <- true
+
+        match now (Client.startJob clerkClient None exportCall) with
+        | Error e -> expect (sprintf "parked startJob failed: %A" e) false
+        | Ok parkedJob ->
+            let abandonedWatchStates = ResizeArray<Job<byte[]>>()
+
+            equal
+                expect
+                "server-abandoned watch ends as Error CallError.Cancelled"
+                (Error CallError.Cancelled)
+                (now (
+                    Client.watch
+                        clerkClient
+                        exportCall.Method
+                        exportCall.Read
+                        parkedJob.Handle
+                        (StreamStop())
+                        abandonedWatchStates.Add
+                ))
+
+            activeServerAbandon <- System.Threading.CancellationToken.None
+            finishParkedJob.Value()
+
+            awaitSettled (fun () ->
+                match now (jobs.Read parkedJob.Handle) with
+                | Ok(Some r) when Job.isTerminal r.Snapshot.State -> Some()
+                | _ -> None)
+
+            let completedStates = ResizeArray<Job<byte[]>>()
+
+            equal
+                expect
+                "job survived abandoned watch and finished Succeeded"
+                (Ok())
+                (now (
+                    Client.watch
+                        clerkClient
+                        exportCall.Method
+                        exportCall.Read
+                        parkedJob.Handle
+                        (StreamStop())
+                        completedStates.Add
+                ))
+
+            equal
+                expect
+                "re-watched terminal state is Succeeded"
+                (Some(JobState.Succeeded [| 1uy; 2uy; 3uy |]))
+                (completedStates |> Seq.tryLast |> Option.map _.State)
+
+        equal expect "zero faults across serveAll end-to-end run" 0 faults.Count
 ]

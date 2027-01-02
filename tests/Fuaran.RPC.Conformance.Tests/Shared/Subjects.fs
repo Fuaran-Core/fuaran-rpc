@@ -178,6 +178,8 @@ let private admitAll: ServerHost<unit, unit> = {
     MaxBodyBytes = BodyLimit.Unbounded
     BatchConcurrency = ServerHost.DefaultBatchConcurrency
     ScheduleJob = ServerHost.scheduleNow
+    SameOwner = ServerHost.structuralOwner
+    ServerAbandon = System.Threading.CancellationToken.None
     Admit = fun () _ -> async { return AdmissionResult.Run() }
     Complete = ServerHost.noComplete
     OnFault = ServerHost.noFault
@@ -204,6 +206,8 @@ let private readBy
         MaxBodyBytes = BodyLimit.Unbounded
         BatchConcurrency = ServerHost.DefaultBatchConcurrency
         ScheduleJob = ServerHost.scheduleNow
+        SameOwner = ServerHost.structuralOwner
+        ServerAbandon = System.Threading.CancellationToken.None
         Admit =
             fun () admission ->
                 admitted.Value <- Some admission
@@ -684,6 +688,8 @@ let profileServer (document: ContractDocument) : ProfileSubject =
             MaxBodyBytes = BodyLimit.Unbounded
             BatchConcurrency = 1
             ScheduleJob = ServerHost.scheduleNow
+            SameOwner = ServerHost.structuralOwner
+            ServerAbandon = System.Threading.CancellationToken.None
             Admit =
                 fun () admission ->
                     admissions.Add admission
@@ -790,6 +796,8 @@ let profileServer (document: ContractDocument) : ProfileSubject =
                         MaxBodyBytes = BodyLimit.Unbounded
                         BatchConcurrency = 1
                         ScheduleJob = ServerHost.scheduleNow
+                        SameOwner = ServerHost.structuralOwner
+                        ServerAbandon = System.Threading.CancellationToken.None
                         Admit = fun () _ -> async { return AdmissionResult.Run() }
                         Complete = ServerHost.noComplete
                         OnFault = ServerHost.noFault

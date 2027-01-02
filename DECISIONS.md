@@ -1840,3 +1840,84 @@ slot:
 - Leaving `THosted`, `TJson`, `TNode`, and `HostOnly` fields to fail later in CBOR encoding or `FSharpBinding.signature`:
   rejected — a host reading a contract document at run time without the generator (`ContractDocument.read`) would admit
   methods that specification sections 3.5 and 3.6 forbid and fail only when serving or encoding a call.
+
+## D73 — `Fuaran.RPC.Server` awaits `Complete` before scheduling off-thread jobs, validates replies and job states totally, compares `$watch` owners through `ServerHost.SameOwner`, emits `cancelled` frames on server abandonment, and exposes `Server.serveAll`; D15, D16, D65, D66, D67, D68, D70 and D71 amended (2027-01-02, fuaran-core#1030)
+
+**Decided.** `Fuaran.RPC.Server` (`src/Fuaran.RPC.Server/Server.fs`, `src/Fuaran.RPC.Server/Jobs.fs`) and
+`Fuaran.RPC.AspNetCore` (`src/Fuaran.RPC.AspNetCore/Adapter.fs`) close ten server-core lifecycle, isolation,
+renderability, principal-equality, streaming, and dispatch gaps on the open `0.4.0` draft slot:
+
+1. **Durable job-start ordering, off-thread `ExecutionContext` isolation, `pumpProgress` conflict refresh, and `JobStore` fault reporting (amending D65, D66 and D70).**
+   - On a method of shape `job`, `Server.serveProfiles` and `Server.serveAll` validate the initial `JobState.Queued`
+     document from `JobStore.Start` and await `ServerHost.Complete` with `CallOutcome.Replied(RecordedReply.Job initialDoc)`
+     strictly *before* invoking `ServerHost.ScheduleJob`. If `Complete` raises, cancels internally, or is cancelled via
+     the request's `Async.CancellationToken`, `ScheduleJob` is never called, the job handler never starts, and the
+     unscheduled `Queued` record in `JobStore` is transitioned to terminal `JobState.Failed` under
+     `CancellationToken.None` so it never leaks an active slot or remains queued.
+   - `ServerHost.scheduleBackground` becomes the default `ScheduleJob` of `ServerHost.defaults` and
+     `ServerHost.defaultsWithSameOwner`: on `.NET` it queues work onto `ThreadPool.UnsafeQueueUserWorkItem` (running off
+     the request thread with a clean default `ExecutionContext` free of request-scoped `AsyncLocal` state), and under
+     `#if FABLE_COMPILER` it yields off the calling stack via `Async.StartImmediate(async { do! Async.Sleep 0; ... })`.
+     Invoking `host.ScheduleJob` and starting job workflows on `.NET` also run inside `ExecutionContext.SuppressFlow()`
+     so custom schedulers such as `Task.Run` do not capture request `AsyncLocal`s. `ServerHost.scheduleNow` remains for
+     deterministic synchronous in-process tests.
+   - When `JobStore.Move` returns `Error JobMoveRefusal.Conflict` during `pumpProgress`, the runner re-reads
+     `JobStore.Read` to refresh `currentSnap` (retrying the conflicted progress over the newer non-terminal snapshot, or
+     stopping cleanly if the job is already terminal or absent).
+   - Non-cancelled `JobStore` `Result.Error` outcomes (`Start`, `Read`, `Wait`) and `JobMoveRefusal.Unavailable` or
+     unexpected `JobMoveRefusal.InvalidTransition` refusals (`Move`) report once to `ServerHost.OnFault` while keeping
+     storage error text off the wire (`Conflict` and `NotFound` remain normal non-faulting outcomes).
+
+2. **Total canonical JSON renderability and section 6.3 `Decode(DecodeSubject.Reply, _)` sanitisation (amending D16, D64 and D65).**
+   - `settled` and `settledRecordedCall` validate every `Ok(Some body)` through strict JSON parsing
+     (`Decoder.parse ReadOptions.strict`, rejecting `\uD800` unpaired-surrogate escapes), `Json.firstRenderFault true`
+     (rejecting raw UTF-16 unpaired surrogates), and `Reply.ofJson` / `Reply.write` at the method's declared result
+     type. Corrupt or unrenderable single-call replies downgrade per call to `CallError.Rejected(Category.System, ...)`
+     before `ServerHost.Complete` runs and before `Batch.writeReplies` assembles a `$batch` reply.
+   - Job terminal outcomes, `AdmissionResult.Replay(RecordedReply.Job ...)`, `$watch` snapshots, `stream` items,
+     `entry.Read` refusals, and `AdmissionResult.Refuse` errors all pass through the same `settled` / `settledError`
+     sanitiser so no server execution path can emit `CallError.Decode(DecodeSubject.Reply, _)` (forbidden on server
+     replies by specification section 6.3) or crash `$batch`, `Complete`, or `$watch` (`Server.errorReply` retains its
+     corpus `WriteError` behaviour for direct callers).
+
+3. **Explicit `ServerHost.SameOwner` seam without `'Principal: equality` (amending D15, D67, D70 and D71).**
+   - `ServerHost<'Principal, 'Context>` gains `SameOwner: 'Principal -> 'Principal -> bool` (guarded against thrown
+     exceptions via `ServerHost.OnFault`), and `Server.serveProfiles`, `Server.serveAll`, and `RpcAdapter` (`serve`,
+     `mapProfiles`, `mapAsync`, `map`) drop the `'Principal: equality` constraint.
+   - `ServerHost.defaultsWithSameOwner` accepts any `'Principal` (including `[<NoEquality>]` types) with an explicit
+     predicate, `ServerHost.withSameOwner` replaces `SameOwner`, `ServerHost.structuralOwner` provides `(=)` for
+     value-typed principals (used by `ServerHost.defaults`), and `ServerHost.ownerBy` projects principals to an
+     equality-comparable key so per-request reference types such as `ClaimsPrincipal` match across requests by claim
+     identity rather than `Object.Equals` reference equality.
+
+4. **Server-abandonment `cancelled` stream termination, public `Server.serveAll`, and `JobMemory` hardening (amending D15, D66, D68, D70 and D71).**
+   - `ServerHost` gains `ServerAbandon: CancellationToken` (`CancellationToken.None` by default, configured via
+     `ServerHost.withServerAbandon`) and `StreamingReply` gains
+     `BodyWithServerAbandon: CancellationToken -> (byte[] -> Async<bool>) -> Async<unit>` (with `StreamingReply.write`),
+     linked using Fable-portable `CancellationToken.Register` alongside `StreamingReply.Body`. Caller disconnect
+     (`Async.CancellationToken` or the writer returning `false`) continues to stop silently without writing an error
+     frame, whereas server abandonment (host shutdown or a server deadline while the caller remains connected) cancels
+     the in-flight stream producer or `JobStore.Wait` waiter without calling `OnFault`, writes a terminal
+     `Frame.Failed CallError.Cancelled` (sections 12.6 and 13.5), closes the body cleanly, and leaves watched jobs
+     running (section 13.6).
+   - `BinaryServerAnswer` (`Reply of BinaryServerReply | Streaming of StreamingReply`) and `Server.serveAll` dispatch
+     all five profiles (core JSON, binary CBOR on `call` routes, `$batch`, `stream`, `job` start, and `$watch`, keeping
+     check-1 `404` on unknown routes and check-3 `415` on `application/cbor` to JSON-only profile routes), and
+     `RpcAdapter` adds `writeBinaryAnswer` and routes `serve` / `map` / `mapAsync` directly through `Server.serveAll`.
+   - `HeldJob` in `Jobs.fs` stores parked waiters in a `Dictionary<int, unit -> unit>` for $O(1)$ cancellation removal
+     and isolates waiter and `releaseAll` callbacks with recursive `try ... finally` containment so a throwing callback
+     neither skips subsequent waiters nor aborts `JobMemory` operations; `JobMemory<'Principal>` gains an optional
+     `maxActive: int option` ceiling on concurrent non-terminal (`Queued` or `Running`) jobs (`5`-argument constructor,
+     `JobMemory.storeWithMaxActive`, and `JobMemory.storeWithLimits`).
+
+**Considered.**
+- Adding a fifth `Forget` member to the `JobStore<'Principal>` record port for failed `Complete` cleanup: rejected —
+  moving an unscheduled `Queued` record to terminal `JobState.Failed` through the existing conditional `Move` act keeps
+  D70's four-act port unbroken for every witness, prevents any concurrent `Running` transition, and immediately releases
+  `JobMemory`'s active-job slot into finished-job eviction.
+- Using `CancellationTokenSource.CreateLinkedTokenSource` in `Server.fs`: rejected — `Fuaran.RPC.Server` compiles from
+  source under Fable/Node (`fable/*.fs`), where `fable-library-js` provides `new CancellationTokenSource()` and
+  `CancellationToken.Register` rather than `CreateLinkedTokenSource`.
+- Keeping `'Principal: equality` on `Server.serveProfiles` while adding an optional `SameOwner`: rejected — reference
+  types such as `ClaimsPrincipal` satisfy `'Principal: equality` via `Object.Equals`, which is the silent cross-request
+  `$watch` `404` trap, and `[<NoEquality>]` principal wrappers could not use `serveProfiles` or `serveAll` at all.
