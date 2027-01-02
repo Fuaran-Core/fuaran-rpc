@@ -83,8 +83,10 @@ than the slot already holds advances it.
 Draft (untagged, unreleased), all seven packages (`Fuaran.RPC.AspNetCore` added). Breaking on 0.x: `Fuaran.RPC` adds `Envelope.tryToJson`, the `ReadJob`
 and `JobEntry` binding seam, bounded linear `Stream` framing (`DefaultMaxFrameBytes`, `feedWithMaxBytes`,
 `readWithMaxBytes`), and the total W3C Trace Context v00 reader (`Trace`),
-`Fuaran.RPC.Client` adds `Client.MaxFrameBytes`, `Client.withMaxFrameBytes`, `Client.readStreamWithMaxBytes`, and
-`Client.withTraceparent`,
+`Fuaran.RPC.Client` adds `Client.MaxFrameBytes`, `Client.withMaxFrameBytes`, `Client.readStreamWithMaxBytes`,
+`Client.withTraceparent`, `Client.HeaderProvider`, `Client.withHeaderProvider`, and `Client.withDynamicHeaders`
+(with reserved-header protection, ambient `Async.CancellationToken` retry linking, total stream `Abandon` cleanup, and
+`MaxFrameBytes`-bounded non-200 error draining),
 `Fuaran.RPC.Generator` changes the generated F# server member signature and `<Contract>.jobs` type for methods of shape
 `job`, adds `Refresh` to generated `<Contract>Query` unions and routes it through `Performer.refreshQuery`, and fixes
 large-payload CBOR encoding, canonical float re-encoding, `"__proto__"` record decoding, and empty
@@ -128,8 +130,25 @@ dynamic `executeWithSecondary` / `evaluatePolicyWithSecondary` grant verificatio
 `runBoundedParallel` and guarded `RpcInvoker` execution, pre-compensation `ExecutedSteps` recording for committed
 `WritesHost` calls, public `CheckedPlanIdl` `ProgramProjector.encodePlan` / `decodePlan` (`PlanDecodeError`),
 iterative `CaseTag` disambiguation, and commutative/associative `ProgramProjector.mergeHardenPolicy`
-(DECISIONS D60, D61, D62, D63, D64, D65, D66, D67, D68, D69, D70, D71, D72, D73, D74, D75, D76). No existing
+(DECISIONS D60, D61, D62, D63, D64, D65, D66, D67, D68, D69, D70, D71, D72, D73, D74, D75, D76, D77). No existing
 monomorphic method or corpus-pinned wire value changes its bytes.
+
+- **`Fuaran.RPC.Client` — dynamic per-call header / `traceparent` provider, reserved-header protection, ambient `Async.CancellationToken` retry linking, total stream `Abandon` cleanup, and `MaxFrameBytes`-bounded non-200 error draining**
+  (`fuaran-core#1034`, DECISIONS D77, amending D14 and D69). Additive on the untagged `0.4.0` draft (requires zero
+  `Fuaran.Transport` pin raise; `Client` gains `HeaderProvider: (unit -> Async<(string * string) list>) option`
+  defaulting to `None` in `Client.create`): `Client.withHeaderProvider` and `Client.withDynamicHeaders` invoke a
+  per-call header provider once per logical request across `send`, `sendBinary`, `sendBatch`, `startJob`, `stream`,
+  and `watch`, validating `traceparent` through `Trace.tryRead` (clearing stale or malformed values), deduplicating
+  caller headers case-insensitively (dynamic overrides static), and preventing static or dynamic user headers from
+  overriding or duplicating protocol-owned `Content-Type`, `Accept`, `Fuaran-Rpc-Schema`, and reserved `Fuaran-Rpc-*`
+  headers (plus stripping `Fuaran-Rpc-Idempotency-Key` on `$batch`, `stream`, `$watch`, `startJob`, and `sendBatch`'s
+  alone sends while deduplicating it on direct unary `request`/`binaryRequest`). `Client.create`'s default retry sleep
+  and `Client`'s retry execution link the calling workflow's ambient `Async.CancellationToken` so cancelling the
+  caller aborts in-flight backoff waits immediately on `.NET` and Fable / Node. `Client.readStreamWithMaxBytes`
+  attaches `StreamStop` before branching on `StatusCode`, runs `response.Abandon()` in `finally` on every non-200,
+  wrong-media-type, limit-exceeded, stopped, or throwing exit, and bounds non-200 `drained` error-body reading by
+  `maxFrameBytes` (`Stream.DefaultMaxFrameBytes` = 4 MB by default) with `stop.IsStopped` checks and total
+  `response.Next()` exception catching (`Decode(Reply, LimitExceeded)` / `Transport`).
 
 - **`Fuaran.RPC.Program` — fault- and cancellation-total `runBoundedParallel` and `RpcInvoker`, pre-compensation `ExecutedSteps` recording, `ProgramProjector.encodePlan`/`decodePlan`, iterative `CaseTag` disambiguation, and order-independent `HardenPolicy` merging**
   (`fuaran-core#1033`, DECISIONS D76, amending D59 and D75). Strictly additive on the untagged `0.4.0` draft (zero

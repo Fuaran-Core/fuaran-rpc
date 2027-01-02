@@ -144,7 +144,18 @@ through the transport's `StreamBytes`, whose response body is read piece by piec
 over as its frame is read; a `StreamStop` abandons the transport's stream, and stopping a watch never cancels its job.
 `Client.startJob` starts a job and answers it with its handle. `Client.withTraceparent` attaches a validated W3C Trace
 Context version-`00` `traceparent` header to a `Client` (replacing any existing `traceparent` field
-case-insensitively) and returns `Error` on malformed text without throwing.
+case-insensitively) and returns `Error` on malformed text without throwing. `Client.withHeaderProvider` (and its
+synchronous convenience `Client.withDynamicHeaders`) supplies rotating per-call headers — such as short-lived bearer
+tokens and per-request `traceparent` values — on one shared `Client` across unary, binary, `$batch`, `job`, `stream`,
+and `$watch` calls, validating `traceparent` via `Trace.tryRead`, deduplicating caller headers case-insensitively
+(dynamic overriding static), and preventing caller headers from overriding or duplicating protocol-owned wire headers
+(`Content-Type`, `Accept`, `Fuaran-Rpc-Schema`, reserved `Fuaran-Rpc-*`, and explicit `Fuaran-Rpc-Idempotency-Key`
+headers on `$batch`, `stream`, `$watch`, `startJob`, and `sendBatch`). Retries link the calling workflow's ambient
+`Async.CancellationToken` so cancelling the caller aborts in-flight retry backoff waits immediately on both `.NET` and
+Fable / Node. Stream and watch readers attach `StreamStop` before checking the HTTP status, always invoke
+`response.Abandon()` on non-200 or abnormal exits, catch `response.Next()` exceptions as `CallError.Transport`, and
+bound both stream frames and non-200 error-body draining by `Client.MaxFrameBytes` (`Stream.DefaultMaxFrameBytes` =
+4 MB by default, configurable via `Client.withMaxFrameBytes`).
 
 **`Fuaran.RPC.Server`** is the server core, with no web framework in it. A table is built from dispatch entries,
 and refuses a method that declares no authority, a method that is not a call and a duplicate route; `Server.serve`

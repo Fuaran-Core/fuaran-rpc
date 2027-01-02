@@ -69,4 +69,25 @@ let cases: Case list = [
         | m ->
             expect "JobMemory.storeWithLimits is public" (m.GetMethod("storeWithLimits") <> null)
             expect "JobMemory.storeWithMaxActive is public" (m.GetMethod("storeWithMaxActive") <> null)
+
+    case
+        "Fuaran.RPC.Client packs Client.fs under fable/ and exports Client.HeaderProvider, Client.withHeaderProvider, Client.withDynamicHeaders, Client.withMaxFrameBytes, Client.withTraceparent, and Client.readStreamWithMaxBytes"
+    <| fun expect ->
+        let compiled, missing = Packed.fableSources "Fuaran.RPC.Client"
+        equal expect "Fuaran.RPC.Client packed fable sources" [ "Client.fs" ] compiled
+        equal expect "Fuaran.RPC.Client missing fable entries" [] missing
+
+        let clientType = typeof<Fuaran.RPC.Client>
+        expect "Client type is public" clientType.IsPublic
+        expect "Client.HeaderProvider exists" (clientType.GetProperty("HeaderProvider") <> null)
+        expect "Client.MaxFrameBytes exists" (clientType.GetProperty("MaxFrameBytes") <> null)
+
+        match clientType.Assembly.GetType("Fuaran.RPC.ClientModule") with
+        | null -> expect "Fuaran.RPC.Client module exists" false
+        | m ->
+            expect "Client.withHeaderProvider is public" (m.GetMethod("withHeaderProvider") <> null)
+            expect "Client.withDynamicHeaders is public" (m.GetMethod("withDynamicHeaders") <> null)
+            expect "Client.withMaxFrameBytes is public" (m.GetMethod("withMaxFrameBytes") <> null)
+            expect "Client.withTraceparent is public" (m.GetMethod("withTraceparent") <> null)
+            expect "Client.readStreamWithMaxBytes is public" (m.GetMethod("readStreamWithMaxBytes") <> null)
 ]

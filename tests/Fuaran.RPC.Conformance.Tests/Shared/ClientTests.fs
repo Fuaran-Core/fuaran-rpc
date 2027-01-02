@@ -759,4 +759,865 @@ let cases: Case list = [
             match Client.withTraceparent bad baseClient with
             | Error msg -> expect $"error message non-empty ({label})" (msg.Length > 0)
             | Ok _ -> expect $"expected Error for invalid traceparent ({label})" false
+
+    case
+        "Client.withHeaderProvider and Client.withDynamicHeaders rotate headers and validated traceparent across all profiles without duplicating protocol headers"
+    <| fun expect ->
+        let tpStatic = "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-1111111111111111-01"
+        let tp1 = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        let tp2 = "00-11111111111111111111111111111111-2222222222222222-00"
+        let tp3 = "00-22222222222222222222222222222222-3333333333333333-01"
+        let tp4 = "00-33333333333333333333333333333333-4444444444444444-01"
+        let tp5 = "00-44444444444444444444444444444444-5555555555555555-01"
+        let tp6 = "00-55555555555555555555555555555555-6666666666666666-01"
+        let tp7 = "00-66666666666666666666666666666666-7777777777777777-01"
+
+        let headerValues (name: string) (headers: (string * string) list) : string list =
+            headers
+            |> List.filter (fun (k, _) -> String.Equals(k, name, StringComparison.OrdinalIgnoreCase))
+            |> List.map snd
+
+        let sentText = ResizeArray<HttpRequest>()
+        let sentBytes = ResizeArray<HttpByteRequest>()
+        let sentStreams = ResizeArray<HttpByteRequest>()
+        let mutable nextTextAnswers: Answer list = []
+        let mutable nextByteAnswers: (int * (string * string) list * byte[]) list = []
+        let mutable nextStreamAnswers: (int * string * byte[]) list = []
+
+        let transport =
+            { new IHttpTransport with
+                member _.Send req = async {
+                    sentText.Add req
+
+                    match nextTextAnswers with
+                    | [] -> return failwith "no text answer left"
+                    | Reply(status, body) :: rest ->
+                        nextTextAnswers <- rest
+
+                        return {
+                            StatusCode = status
+                            Headers = [ "Content-Type", "application/json" ]
+                            Body = body
+                        }
+                    | NoReply msg :: rest ->
+                        nextTextAnswers <- rest
+                        return failwith msg
+                }
+
+                member _.Stream(_, _) = async { return failwith "unexpected text Stream" }
+
+                member _.SendBytes req = async {
+                    sentBytes.Add req
+
+                    match nextByteAnswers with
+                    | [] -> return failwith "no byte answer left"
+                    | (status, headers, body) :: rest ->
+                        nextByteAnswers <- rest
+
+                        return {
+                            HttpByteResponse.StatusCode = status
+                            Headers = headers
+                            Body = body
+                        }
+                }
+
+                member _.StreamBytes req = async {
+                    sentStreams.Add req
+
+                    match nextStreamAnswers with
+                    | [] -> return failwith "no stream answer left"
+                    | (status, media, body) :: rest ->
+                        nextStreamAnswers <- rest
+                        let delivered = ref false
+
+                        return {
+                            HttpByteStream.StatusCode = status
+                            Headers = [ "Content-Type", media ]
+                            Next =
+                                fun () -> async {
+                                    if delivered.Value then
+                                        return None
+                                    else
+                                        delivered.Value <- true
+                                        return Some body
+                                }
+                            Abandon = ignore
+                        }
+                }
+            }
+
+        let mutable providerCalls = 0
+        let mutable currentToken = "tok-0"
+        let mutable currentTrace = tp1
+
+        let sharedClient =
+            {
+                Client.create "https://stock.test/rpc" transport with
+                    Retry = virtualHost (fun () -> false)
+                    Headers = [
+                        "Authorization", "Bearer static-old"
+                        "X-Static", "keep-me"
+                        "Content-Type", "text/plain"
+                        "Accept", "text/html"
+                        Negotiation.Header, "99"
+                        "Fuaran-Rpc-Custom", "static-forbidden"
+                        Batch.KeyHeader, "static-leaked-key"
+                        Trace.Header, tpStatic
+                    ]
+            }
+            |> Client.withHeaderProvider (fun () -> async {
+                providerCalls <- providerCalls + 1
+
+                return [
+                    "authorization", $"Bearer {currentToken}"
+                    "x-call-seq", string providerCalls
+                    "Content-Type", "application/xml"
+                    "accept", "text/plain"
+                    "fuaran-rpc-schema", "42"
+                    "Fuaran-Rpc-Extra", "dynamic-forbidden"
+                    "fuaran-rpc-idempotency-key", "dynamic-key"
+                    "Traceparent", currentTrace
+                ]
+            })
+
+        // 1. Unary send with retry + versionUnsupported resend invokes provider ONCE per logical call,
+        // deduplicates Authorization/traceparent/idempotency-key, and strips reserved headers.
+        currentToken <- "tok-1"
+        currentTrace <- tp1
+        nextTextAnswers <- [ Reply(503, "retrying"); unsupported 2 [ 1 ]; Reply(200, lineText) ]
+        equal expect "unary send 1 succeeds" (Ok line) (now (Client.send sharedClient get))
+        equal expect "provider invoked once across retry and resend" 1 providerCalls
+        equal expect "unary send 1 made 3 wire attempts" 3 sentText.Count
+
+        for req in sentText do
+            equal
+                expect
+                "unary 1 Authorization overridden"
+                [ "Bearer tok-1" ]
+                (headerValues "Authorization" req.Headers)
+
+            equal expect "unary 1 X-Static preserved" [ "keep-me" ] (headerValues "X-Static" req.Headers)
+            equal expect "unary 1 traceparent" [ tp1 ] (headerValues Trace.Header req.Headers)
+            equal expect "unary 1 single Content-Type" [ "application/json" ] (headerValues "Content-Type" req.Headers)
+            equal expect "unary 1 single Accept" [ "application/json" ] (headerValues "Accept" req.Headers)
+            equal expect "unary 1 single schema header" 1 (headerValues Negotiation.Header req.Headers).Length
+            equal expect "unary 1 custom Fuaran-Rpc-* stripped" [] (headerValues "Fuaran-Rpc-Custom" req.Headers)
+            equal expect "unary 1 dynamic Fuaran-Rpc-Extra stripped" [] (headerValues "Fuaran-Rpc-Extra" req.Headers)
+            // Unary send preserves a single deduplicated idempotency key (dynamic overrides static).
+            equal
+                expect
+                "unary 1 single deduplicated idempotency key"
+                [ "dynamic-key" ]
+                (headerValues Batch.KeyHeader req.Headers)
+
+        // Second unary call rotates token and traceparent on the same shared Client.
+        currentToken <- "tok-2"
+        currentTrace <- tp2
+        nextTextAnswers <- [ Reply(200, "7") ]
+        equal expect "unary send 2 succeeds" (Ok 7) (now (Client.send sharedClient count))
+        equal expect "provider invoked once more for unary 2" 2 providerCalls
+        let unary2 = sentText.[3]
+        equal expect "unary 2 rotated Authorization" [ "Bearer tok-2" ] (headerValues "Authorization" unary2.Headers)
+        equal expect "unary 2 rotated traceparent" [ tp2 ] (headerValues Trace.Header unary2.Headers)
+
+        // 2. Binary send (including 415 fallback to JSON) invokes provider ONCE and never duplicates protocol headers.
+        currentToken <- "tok-3"
+        currentTrace <- tp3
+
+        let cbor7 =
+            match Reply.binaryOfText count.Method "7" with
+            | Ok b -> b
+            | Error e -> failwithf "%A" e
+
+        nextByteAnswers <- [ 200, [ "Content-Type", Encoding.mediaType Encoding.Binary ], cbor7 ]
+        equal expect "binary send succeeds" (Ok 7) (now (Client.sendBinary sharedClient count))
+        equal expect "provider invoked once for binary" 3 providerCalls
+        let binReq = sentBytes.[0]
+        equal expect "binary Authorization" [ "Bearer tok-3" ] (headerValues "Authorization" binReq.Headers)
+        equal expect "binary traceparent" [ tp3 ] (headerValues Trace.Header binReq.Headers)
+
+        equal
+            expect
+            "binary single Content-Type"
+            [ Encoding.mediaType Encoding.Binary ]
+            (headerValues "Content-Type" binReq.Headers)
+
+        equal
+            expect
+            "binary single Accept"
+            [ Encoding.mediaType Encoding.Binary ]
+            (headerValues "Accept" binReq.Headers)
+
+        equal expect "binary single schema" [ "2" ] (headerValues Negotiation.Header binReq.Headers)
+        equal expect "binary Fuaran-Rpc-Custom stripped" [] (headerValues "Fuaran-Rpc-Custom" binReq.Headers)
+
+        // Binary 415 fallback to JSON must NOT invoke provider a second time.
+        currentToken <- "tok-3b"
+        currentTrace <- tp3
+
+        let user415 =
+            Hash.utf8Bytes (envelope (CallError.Rejected(Category.User, "no binary")))
+
+        nextByteAnswers <- [ 415, [ "Content-Type", "application/json" ], user415 ]
+        nextTextAnswers <- [ Reply(200, "7") ]
+        equal expect "binary 415 fallback succeeds" (Ok 7) (now (Client.sendBinary sharedClient count))
+        equal expect "provider invoked once across binary+JSON fallback" 4 providerCalls
+        let fallbackReq = sentText.[sentText.Count - 1]
+
+        equal
+            expect
+            "fallback carries same token"
+            [ "Bearer tok-3b" ]
+            (headerValues "Authorization" fallbackReq.Headers)
+
+        // 3. Batch send ($batch + alone item with explicit key + alone item with None):
+        // provider invoked once; $batch has zero Fuaran-Rpc-Schema/Idempotency-Key; alone item owns its explicit key.
+        currentToken <- "tok-4"
+        currentTrace <- tp4
+        let textBeforeBatch = sentText.Count
+
+        nextTextAnswers <- [ batchReply [ Ok(Some "1"); Ok(Some "2") ]; Reply(200, "3"); Reply(200, "4") ]
+
+        let batchReplies =
+            now (
+                Client.sendBatch sharedClient [
+                    item count false
+                    keyed count true "explicit-alone-key"
+                    item count false
+                    item count true
+                ]
+            )
+
+        equal expect "batch replies in order" [ Ok(Some "1"); Ok(Some "3"); Ok(Some "2"); Ok(Some "4") ] batchReplies
+        equal expect "provider invoked once for sendBatch" 5 providerCalls
+
+        let batchHttp = sentText.[textBeforeBatch]
+        let aloneKeyedHttp = sentText.[textBeforeBatch + 1]
+        let aloneUnkeyedHttp = sentText.[textBeforeBatch + 2]
+
+        equal expect "$batch rotated Authorization" [ "Bearer tok-4" ] (headerValues "Authorization" batchHttp.Headers)
+        equal expect "$batch rotated traceparent" [ tp4 ] (headerValues Trace.Header batchHttp.Headers)
+        equal expect "$batch single Content-Type" [ "application/json" ] (headerValues "Content-Type" batchHttp.Headers)
+        equal expect "$batch single Accept" [ "application/json" ] (headerValues "Accept" batchHttp.Headers)
+        equal expect "$batch strips Fuaran-Rpc-Schema" [] (headerValues Negotiation.Header batchHttp.Headers)
+        equal expect "$batch strips Fuaran-Rpc-Idempotency-Key" [] (headerValues Batch.KeyHeader batchHttp.Headers)
+        equal expect "$batch strips Fuaran-Rpc-Extra" [] (headerValues "Fuaran-Rpc-Extra" batchHttp.Headers)
+
+        equal
+            expect
+            "alone keyed item carries ONLY explicit key"
+            [ "explicit-alone-key" ]
+            (headerValues Batch.KeyHeader aloneKeyedHttp.Headers)
+
+        equal
+            expect
+            "alone unkeyed item strips static/dynamic idempotency key"
+            []
+            (headerValues Batch.KeyHeader aloneUnkeyedHttp.Headers)
+
+        // All-refused batch does NOT invoke provider.
+        let callsBeforeRefusedBatch = providerCalls
+        let _ = now (Client.sendBatch sharedClient [ keyed count false "bad key" ])
+        equal expect "all-refused batch does not call provider" callsBeforeRefusedBatch providerCalls
+
+        // 4. startJob with explicit key vs None (and malformed key does not invoke provider).
+        let callsBeforeBadJob = providerCalls
+
+        let _ =
+            now (Client.startJob sharedClient (Some "bad key") (Inventory.Calls.export ()))
+
+        equal expect "malformed job key does not call provider" callsBeforeBadJob providerCalls
+
+        let exportCall = Inventory.Calls.export ()
+
+        let jobDoc =
+            match
+                Job.write exportCall.Method {
+                    Handle = "j-1"
+                    State = JobState.Queued
+                }
+            with
+            | Ok text -> text
+            | Error e -> failwith e
+
+        currentToken <- "tok-5"
+        currentTrace <- tp5
+        nextTextAnswers <- [ Reply(202, jobDoc); Reply(202, jobDoc) ]
+
+        match now (Client.startJob sharedClient (Some "job-key-1") (Inventory.Calls.export ())) with
+        | Ok j -> equal expect "job handle 1" "j-1" j.Handle
+        | Error e -> expect (sprintf "startJob 1 failed: %A" e) false
+
+        equal expect "provider invoked for startJob 1" (callsBeforeBadJob + 1) providerCalls
+        let jobReq1 = sentText.[sentText.Count - 1]
+        equal expect "startJob 1 Authorization" [ "Bearer tok-5" ] (headerValues "Authorization" jobReq1.Headers)
+        equal expect "startJob 1 traceparent" [ tp5 ] (headerValues Trace.Header jobReq1.Headers)
+        equal expect "startJob 1 explicit key only" [ "job-key-1" ] (headerValues Batch.KeyHeader jobReq1.Headers)
+        equal expect "startJob 1 single schema" [ "2" ] (headerValues Negotiation.Header jobReq1.Headers)
+
+        match now (Client.startJob sharedClient None (Inventory.Calls.export ())) with
+        | Ok _ -> ()
+        | Error e -> expect (sprintf "startJob 2 failed: %A" e) false
+
+        let jobReq2 = sentText.[sentText.Count - 1]
+        equal expect "startJob None strips user idempotency key" [] (headerValues Batch.KeyHeader jobReq2.Headers)
+
+        // 5. Stream & watch rotate headers and strip Fuaran-Rpc-Idempotency-Key / reserved headers.
+        let endBytes =
+            match Stream.writeFrame 0 Frame.End with
+            | Ok b -> b
+            | Error e -> failwith e
+
+        currentToken <- "tok-6"
+        currentTrace <- tp6
+        nextStreamAnswers <- [ 200, Stream.MediaType, endBytes ]
+
+        equal
+            expect
+            "stream succeeds"
+            (Ok())
+            (now (
+                Client.stream sharedClient (Inventory.Calls.watch { Filter = Types.Filter.All }) (StreamStop()) ignore
+            ))
+
+        let streamReq = sentStreams.[0]
+        equal expect "stream Authorization" [ "Bearer tok-6" ] (headerValues "Authorization" streamReq.Headers)
+        equal expect "stream traceparent" [ tp6 ] (headerValues Trace.Header streamReq.Headers)
+        equal expect "stream single Accept" [ Stream.MediaType ] (headerValues "Accept" streamReq.Headers)
+        equal expect "stream single schema" [ "2" ] (headerValues Negotiation.Header streamReq.Headers)
+        equal expect "stream strips idempotency key" [] (headerValues Batch.KeyHeader streamReq.Headers)
+
+        // Already-stopped stream does not invoke provider.
+        let stoppedStream = StreamStop()
+        stoppedStream.Stop()
+        let callsBeforeStoppedStream = providerCalls
+
+        equal
+            expect
+            "pre-stopped stream returns Cancelled"
+            (Error CallError.Cancelled)
+            (now (Client.stream sharedClient (Inventory.Calls.watch { Filter = Types.Filter.All }) stoppedStream ignore))
+
+        equal expect "pre-stopped stream skips provider" callsBeforeStoppedStream providerCalls
+
+        currentToken <- "tok-7"
+        currentTrace <- tp7
+        nextStreamAnswers <- [ 200, Stream.MediaType, endBytes ]
+
+        equal
+            expect
+            "watch succeeds"
+            (Ok())
+            (now (Client.watch sharedClient exportCall.Method exportCall.Read "j-1" (StreamStop()) ignore))
+
+        let watchReq = sentStreams.[1]
+        equal expect "watch Authorization" [ "Bearer tok-7" ] (headerValues "Authorization" watchReq.Headers)
+        equal expect "watch traceparent" [ tp7 ] (headerValues Trace.Header watchReq.Headers)
+        equal expect "watch single Accept" [ Stream.MediaType ] (headerValues "Accept" watchReq.Headers)
+        equal expect "watch strips Fuaran-Rpc-Schema" [] (headerValues Negotiation.Header watchReq.Headers)
+        equal expect "watch strips Fuaran-Rpc-Idempotency-Key" [] (headerValues Batch.KeyHeader watchReq.Headers)
+
+        // 6. Malformed dynamic traceparent is ignored (and clears any static traceparent rather than leaking it).
+        let malformedScript = Scripted [ Reply(200, "7"); Reply(200, "7") ]
+
+        let mutable dynTrace = "not-a-valid-traceparent"
+
+        let dynClient =
+            {
+                clientOver malformedScript with
+                    Headers = [ "Authorization", "Bearer static"; Trace.Header, tpStatic ]
+            }
+            |> Client.withDynamicHeaders (fun () -> [ "traceparent", dynTrace; "X-Mode", "sync" ])
+
+        equal expect "send with malformed dynamic traceparent succeeds" (Ok 7) (now (Client.send dynClient count))
+
+        equal
+            expect
+            "malformed dynamic traceparent omitted on wire"
+            []
+            (headerValues Trace.Header malformedScript.Sent.[0].Headers)
+
+        equal expect "sync dynamic header applied" [ "sync" ] (headerValues "X-Mode" malformedScript.Sent.[0].Headers)
+
+        dynTrace <- tp2
+        equal expect "send with valid dynamic traceparent succeeds" (Ok 7) (now (Client.send dynClient count))
+
+        equal
+            expect
+            "valid dynamic traceparent emitted"
+            [ tp2 ]
+            (headerValues Trace.Header malformedScript.Sent.[1].Headers)
+
+        // 7. Throwing provider (sync or async) settles as CallError.Transport without crashing.
+        let throwingSync =
+            clientOver (Scripted [])
+            |> Client.withDynamicHeaders (fun () -> failwith "token store offline")
+
+        match now (Client.send throwingSync count) with
+        | Error(CallError.Transport(msg, None)) ->
+            expect "sync provider error message" (msg.Contains "token store offline")
+        | other -> expect (sprintf "expected Transport from throwing sync provider, got %A" other) false
+
+        let throwingAsync =
+            clientOver (Scripted [])
+            |> Client.withHeaderProvider (fun () -> async { return failwith "async vault timeout" })
+
+        match now (Client.sendBatch throwingAsync [ item count false; item count false ]) with
+        | [ Error(CallError.Transport(m1, None)); Error(CallError.Transport(m2, None)) ] ->
+            expect "batch item 1 error" (m1.Contains "async vault timeout")
+            expect "batch item 2 error" (m2.Contains "async vault timeout")
+        | other -> expect (sprintf "expected Transport list from throwing async provider, got %A" other) false
+
+    case "cancelling ambient Async.CancellationToken aborts in-flight retry backoff immediately on .NET and Fable/Node"
+    <| fun expect ->
+        let awaitFlag (read: unit -> bool) : bool =
+#if FABLE_COMPILER
+            read ()
+#else
+            let sw = System.Diagnostics.Stopwatch.StartNew()
+
+            while not (read ()) && sw.ElapsedMilliseconds < 2000L do
+                System.Threading.Thread.Sleep 1
+
+            read ()
+#endif
+
+        // 1. Deterministic suspended-sleep test (unary send): ambient Cancel() aborts mid-backoff immediately.
+        let attempts = ref 0
+        let sleepEntered = ref false
+
+        let transport =
+            HttpTransport.ofSend (fun _ -> async {
+                attempts.Value <- attempts.Value + 1
+
+                return {
+                    StatusCode = 503
+                    Headers = [ "Content-Type", "application/json" ]
+                    Body = "upstream unavailable"
+                }
+            })
+
+        let parkedClient = {
+            Client.create "https://stock.test/rpc" transport with
+                Retry = {
+                    virtualHost (fun () -> false) with
+                        Sleep =
+                            fun _ ->
+                                sleepEntered.Value <- true
+                                Async.FromContinuations(fun _ -> ())
+                }
+        }
+
+        use cts = new System.Threading.CancellationTokenSource()
+        let mutable okOutcome: Result<Types.StockLine, CallError> option = None
+        let mutable errOutcome: exn option = None
+        let mutable cancelled = false
+
+        Async.StartWithContinuations(
+            Client.send parkedClient get,
+            (fun r -> okOutcome <- Some r),
+            (fun e -> errOutcome <- Some e),
+            (fun _ -> cancelled <- true),
+            cts.Token
+        )
+
+        equal expect "attempt 1 ran" 1 attempts.Value
+        equal expect "entered retry backoff sleep" true sleepEntered.Value
+        equal expect "not yet cancelled before Cancel()" false cancelled
+
+        cts.Cancel()
+
+        equal expect "ambient Cancel() aborted retry backoff immediately" true (awaitFlag (fun () -> cancelled))
+        equal expect "no second attempt after ambient Cancel()" 1 attempts.Value
+        equal expect "no Ok outcome" None okOutcome
+        equal expect "no unhandled exception" None errOutcome
+
+        // 2. Binary send also links ambient Async.CancellationToken into its retry loop.
+        let binAttempts = ref 0
+        let binSleepEntered = ref false
+
+        let binTransport =
+            HttpTransport.ofSendBytes (fun _ -> async {
+                binAttempts.Value <- binAttempts.Value + 1
+
+                return {
+                    HttpByteResponse.StatusCode = 503
+                    Headers = [ "Content-Type", "application/json" ]
+                    Body = Hash.utf8Bytes "upstream unavailable"
+                }
+            })
+
+        let parkedBinary = {
+            Client.create "https://stock.test/rpc" binTransport with
+                Retry = {
+                    virtualHost (fun () -> false) with
+                        Sleep =
+                            fun _ ->
+                                binSleepEntered.Value <- true
+                                Async.FromContinuations(fun _ -> ())
+                }
+        }
+
+        use binCts = new System.Threading.CancellationTokenSource()
+        let mutable binCancelled = false
+
+        Async.StartWithContinuations(
+            Client.sendBinary parkedBinary get,
+            (fun _ -> ()),
+            (fun _ -> ()),
+            (fun _ -> binCancelled <- true),
+            binCts.Token
+        )
+
+        equal expect "binary attempt 1 ran" 1 binAttempts.Value
+        equal expect "binary entered backoff sleep" true binSleepEntered.Value
+        binCts.Cancel()
+        equal expect "binary ambient Cancel() aborted backoff immediately" true (awaitFlag (fun () -> binCancelled))
+        equal expect "binary no second attempt" 1 binAttempts.Value
+
+        // 3. Default Client.create system RetryHost with a 60s backoff timer aborts immediately and clears its timer.
+        let sysAttempts = ref 0
+
+        let sysTransport =
+            HttpTransport.ofSend (fun _ -> async {
+                sysAttempts.Value <- sysAttempts.Value + 1
+
+                return {
+                    StatusCode = 503
+                    Headers = [ "Content-Type", "application/json" ]
+                    Body = "upstream unavailable"
+                }
+            })
+
+        let defaultClient = {
+            Client.create "https://stock.test/rpc" sysTransport with
+                Policy = {
+                    RetryPolicy.defaults with
+                        InitialBackoff = TimeSpan.FromSeconds 60.0
+                        MaxBackoff = TimeSpan.FromSeconds 60.0
+                }
+        }
+
+        use sysCts = new System.Threading.CancellationTokenSource()
+        let mutable sysCancelled = false
+
+        Async.StartWithContinuations(
+            Client.send defaultClient get,
+            (fun _ -> ()),
+            (fun _ -> ()),
+            (fun _ -> sysCancelled <- true),
+            sysCts.Token
+        )
+
+        equal expect "default client attempt 1 ran" 1 sysAttempts.Value
+        sysCts.Cancel()
+
+        equal
+            expect
+            "default client ambient Cancel() aborted 60s backoff immediately"
+            true
+            (awaitFlag (fun () -> sysCancelled))
+
+        equal expect "default client made no second attempt" 1 sysAttempts.Value
+
+        // 4. Pre-cancelled ambient token sends zero requests.
+        let preAttempts = ref 0
+
+        let preTransport =
+            HttpTransport.ofSend (fun _ -> async {
+                preAttempts.Value <- preAttempts.Value + 1
+
+                return {
+                    StatusCode = 200
+                    Headers = [ "Content-Type", "application/json" ]
+                    Body = lineText
+                }
+            })
+
+        use preCts = new System.Threading.CancellationTokenSource()
+        preCts.Cancel()
+        let mutable preCancelled = false
+
+        Async.StartWithContinuations(
+            Client.send (Client.create "https://stock.test/rpc" preTransport) get,
+            (fun _ -> ()),
+            (fun _ -> ()),
+            (fun _ -> preCancelled <- true),
+            preCts.Token
+        )
+
+        equal expect "pre-cancelled ambient token settles via ccont" true (awaitFlag (fun () -> preCancelled))
+        equal expect "pre-cancelled ambient token dispatches zero requests" 0 preAttempts.Value
+
+    case
+        "non-200 and throwing stream responses always call Abandon, honour StreamStop, bound drained bodies by MaxFrameBytes, and catch Next() exceptions totally"
+    <| fun expect ->
+        let makeStreamTransport (makeResponse: unit -> HttpByteStream) : IHttpTransport =
+            { new IHttpTransport with
+                member _.Send _ = async { return failwith "unexpected Send" }
+                member _.Stream(_, _) = async { return failwith "unexpected Stream" }
+                member _.SendBytes _ = async { return failwith "unexpected SendBytes" }
+                member _.StreamBytes _ = async { return makeResponse () }
+            }
+
+        // 1. Non-200 error envelope response drains cleanly AND invokes Abandon() once.
+        let envAbandon = ref 0
+        let declined = CallError.Declined "out of stock"
+        let envBytes = Hash.utf8Bytes (envelope declined)
+
+        let envClient =
+            Client.create
+                "https://stock.test/rpc"
+                (makeStreamTransport (fun () ->
+                    let sent = ref false
+
+                    {
+                        HttpByteStream.StatusCode = 422
+                        Headers = [ "Content-Type", "application/json" ]
+                        Next =
+                            fun () -> async {
+                                if sent.Value then
+                                    return None
+                                else
+                                    sent.Value <- true
+                                    return Some envBytes
+                            }
+                        Abandon = fun () -> envAbandon.Value <- envAbandon.Value + 1
+                    }))
+
+        equal
+            expect
+            "non-200 envelope outcome"
+            (Error declined)
+            (now (Client.stream envClient (Inventory.Calls.watch { Filter = Types.Filter.All }) (StreamStop()) ignore))
+
+        equal expect "non-200 envelope called Abandon once" 1 envAbandon.Value
+
+        // 2. Non-200 plain proxy error body (502) invokes Abandon() once and returns Transport(..., Some 502).
+        let proxyAbandon = ref 0
+
+        let proxyClient =
+            Client.create
+                "https://stock.test/rpc"
+                (makeStreamTransport (fun () ->
+                    let sent = ref false
+
+                    {
+                        HttpByteStream.StatusCode = 502
+                        Headers = [ "Content-Type", "text/html" ]
+                        Next =
+                            fun () -> async {
+                                if sent.Value then
+                                    return None
+                                else
+                                    sent.Value <- true
+                                    return Some(Hash.utf8Bytes "<html>bad gateway</html>")
+                            }
+                        Abandon = fun () -> proxyAbandon.Value <- proxyAbandon.Value + 1
+                    }))
+
+        match
+            now (Client.stream proxyClient (Inventory.Calls.watch { Filter = Types.Filter.All }) (StreamStop()) ignore)
+        with
+        | Error(CallError.Transport(_, Some 502)) -> ()
+        | other -> expect (sprintf "expected Transport Some 502, got %A" other) false
+
+        equal expect "non-200 502 called Abandon once" 1 proxyAbandon.Value
+
+        // 3. >4 MB non-200 stream error body under default MaxFrameBytes refuses with Decode(Reply, LimitExceeded),
+        // stops pulling chunks immediately, and calls Abandon() once.
+        let oneMb = Array.create (1024 * 1024) (byte 'x')
+        let bigPulled = ref 0
+        let bigAbandon = ref 0
+
+        let bigErrorClient =
+            Client.create
+                "https://stock.test/rpc"
+                (makeStreamTransport (fun () -> {
+                    HttpByteStream.StatusCode = 502
+                    Headers = [ "Content-Type", "text/plain" ]
+                    Next =
+                        fun () -> async {
+                            bigPulled.Value <- bigPulled.Value + 1
+
+                            if bigPulled.Value <= 10 then
+                                return Some oneMb
+                            else
+                                return None
+                        }
+                    Abandon = fun () -> bigAbandon.Value <- bigAbandon.Value + 1
+                }))
+
+        match
+            now (
+                Client.stream bigErrorClient (Inventory.Calls.watch { Filter = Types.Filter.All }) (StreamStop()) ignore
+            )
+        with
+        | Error(CallError.Decode(DecodeSubject.Reply, [ refusal ])) ->
+            equal expect ">4MB non-200 refusal code" DecodeCode.LimitExceeded refusal.Code
+        | other -> expect (sprintf "expected LimitExceeded for >4MB non-200 stream body, got %A" other) false
+
+        equal expect ">4MB non-200 stopped at chunk 5 (4MB limit)" 5 bigPulled.Value
+        equal expect ">4MB non-200 called Abandon once" 1 bigAbandon.Value
+
+        // Lowered MaxFrameBytes also bounds non-200 watch error bodies and calls Abandon.
+        let watchPulled = ref 0
+        let watchAbandon = ref 0
+
+        let tightWatchErrorClient =
+            Client.create
+                "https://stock.test/rpc"
+                (makeStreamTransport (fun () -> {
+                    HttpByteStream.StatusCode = 500
+                    Headers = [ "Content-Type", "text/plain" ]
+                    Next =
+                        fun () -> async {
+                            watchPulled.Value <- watchPulled.Value + 1
+                            return Some(Array.create 600 (byte 'e'))
+                        }
+                    Abandon = fun () -> watchAbandon.Value <- watchAbandon.Value + 1
+                }))
+            |> Client.withMaxFrameBytes 1000
+
+        let exportCall = Inventory.Calls.export ()
+
+        match
+            now (Client.watch tightWatchErrorClient exportCall.Method exportCall.Read "j-1" (StreamStop()) ignore)
+        with
+        | Error(CallError.Decode(DecodeSubject.Reply, [ refusal ])) ->
+            equal expect "watch non-200 LimitExceeded" DecodeCode.LimitExceeded refusal.Code
+        | other -> expect (sprintf "expected watch non-200 LimitExceeded, got %A" other) false
+
+        equal expect "watch non-200 stopped at chunk 2 (600+600 > 1000)" 2 watchPulled.Value
+        equal expect "watch non-200 called Abandon once" 1 watchAbandon.Value
+
+        // 4. Non-200 stream stopped mid-drain via StreamStop attaches Abandon before status check and stops pulling.
+        let stopPulled = ref 0
+        let stopAbandon = ref 0
+        let midStop = StreamStop()
+
+        let stoppingNon200: HttpByteStream = {
+            HttpByteStream.StatusCode = 503
+            Headers = [ "Content-Type", "text/plain" ]
+            Next =
+                fun () -> async {
+                    stopPulled.Value <- stopPulled.Value + 1
+
+                    if stopPulled.Value = 1 then
+                        midStop.Stop()
+                        return Some(Hash.utf8Bytes "chunk-1")
+                    else
+                        return Some(Hash.utf8Bytes "chunk-2")
+                }
+            Abandon = fun () -> stopAbandon.Value <- stopAbandon.Value + 1
+        }
+
+        equal
+            expect
+            "non-200 stopped mid-drain returns Cancelled"
+            (Error CallError.Cancelled)
+            (now (Client.readStream (fun _ -> Ok()) midStop ignore stoppingNon200))
+
+        equal expect "non-200 stopped mid-drain pulled only 1 chunk" 1 stopPulled.Value
+        equal expect "non-200 stopped mid-drain called Abandon once" 1 stopAbandon.Value
+
+        // 5. Throwing response.Next() on non-200 stream settles as CallError.Transport and calls Abandon() once.
+        let throwNon200Abandon = ref 0
+
+        let throwingNon200Client =
+            Client.create
+                "https://stock.test/rpc"
+                (makeStreamTransport (fun () -> {
+                    HttpByteStream.StatusCode = 502
+                    Headers = [ "Content-Type", "text/plain" ]
+                    Next = fun () -> async { return failwith "socket reset mid-error-body" }
+                    Abandon = fun () -> throwNon200Abandon.Value <- throwNon200Abandon.Value + 1
+                }))
+
+        match
+            now (
+                Client.stream
+                    throwingNon200Client
+                    (Inventory.Calls.watch { Filter = Types.Filter.All })
+                    (StreamStop())
+                    ignore
+            )
+        with
+        | Error(CallError.Transport(msg, Some 502)) ->
+            expect "throwing non-200 Next() message preserved" (msg.Contains "socket reset mid-error-body")
+        | other -> expect (sprintf "expected Transport Some 502 from throwing Next(), got %A" other) false
+
+        equal expect "throwing non-200 Next() called Abandon once" 1 throwNon200Abandon.Value
+
+        // 6. Throwing response.Next() on 200 application/json-seq stream settles as Transport and calls Abandon() once.
+        let throw200Abandon = ref 0
+
+        let throwing200Client =
+            Client.create
+                "https://stock.test/rpc"
+                (makeStreamTransport (fun () -> {
+                    HttpByteStream.StatusCode = 200
+                    Headers = [ "Content-Type", Stream.MediaType ]
+                    Next = fun () -> async { return failwith "tcp rst mid-stream" }
+                    Abandon = fun () -> throw200Abandon.Value <- throw200Abandon.Value + 1
+                }))
+
+        match
+            now (
+                Client.stream
+                    throwing200Client
+                    (Inventory.Calls.watch { Filter = Types.Filter.All })
+                    (StreamStop())
+                    ignore
+            )
+        with
+        | Error(CallError.Transport(msg, None)) ->
+            expect "throwing 200 Next() message preserved" (msg.Contains "tcp rst mid-stream")
+        | other -> expect (sprintf "expected Transport None from throwing 200 Next(), got %A" other) false
+
+        equal expect "throwing 200 Next() called Abandon once" 1 throw200Abandon.Value
+
+        // 7. Unexpected exception in deliver callback runs Abandon() in finally.
+        let deliverAbandon = ref 0
+
+        let itemBytes =
+            match
+                Stream.itemValue lineText
+                |> Result.bind (fun v -> Stream.writeFrame 0 (Frame.Item v))
+            with
+            | Ok b -> b
+            | Error e -> failwith e
+
+        let deliverStream: HttpByteStream =
+            let sent = ref false
+
+            {
+                HttpByteStream.StatusCode = 200
+                Headers = [ "Content-Type", Stream.MediaType ]
+                Next =
+                    fun () -> async {
+                        if sent.Value then
+                            return None
+                        else
+                            sent.Value <- true
+                            return Some itemBytes
+                    }
+                Abandon = fun () -> deliverAbandon.Value <- deliverAbandon.Value + 1
+            }
+
+        let mutable caughtDeliver = false
+
+        Async.StartWithContinuations(
+            Client.readStream
+                (fun _ -> Ok())
+                (StreamStop())
+                (fun () -> failwith "consumer callback blew up")
+                deliverStream,
+            (fun _ -> ()),
+            (fun ex -> caughtDeliver <- ex.Message.Contains "consumer callback blew up"),
+            (fun _ -> ())
+        )
+
+        equal expect "deliver exception propagated out of readStream" true caughtDeliver
+        equal expect "deliver exception still called Abandon once via finally" 1 deliverAbandon.Value
 ]

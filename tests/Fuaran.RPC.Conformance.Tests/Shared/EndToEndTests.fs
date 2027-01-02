@@ -2329,4 +2329,292 @@ let cases (host: Host) : Case list = [
                 (completedStates |> Seq.tryLast |> Option.map _.State)
 
         equal expect "zero faults across serveAll end-to-end run" 0 faults.Count
+
+    case
+        "end-to-end shared Client with dynamic per-call headers rotates caller and traceparent across all profiles and abandons non-200 streams"
+    <| fun expect ->
+        let mutable mintCounter = 0
+        let seenAdmit = ResizeArray<string * string * string option>()
+        let seenComplete = ResizeArray<string * string * string option>()
+        let streamAbandons = ResizeArray<int * bool ref>()
+
+        let allTable =
+            match
+                Server.registerProfiles
+                    (Inventory.entries implementation)
+                    (Inventory.jobs implementation)
+                    (Inventory.streams implementation)
+            with
+            | Ok t -> t
+            | Error e -> failwithf "%A" e
+
+        let jobs =
+            JobMemory.store<string> (fun () ->
+                mintCounter <- mintCounter + 1
+                $"e2e-dyn-job-{mintCounter}")
+
+        let admit (principal: string) (admission: Admission) : Async<AdmissionResult<string>> = async {
+            let label =
+                match admission.Kind with
+                | AdmissionKind.Call _ -> MethodDescriptor.name admission.Method
+                | AdmissionKind.Watch handle -> "watch:" + handle
+
+            seenAdmit.Add(label, principal, admission.Traceparent)
+
+            if principal = "denied" then
+                return AdmissionResult.Refuse(CallError.Rejected(Category.Auth, "denied caller"))
+            else
+                return AdmissionResult.Run principal
+        }
+
+        let host =
+            ServerHost.defaults (BodyLimit.Bytes 8192) admit
+            |> ServerHost.withScheduleJob ServerHost.scheduleNow
+            |> ServerHost.withComplete (fun principal admission _ -> async {
+                let label =
+                    match admission.Kind with
+                    | AdmissionKind.Call _ -> MethodDescriptor.name admission.Method
+                    | AdmissionKind.Watch handle -> "watch:" + handle
+
+                seenComplete.Add(label, principal, admission.Traceparent)
+            })
+
+        let routeOf (url: string) = url.Substring(Base.Length + 1)
+
+        let principalOf (headers: (string * string) list) : string =
+            headers |> Headers.tryFind "X-Caller" |> Option.defaultValue "anonymous"
+
+        let transport =
+            { new IHttpTransport with
+                member _.Send req = async {
+                    let! answered =
+                        Server.serveAll host jobs allTable (principalOf req.Headers) {
+                            Method = req.Method
+                            Route = routeOf req.Url
+                            Headers = req.Headers
+                            Body = req.Body |> Option.map Hash.utf8Bytes |> Option.defaultValue [||]
+                        }
+
+                    match answered with
+                    | BinaryServerAnswer.Reply reply ->
+                        return {
+                            StatusCode = reply.Status
+                            Headers = reply.Headers
+                            Body = reply.Body |> Option.bind Utf8.decode |> Option.defaultValue ""
+                        }
+                    | BinaryServerAnswer.Streaming _ -> return failwith "unexpected non-text reply"
+                }
+
+                member _.Stream(_, _) = async { return failwith "unexpected text Stream" }
+
+                member _.SendBytes req = async {
+                    let! answered =
+                        Server.serveAll host jobs allTable (principalOf req.Headers) {
+                            Method = req.Method
+                            Route = routeOf req.Url
+                            Headers = req.Headers
+                            Body = Option.defaultValue [||] req.Body
+                        }
+
+                    match answered with
+                    | BinaryServerAnswer.Reply reply ->
+                        return {
+                            HttpByteResponse.StatusCode = reply.Status
+                            Headers = reply.Headers
+                            Body = Option.defaultValue [||] reply.Body
+                        }
+                    | BinaryServerAnswer.Streaming _ -> return failwith "unexpected streaming reply"
+                }
+
+                member _.StreamBytes req = async {
+                    let! answered =
+                        Server.serveAll host jobs allTable (principalOf req.Headers) {
+                            Method = req.Method
+                            Route = routeOf req.Url
+                            Headers = req.Headers
+                            Body = Option.defaultValue [||] req.Body
+                        }
+
+                    let abandoned = ref false
+
+                    match answered with
+                    | BinaryServerAnswer.Reply reply ->
+                        streamAbandons.Add(reply.Status, abandoned)
+
+                        let media =
+                            reply.Headers |> Headers.tryFind "Content-Type" |> Option.defaultValue ""
+
+                        let bytes = Option.defaultValue [||] reply.Body
+                        return Subjects.streamResponse reply.Status media 8 bytes abandoned
+                    | BinaryServerAnswer.Streaming reply ->
+                        streamAbandons.Add(reply.Status, abandoned)
+
+                        let media =
+                            reply.Headers |> Headers.tryFind "Content-Type" |> Option.defaultValue ""
+
+                        return Subjects.streamResponse reply.Status media 8 (Subjects.collected reply) abandoned
+                }
+            }
+
+        let tp1 = "00-10000000000000000000000000000001-0000000000000001-01"
+        let tp2 = "00-20000000000000000000000000000002-0000000000000002-01"
+        let tp3 = "00-30000000000000000000000000000003-0000000000000003-01"
+        let tp4 = "00-40000000000000000000000000000004-0000000000000004-01"
+        let tp5 = "00-50000000000000000000000000000005-0000000000000005-01"
+        let tp6 = "00-60000000000000000000000000000006-0000000000000006-01"
+        let tp7 = "00-70000000000000000000000000000007-0000000000000007-01"
+
+        let mutable currentCaller = "alice"
+        let mutable currentTrace = tp1
+
+        let sharedClient =
+            {
+                Client.create Base transport with
+                    Headers = [
+                        "X-Caller", "stale-static"
+                        "Content-Type", "text/plain"
+                        Negotiation.Header, "99"
+                    ]
+            }
+            |> Client.withHeaderProvider (fun () -> async {
+                return [
+                    "X-Caller", currentCaller
+                    "traceparent", currentTrace
+                    "Content-Type", "application/xml"
+                    "Accept", "text/plain"
+                    "Fuaran-Rpc-Schema", "999"
+                    "Fuaran-Rpc-Bogus", "ignored"
+                ]
+            })
+
+        // 1. Unary JSON
+        currentCaller <- "alice"
+        currentTrace <- tp1
+        equal expect "e2e dynamic unary" (Ok 7) (now (Client.send sharedClient (Inventory.Calls.count ())))
+
+        // 2. Binary CBOR
+        currentCaller <- "bob"
+        currentTrace <- tp2
+
+        equal
+            expect
+            "e2e dynamic binary"
+            (Ok line)
+            (now (Client.sendBinary sharedClient (Inventory.Calls.get { Sku = "A-1" })))
+
+        // 3. Batch
+        currentCaller <- "carol"
+        currentTrace <- tp3
+        let countCall = Inventory.Calls.count ()
+
+        let countBody =
+            match countCall.Body with
+            | Ok b -> b
+            | Error e -> failwithf "%A" e
+
+        let batchOut =
+            now (
+                Client.sendBatch sharedClient [
+                    {
+                        Method = countCall.Method
+                        Body = countBody
+                        Key = None
+                    }
+                    {
+                        Method = countCall.Method
+                        Body = countBody
+                        Key = None
+                    }
+                ]
+            )
+
+        equal expect "e2e dynamic batch" [ Ok(Some "7"); Ok(Some "7") ] batchOut
+
+        // 4. Job start & 5. Watch (same principal owns job, different per-call traceparent!)
+        currentCaller <- "dave"
+        currentTrace <- tp4
+        let exportCall = Inventory.Calls.export ()
+
+        match now (Client.startJob sharedClient (Some "e2e-job-k1") exportCall) with
+        | Error e -> expect (sprintf "e2e dynamic startJob failed: %A" e) false
+        | Ok started ->
+            currentTrace <- tp5
+            let states = ResizeArray<Job<byte[]>>()
+
+            equal
+                expect
+                "e2e dynamic watch"
+                (Ok())
+                (now (
+                    Client.watch sharedClient exportCall.Method exportCall.Read started.Handle (StreamStop()) states.Add
+                ))
+
+            equal
+                expect
+                "e2e dynamic watch terminal state"
+                (Some(JobState.Succeeded [| 1uy; 2uy; 3uy |]))
+                (states |> Seq.tryLast |> Option.map _.State)
+
+        // 6. Stream (200 ok -> not abandoned)
+        currentCaller <- "erin"
+        currentTrace <- tp6
+        let items = ResizeArray<Types.StockLine>()
+
+        equal
+            expect
+            "e2e dynamic stream"
+            (Ok())
+            (now (
+                Client.stream
+                    sharedClient
+                    (Inventory.Calls.watch { Filter = Types.Filter.All })
+                    (StreamStop())
+                    items.Add
+            ))
+
+        equal expect "e2e dynamic stream delivered item" [ line ] (List.ofSeq items)
+
+        // 7. Denied non-200 stream (403 Auth -> Abandon MUST be invoked)
+        currentCaller <- "denied"
+        currentTrace <- tp7
+
+        match
+            now (Client.stream sharedClient (Inventory.Calls.watch { Filter = Types.Filter.All }) (StreamStop()) ignore)
+        with
+        | Error(CallError.Rejected(Category.Auth, "denied caller")) -> ()
+        | other -> expect (sprintf "expected Auth rejection for denied stream, got %A" other) false
+
+        let expectedAdmit = [
+            "Inventory.count", "alice", Some tp1
+            "Inventory.get", "bob", Some tp2
+            "Inventory.count", "carol", Some tp3
+            "Inventory.count", "carol", Some tp3
+            "Inventory.export", "dave", Some tp4
+            "watch:e2e-dyn-job-1", "dave", Some tp5
+            "Inventory.watch", "erin", Some tp6
+            "Inventory.watch", "denied", Some tp7
+        ]
+
+        let expectedComplete =
+            expectedAdmit
+            |> List.filter (fun (label, principal, _) -> not (label.StartsWith "watch:") && principal <> "denied")
+
+        equal
+            expect
+            "every profile reached ServerHost.Admit with exact rotated caller and traceparent"
+            expectedAdmit
+            (List.ofSeq seenAdmit)
+
+        equal
+            expect
+            "every admitted profile reached ServerHost.Complete with exact rotated caller and traceparent"
+            expectedComplete
+            (List.ofSeq seenComplete)
+
+        // Verify 200 watch & stream were NOT abandoned, while 403 denied stream WAS abandoned.
+        equal
+            expect
+            "stream abandon states (watch 200, stream 200, denied stream 403)"
+            [ 200, false; 200, false; 403, true ]
+            (streamAbandons |> Seq.map (fun (s, r) -> s, r.Value) |> List.ofSeq)
 ]

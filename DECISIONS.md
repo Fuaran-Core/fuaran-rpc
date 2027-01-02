@@ -2118,3 +2118,67 @@ projection reliability gaps on the open `0.4.0` draft slot without breaking call
 - Widening `ProjectionFault` with a new `ConflictingHardenPolicy` union case: rejected — `HardenPolicy` fields name
   IDL kind/union declarations, and reporting conflicts through existing `ProjectionFault.ConflictingTypeDeclaration`
   preserves strict additive compatibility for exhaustive matches on `ProjectionFault`.
+
+## D77 — `Fuaran.RPC.Client` supports per-call dynamic headers with reserved-header protection, links ambient `Async.CancellationToken` into retry waits, guarantees stream `Abandon` cleanup on non-200 and abnormal exits, and bounds non-200 stream error draining by `MaxFrameBytes`; D14 and D69 amended (2027-01-02, fuaran-core#1034)
+
+**Decided.** `Fuaran.RPC.Client` (`src/Fuaran.RPC.Client/Client.fs`) closes four operational and resource-safety gaps
+on the open `0.4.0` draft slot without raising the `Fuaran.Transport` pin or adding any new dependency:
+
+1. **Dynamic per-call headers and reserved-header protection (`Client.HeaderProvider`, `Client.withHeaderProvider`, `Client.withDynamicHeaders`, amending D14 and D69).**
+   - `Client` gains `HeaderProvider: (unit -> Async<(string * string) list>) option` (`None` in `Client.create`),
+     configured with `Client.withHeaderProvider : (unit -> Async<(string * string) list>) -> Client -> Client` and
+     synchronous convenience `Client.withDynamicHeaders : (unit -> (string * string) list) -> Client -> Client`.
+   - `HeaderProvider` is invoked once per logical request across `Client.send`, `Client.sendBinary` (including `415`
+     fallback to JSON), `Client.sendBatch` (skipped when all items are refused unsent), `Client.startJob` (skipped on
+     malformed key refusal), `Client.stream` (skipped when already stopped), and `Client.watch` (skipped on invalid
+     handle or when already stopped). Provider exceptions settle as `CallError.Transport` (or `CallError.Cancelled`
+     under cancellation) without crashing the caller.
+   - Static `client.Headers` and dynamic provider headers are merged and normalized before framing: case-insensitive
+     deduplication lets later (dynamic) entries override earlier (static) ones; any `traceparent` header is validated
+     through `Trace.tryRead` (emitting canonical `"traceparent"` once when valid, and dropping malformed values while
+     clearing any prior `traceparent` they attempted to replace so stale trace ids never leak); and protocol-owned
+     headers (`Content-Type`, `Accept`, `Fuaran-Rpc-Schema`, and every `Fuaran-Rpc-*` reserved by specification
+     section 9) are stripped so caller headers can never override or duplicate wire headers.
+   - `Fuaran-Rpc-Idempotency-Key` is stripped from caller headers on `$batch`, `stream`, `$watch`, `startJob`, and
+     `sendBatch`'s alone-item sends (where the protocol or explicit `key: string option` parameter owns the header),
+     preventing stale-key leakage and duplication, while direct unary `Client.request` / `Client.binaryRequest`
+     (used by `Client.send`, `Client.sendBinary`, and `Fuaran.RPC.MVU.BatchSender.singlyWith`, which take no `key`
+     parameter) admit at most one case-insensitively deduplicated `Fuaran-Rpc-Idempotency-Key`.
+
+2. **Ambient `Async.CancellationToken` linking in retry execution (amending D14).**
+   - `Client.create`'s default `RetryHost.Sleep` observes `Async.CancellationToken` directly so cancelling the caller's
+     workflow cancels the underlying `Async.Sleep` timer immediately on both `.NET` and Fable / Node (preventing
+     dangling backoff timers from holding event loops alive).
+   - `Client.attempt` and `Client.sendBinary` wrap `client.Retry` with ambient cancellation linking: `IsCancelled`
+     checks `ambientCt.IsCancellationRequested || host.IsCancelled()`, and `Sleep` runs `host.Sleep wait` under
+     `ambientCt` with an `IDisposable`-cleaned `ambientCt.Register` wakeup so cancelling the caller's
+     `CancellationToken` aborts any in-flight retry backoff wait immediately across both `RetryHost.system` and custom
+     `RetryHost` implementations while preserving `host.IsCancelled` -> `Error CallError.Cancelled` behaviour when the
+     ambient token is not cancelled.
+
+3. **Total stream `Abandon` lifecycle and `MaxFrameBytes`-bounded error draining (amending D14).**
+   - `Client.readStreamWithMaxBytes` registers an idempotent `abandonOnce` callback with `stop.Attach` before
+     branching on `response.StatusCode`, and invokes `abandonOnce ()` in `finally` whenever the stream did not complete
+     a normal `200 application/json-seq` read to EOF. Non-200 responses, wrong media types, limit violations, caller
+     stops, throwing `response.Next()` calls, and throwing `deliver` callbacks all guarantee `response.Abandon()` runs
+     exactly once while normal `200 application/json-seq` completion leaves the stream un-abandoned.
+   - `Client.drained` bounds non-200 stream error-body buffering by `maxFrameBytes` (`Stream.DefaultMaxFrameBytes` =
+     4 MB by default, or `client.MaxFrameBytes`), checks `stop.IsStopped` before and after each chunk, catches
+     `response.Next()` exceptions as `CallError.Transport(_, knownStatus)`, and refuses oversized error bodies without
+     pulling further chunks as `CallError.Decode(DecodeSubject.Reply, [ DecodeCode.LimitExceeded ])` while `finally`
+     abandons the response.
+
+**Considered.**
+- Stripping `Fuaran-Rpc-Idempotency-Key` unconditionally on `Client.request` and `Client.binaryRequest`: rejected —
+  `Client.send` and `Client.sendBinary` take no `key: string option` parameter, and `Fuaran.RPC.MVU.BatchSender.singlyWith`
+  plus existing unary replay callers supply single-call keys via `client.Headers`; stripping `Fuaran-Rpc-Idempotency-Key`
+  on `$batch`, `stream`, `$watch`, `startJob`, and `sendBatch`'s alone sends while deduplicating it on direct unary
+  calls preserves existing callers and guarantees zero duplicate or overridden protocol headers across all profiles.
+- Linking only `RetryHost.system`'s internal `CancellationToken`: rejected — `Fuaran.Transport.RetryHost` is a record
+  of functions (`Clock`, `Sleep`, `Jitter`, `IsCancelled`) with no exposed `CancellationToken` field; wrapping
+  `RetryHost` with `Async.CancellationToken` works uniformly across `Client.create`, `RetryHost.system`, and custom
+  virtual retry hosts on `.NET` and Fable / Node without changing `Fuaran.Transport`.
+- Calling `response.Abandon()` unconditionally in `finally` including after normal `200` EOF: rejected — normal
+  end-of-stream completion already closed the body cleanly and existing conformance tests assert `Abandon` is not
+  called on clean EOF; gating `finally` on `not completedNormally` guarantees cleanup on every non-200, stopped,
+  oversized, or throwing path while preserving clean EOF semantics.

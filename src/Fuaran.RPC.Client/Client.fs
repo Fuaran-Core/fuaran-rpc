@@ -28,8 +28,13 @@ type Client = {
     /// Each attempt sequence's overall budget, from its start.
     Deadline: TimeSpan
     /// The maximum number of buffered bytes admitted in one stream or watch frame between `1E` and `0A` before the
-    /// stream is abandoned with `LimitExceeded` (`Stream.DefaultMaxFrameBytes` = 4 MB by default).
+    /// stream is abandoned with `LimitExceeded` (`Stream.DefaultMaxFrameBytes` = 4 MB by default), and the byte
+    /// ceiling applied when draining non-200 stream error replies.
     MaxFrameBytes: int
+    /// Optional per-call header provider invoked once per logical request across unary, binary, `$batch`, `job`,
+    /// `stream`, and `$watch` calls. Returned headers override static `Headers` case-insensitively while never
+    /// overriding or duplicating protocol-owned wire headers.
+    HeaderProvider: (unit -> Async<(string * string) list>) option
 }
 
 /// One call to send in a batch (specification section 11): the method, its arguments document in canonical text, and
@@ -72,24 +77,234 @@ type StreamStop() =
 [<RequireQualifiedAccess>]
 module Client =
 
-    /// A client over a transport, for methods mounted at `baseUrl`: no header fields of the caller's, the system's
-    /// clock, timer and random source with no cancellation, the transport's default retry policy, no deadline and
-    /// `Stream.DefaultMaxFrameBytes` (4 MB) per stream frame.
+    let private spanToMs (span: TimeSpan) : int64 =
+        let ms = span.TotalMilliseconds
+
+        if ms <= 0.0 then 0L
+        elif ms >= float Int64.MaxValue then Int64.MaxValue
+        else int64 (Math.Ceiling ms)
+
+    let rec private sleepMs (remaining: int64) : Async<unit> = async {
+        if remaining > 0L then
+            let slice = min remaining (int64 Int32.MaxValue)
+            do! Async.Sleep(int slice)
+            return! sleepMs (remaining - slice)
+    }
+
+    /// A timer sleep that observes the calling workflow's ambient `Async.CancellationToken`, cancelling the underlying
+    /// timer promptly on both .NET and Fable / Node when the caller cancels.
+    let private sleepWithAmbientToken (span: TimeSpan) : Async<bool> = async {
+        let! ct = Async.CancellationToken
+
+        if ct.IsCancellationRequested then
+            return false
+        else
+            do! sleepMs (spanToMs span)
+            return not ct.IsCancellationRequested
+    }
+
+    let private defaultRetryHost () : RetryHost =
+        let baseHost = RetryHost.system CancellationToken.None
+
+        {
+            baseHost with
+                Sleep = sleepWithAmbientToken
+        }
+
+    /// Whether a caller-supplied header name is owned by the protocol and must not be duplicated or overridden by
+    /// user headers. `Content-Type`, `Accept`, `Fuaran-Rpc-Schema`, and every `Fuaran-Rpc-*` name are reserved
+    /// (specification section 9); `Fuaran-Rpc-Idempotency-Key` is admitted only on direct unary requests (where
+    /// `Client.send` / `Client.sendBinary` carry no explicit key argument) and stripped on `$batch`, `stream`,
+    /// `$watch`, `startJob`, and `sendBatch`.
+    let private isReservedHeader (allowIdempotencyKey: bool) (name: string) : bool =
+        if String.IsNullOrWhiteSpace name then
+            true
+        elif
+            Headers.sameName name "Content-Type"
+            || Headers.sameName name "Accept"
+            || Headers.sameName name Negotiation.Header
+        then
+            true
+        elif name.StartsWith("Fuaran-Rpc-", StringComparison.OrdinalIgnoreCase) then
+            not (allowIdempotencyKey && Headers.sameName name Batch.KeyHeader)
+        else
+            false
+
+    /// Normalize static and dynamic caller headers: drop protocol-owned names, validate `traceparent` through
+    /// `Trace.tryRead` (ignoring malformed entries and clearing any earlier `traceparent` they attempted to replace),
+    /// and deduplicate case-insensitively with later (dynamic) entries winning.
+    let private normalizeHeaders
+        (allowIdempotencyKey: bool)
+        (staticHeaders: (string * string) list)
+        (dynamicHeaders: (string * string) list)
+        : (string * string) list =
+        let applyOne (acc: (string * string) list) (name: string, value: string) =
+            if isReservedHeader allowIdempotencyKey name || isNull (box value) then
+                acc
+            elif Headers.sameName name Trace.Header then
+                let withoutTrace =
+                    acc |> List.filter (fun (k, _) -> not (Headers.sameName k Trace.Header))
+
+                match Trace.tryRead value with
+                | Some valid -> withoutTrace @ [ Trace.Header, valid ]
+                | None -> withoutTrace
+            else
+                Headers.set name value acc
+
+        let afterStatic = staticHeaders |> List.fold applyOne []
+        dynamicHeaders |> List.fold applyOne afterStatic
+
+    /// Resolve `client.HeaderProvider` once for a logical request, returning a client snapshot whose static `Headers`
+    /// hold the merged normalized headers and whose `HeaderProvider` is cleared so retries or fallbacks within the
+    /// same logical request do not re-invoke the provider.
+    let private resolveClient (client: Client) : Async<Result<Client, CallError>> = async {
+        match client.HeaderProvider with
+        | None -> return Ok client
+        | Some provider ->
+            let! ambientCt = Async.CancellationToken
+
+            if ambientCt.IsCancellationRequested then
+                return Error CallError.Cancelled
+            else
+                try
+                    let! dynamicHeaders = provider ()
+                    let merged = normalizeHeaders true client.Headers dynamicHeaders
+
+                    return
+                        Ok {
+                            client with
+                                Headers = merged
+                                HeaderProvider = None
+                        }
+                with
+                | :? OperationCanceledException -> return Error CallError.Cancelled
+                | ex ->
+                    if ambientCt.IsCancellationRequested then
+                        return Error CallError.Cancelled
+                    else
+                        return Error(CallError.Transport(ex.Message, None))
+    }
+
+    let private isAmbientCancellable (ct: CancellationToken) : bool =
+#if FABLE_COMPILER
+        true
+#else
+        ct.CanBeCanceled
+#endif
+
+    /// Link the calling workflow's ambient `Async.CancellationToken` into `host` so cancelling the caller's token
+    /// aborts an in-flight retry backoff wait immediately on both .NET and Fable / Node while still honouring
+    /// `host.IsCancelled` and `host.Sleep`.
+    let private withAmbientCancellation (host: RetryHost) : Async<RetryHost> = async {
+        let! ambientCt = Async.CancellationToken
+
+        if not (isAmbientCancellable ambientCt) then
+            return host
+        else
+            let sleep (wait: TimeSpan) : Async<bool> =
+                if ambientCt.IsCancellationRequested || host.IsCancelled() then
+                    async.Return false
+                else
+                    Async.FromContinuations(fun (resume, _, ccont) ->
+                        let sync = obj ()
+                        let mutable settled = false
+                        let mutable registration: IDisposable option = None
+
+                        let finish (act: unit -> unit) =
+                            let toDispose =
+                                lock sync (fun () ->
+                                    if settled then
+                                        None
+                                    else
+                                        settled <- true
+                                        let reg = registration
+                                        registration <- None
+                                        Some reg)
+
+                            match toDispose with
+                            | Some regOpt ->
+                                regOpt |> Option.iter (fun r -> r.Dispose())
+                                act ()
+                            | None -> ()
+
+                        Async.StartWithContinuations(
+                            host.Sleep wait,
+                            (fun ran -> finish (fun () -> resume ran)),
+                            (fun _ -> finish (fun () -> resume false)),
+                            (fun oce ->
+                                finish (fun () ->
+                                    if ambientCt.IsCancellationRequested then
+                                        ccont oce
+                                    else
+                                        resume false)),
+                            ambientCt
+                        )
+
+                        let stillPending = lock sync (fun () -> not settled)
+
+                        if stillPending then
+                            let onCancel () =
+                                finish (fun () -> ccont (OperationCanceledException()))
+
+                            let reg = ambientCt.Register(Action onCancel) :> IDisposable
+
+                            let disposeNow =
+                                lock sync (fun () ->
+                                    if settled then
+                                        true
+                                    else
+                                        registration <- Some reg
+                                        false)
+
+                            if disposeNow then
+                                reg.Dispose()
+                            elif ambientCt.IsCancellationRequested then
+                                onCancel ())
+
+            return {
+                Clock = host.Clock
+                Sleep = sleep
+                Jitter = host.Jitter
+                IsCancelled = fun () -> ambientCt.IsCancellationRequested || host.IsCancelled()
+            }
+    }
+
+    /// A client over a transport, for methods mounted at `baseUrl`: no header fields of the caller's, no dynamic
+    /// header provider, the system's clock, timer and random source observing the calling workflow's ambient
+    /// `Async.CancellationToken`, the transport's default retry policy, no deadline and `Stream.DefaultMaxFrameBytes`
+    /// (4 MB) per stream frame.
     let create (baseUrl: string) (transport: IHttpTransport) : Client = {
         Base = baseUrl
         Transport = transport
         Headers = []
-        Retry = RetryHost.system CancellationToken.None
+        Retry = defaultRetryHost ()
         Policy = RetryPolicy.defaults
         Deadline = RetryDecision.longest
         MaxFrameBytes = Stream.DefaultMaxFrameBytes
+        HeaderProvider = None
     }
 
-    /// A copy of `client` whose per-frame byte ceiling on streams and watches is `maxFrameBytes`.
+    /// A copy of `client` whose per-frame byte ceiling on streams and watches (and non-200 stream error replies) is
+    /// `maxFrameBytes`.
     let withMaxFrameBytes (maxFrameBytes: int) (client: Client) : Client = {
         client with
             MaxFrameBytes = maxFrameBytes
     }
+
+    /// A copy of `client` whose asynchronous per-call header provider is `provider`. Invoked once per logical request
+    /// across unary, binary, `$batch`, `job`, `stream`, and `$watch` calls; returned headers override static
+    /// `client.Headers` case-insensitively, validate `traceparent` via `Trace.tryRead`, and never duplicate or
+    /// override protocol-owned wire headers.
+    let withHeaderProvider (provider: unit -> Async<(string * string) list>) (client: Client) : Client = {
+        client with
+            HeaderProvider = Some provider
+    }
+
+    /// A copy of `client` whose synchronous per-call header provider is `provider`, invoked once per logical request
+    /// across every profile with the same validation, deduplication, and reserved-header protection as
+    /// `withHeaderProvider`.
+    let withDynamicHeaders (provider: unit -> (string * string) list) (client: Client) : Client =
+        withHeaderProvider (fun () -> async { return provider () }) client
 
     /// A copy of `client` whose requests carry the W3C Trace Context `traceparent` field set to `traceparent`,
     /// replacing any existing `traceparent` field on `client.Headers` (matched ASCII case-insensitively) so repeated
@@ -111,13 +326,38 @@ module Client =
                     Headers = kept @ [ Trace.Header, valid ]
             }
 
+    let private requestWithKey
+        (client: Client)
+        (key: string option)
+        (d: MethodDescriptor)
+        (version: int)
+        (body: string)
+        : HttpRequest =
+        let userHeaders = normalizeHeaders false client.Headers []
+
+        let keyHeaders =
+            match key with
+            | Some k -> [ Batch.KeyHeader, k ]
+            | None -> []
+
+        HttpRequest.post
+            (client.Base + "/" + MethodDescriptor.route d)
+            (userHeaders
+             @ keyHeaders
+             @ [
+                 "Content-Type", "application/json"
+                 Negotiation.Header, string version
+                 "Accept", "application/json"
+             ])
+            body
+
     /// The request of one call (section 5.2): `POST` to the method's route, `Content-Type: application/json`, the
-    /// schema version the body is written under, `Accept: application/json`, the caller's own fields, and the
+    /// schema version the body is written under, `Accept: application/json`, the caller's normalized fields, and the
     /// arguments document as the body, always present.
     let request (client: Client) (d: MethodDescriptor) (version: int) (body: string) : HttpRequest =
         HttpRequest.post
             (client.Base + "/" + MethodDescriptor.route d)
-            (client.Headers
+            (normalizeHeaders true client.Headers []
              @ [
                  "Content-Type", "application/json"
                  Negotiation.Header, string version
@@ -201,8 +441,10 @@ module Client =
         (request: HttpRequest)
         : Async<Result<'Result, CallError>> =
         async {
+            let! retry = withAmbientCancellation client.Retry
+
             let! sent =
-                HttpCall.sendWith classify client.Retry (policyFor client idempotent) client.Transport {
+                HttpCall.sendWith classify retry (policyFor client idempotent) client.Transport {
                     Request = request
                     IdempotencyKey = None
                     Deadline = client.Deadline
@@ -242,10 +484,17 @@ module Client =
         match call.Body with
         | Error unsent -> return Error unsent
         | Ok body ->
-            let under (version: int) =
-                attempt client call.Method.Method.Idempotent (read call.Read) (request client call.Method version body)
+            match! resolveClient client with
+            | Error err -> return Error err
+            | Ok resolved ->
+                let under (version: int) =
+                    attempt
+                        resolved
+                        call.Method.Method.Idempotent
+                        (read call.Read)
+                        (request resolved call.Method version body)
 
-            return! negotiated call.Method.Method.Serves under
+                return! negotiated call.Method.Method.Serves under
     }
 
     /// The request of one call in the binary encoding (section 10.5): the request of section 5.2 with
@@ -256,7 +505,7 @@ module Client =
 
         HttpByteRequest.post
             (client.Base + "/" + MethodDescriptor.route d)
-            (client.Headers
+            (normalizeHeaders true client.Headers []
              @ [ "Content-Type", media; Negotiation.Header, string version; "Accept", media ])
             body
 
@@ -317,68 +566,73 @@ module Client =
         with
         | Error unsent -> return Error unsent
         | Ok body ->
-            // The status of the last reply read: what tells a refusal at check 3 from another `user` rejection.
-            let status = ref 0
+            match! resolveClient client with
+            | Error err -> return Error err
+            | Ok resolved ->
+                // The status of the last reply read: what tells a refusal at check 3 from another `user` rejection.
+                let status = ref 0
 
-            let under (version: int) = async {
-                let request = binaryRequest client call.Method version body
+                let under (version: int) = async {
+                    let request = binaryRequest resolved call.Method version body
+                    let! retry = withAmbientCancellation resolved.Retry
 
-                // The transport's loop with the client's classification, as `attempt` sends a call: the loop is driven
-                // here so that the classification, and the reply the outcome is read from, see the body as the
-                // client reads it, strictly.
-                let! sent =
-                    RetryLoop.run
-                        client.Retry
-                        (policyFor client call.Method.Method.Idempotent)
-                        client.Deadline
-                        (fun _ -> async {
-                            let! response = client.Transport.SendBytes request
-                            status.Value <- response.StatusCode
+                    // The transport's loop with the client's classification, as `attempt` sends a call: the loop is driven
+                    // here so that the classification, and the reply the outcome is read from, see the body as the
+                    // client reads it, strictly.
+                    let! sent =
+                        RetryLoop.run
+                            retry
+                            (policyFor resolved call.Method.Method.Idempotent)
+                            resolved.Deadline
+                            (fun _ -> async {
+                                let! response = resolved.Transport.SendBytes request
+                                status.Value <- response.StatusCode
 
-                            if HttpByteResponse.isSuccess response then
-                                return Ok response
-                            else
-                                return Error(classify (asText response))
-                        })
+                                if HttpByteResponse.isSuccess response then
+                                    return Ok response
+                                else
+                                    return Error(classify (asText response))
+                            })
 
-                return
-                    match sent with
-                    | Ok response -> readBinary call response
-                    | Error failure -> settled (read call.Read) (Error failure)
-            }
+                    return
+                        match sent with
+                        | Ok response -> readBinary call response
+                        | Error failure -> settled (read call.Read) (Error failure)
+                }
 
-            let! outcome = negotiated call.Method.Method.Serves under
+                let! outcome = negotiated call.Method.Method.Serves under
 
-            match outcome with
-            | Error(CallError.Rejected(Category.User, _)) when status.Value = 415 -> return! send client call
-            | _ -> return outcome
+                match outcome with
+                | Error(CallError.Rejected(Category.User, _)) when status.Value = 415 -> return! send resolved call
+                | _ -> return outcome
     }
 
     // ---- the further profiles (sections 11 to 13), each JSON only ----
 
-    /// A call alone, under one version, with the header fields `extra` beside the client's own.
+    /// A call alone, under one version, with its optional explicit idempotency key beside the client's normalized
+    /// headers.
     let private alone
         (client: Client)
-        (extra: (string * string) list)
+        (key: string option)
         (call: Call<'Result>)
         (body: string)
         (version: int)
         : Async<Result<'Result, CallError>> =
-        let withExtra = {
-            client with
-                Headers = client.Headers @ extra
-        }
-
-        attempt withExtra call.Method.Method.Idempotent (read call.Read) (request withExtra call.Method version body)
+        attempt
+            client
+            call.Method.Method.Idempotent
+            (read call.Read)
+            (requestWithKey client key call.Method version body)
 
     /// The request of a batch (section 11.1): `POST` to `{Base}/$batch`, `Content-Type` and `Accept`
-    /// `application/json`, the caller's own fields, and the batch as the body; or why the calls are no batch.
+    /// `application/json`, the caller's normalized fields (with reserved `Fuaran-Rpc-*` headers stripped), and the
+    /// batch as the body; or why the calls are no batch.
     let batchRequest (client: Client) (calls: BatchCall list) : Result<HttpRequest, string> =
         Batch.write calls
         |> Result.map (fun body ->
             HttpRequest.post
                 (client.Base + "/" + Batch.Route)
-                (client.Headers
+                (normalizeHeaders false client.Headers []
                  @ [ "Content-Type", "application/json"; "Accept", "application/json" ])
                 body)
 
@@ -466,17 +720,12 @@ module Client =
             )
         )
 
-    let private keyFields (item: BatchItem) : (string * string) list =
-        match item.Key with
-        | Some key -> [ Batch.KeyHeader, key ]
-        | None -> []
-
     /// One call sent alone, with its key in `Fuaran-Rpc-Idempotency-Key` (section 11.4), its version negotiated as
     /// `send` negotiates it.
     let private sendItem (client: Client) (item: BatchItem) : Async<CallReply> =
         let call = asCall item
 
-        negotiated item.Method.Method.Serves (alone client (keyFields item) call item.Body)
+        negotiated item.Method.Method.Serves (alone client item.Key call item.Body)
 
     /// The calls of `sendBatch` whose keys are good, sent: as batches, alone where a method declares it, in order.
     let rec private sendKeyed (client: Client) (items: BatchItem list) : Async<CallReply list> = async {
@@ -514,7 +763,7 @@ module Client =
                 match sendable with
                 | [] -> async.Return(Ok [])
                 | [ (_, one), version ] -> async {
-                    let! reply = alone client (keyFields one) (asCall one) one.Body version
+                    let! reply = alone client one.Key (asCall one) one.Body version
                     return Ok [ reply ]
                   }
                 | _ -> batchOnce client (sendable |> List.map (fun ((_, item), v) -> item, v))
@@ -547,7 +796,7 @@ module Client =
                     match again with
                     | [] -> async.Return []
                     | [ (at, item), version ] -> async {
-                        let! reply = alone client (keyFields item) (asCall item) item.Body version
+                        let! reply = alone client item.Key (asCall item) item.Body version
                         return [ at, reply ]
                       }
                     | _ -> async {
@@ -600,7 +849,16 @@ module Client =
             |> List.indexed
             |> List.filter (fun (at, _) -> not (Map.containsKey at refused))
 
-        let! sent = sendKeyed client (List.map snd sendable)
+        let! sent =
+            if sendable.IsEmpty then
+                async.Return []
+            else
+                async {
+                    match! resolveClient client with
+                    | Error err -> return sendable |> List.map (fun _ -> Error err)
+                    | Ok resolved -> return! sendKeyed resolved (List.map snd sendable)
+                }
+
         let answered = Map.ofList (List.zip (List.map fst sendable) sent)
 
         return
@@ -615,7 +873,7 @@ module Client =
     let streamRequest (client: Client) (d: MethodDescriptor) (version: int) (body: string) : HttpRequest =
         HttpRequest.post
             (client.Base + "/" + MethodDescriptor.route d)
-            (client.Headers
+            (normalizeHeaders false client.Headers []
              @ [
                  "Content-Type", "application/json"
                  Negotiation.Header, string version
@@ -629,7 +887,7 @@ module Client =
         |> Result.map (fun body ->
             HttpRequest.post
                 (client.Base + "/" + Job.WatchRoute)
-                (client.Headers
+                (normalizeHeaders false client.Headers []
                  @ [ "Content-Type", "application/json"; "Accept", Stream.MediaType ])
                 body)
 
@@ -641,19 +899,48 @@ module Client =
         return HttpByteStream.guard response
     }
 
-    /// The whole body of a response read as it arrives, for a reply that is not a stream.
-    let private drained (response: HttpByteStream) : Async<byte[]> = async {
-        let pieces = ResizeArray<byte[]>()
-        let mutable reading = true
+    type private DrainOutcome =
+        | Drained of byte[]
+        | DrainStopped
+        | DrainTooLarge of maxBytes: int
+        | DrainFailed of message: string
 
-        while reading do
-            let! piece = response.Next()
+    /// The whole body of a non-200 response read as it arrives, bounded by `maxBytes`, observing `stop.IsStopped`
+    /// before and after each chunk, and turning any `response.Next()` exception into `DrainFailed`.
+    let private drained (maxBytes: int) (stop: StreamStop) (response: HttpByteStream) : Async<DrainOutcome> = async {
+        if stop.IsStopped then
+            return DrainStopped
+        elif maxBytes < 0 then
+            return DrainTooLarge maxBytes
+        else
+            let pieces = ResizeArray<byte[]>()
+            let mutable total = 0
+            let mutable result: DrainOutcome option = None
 
-            match piece with
-            | Some bytes -> pieces.Add bytes
-            | None -> reading <- false
+            while result.IsNone do
+                if stop.IsStopped then
+                    result <- Some DrainStopped
+                else
+                    let! piece = async {
+                        try
+                            let! chunk = response.Next()
+                            return Ok chunk
+                        with ex ->
+                            return Error ex.Message
+                    }
 
-        return Array.concat pieces
+                    match piece with
+                    | _ when stop.IsStopped -> result <- Some DrainStopped
+                    | Error message -> result <- Some(DrainFailed message)
+                    | Ok None -> result <- Some(Drained(Array.concat pieces))
+                    | Ok(Some bytes) ->
+                        if bytes.Length > maxBytes - total then
+                            result <- Some(DrainTooLarge maxBytes)
+                        else
+                            total <- total + bytes.Length
+                            pieces.Add bytes
+
+            return result |> Option.defaultValue DrainStopped
     }
 
     let private refusalOf (e: CallError) : DecodeError =
@@ -662,12 +949,16 @@ module Client =
         | other -> DecodeError.make DecodeCode.SchemaFault "an item the caller's code reads" (sprintf "%A" other)
 
     /// The outcome of a reply read as a stream (section 12.5) under `maxFrameBytes` per frame, its items handed to
-    /// `deliver` as each frame is read. Status `200` with `Content-Type: application/json-seq` is read frame by frame
-    /// to the end of the body: the outcome is success at `end` and the envelope at `error`, the server having ended
-    /// the body there; a refusal of section 12.4 or a frame exceeding `maxFrameBytes` abandons the response and is
-    /// `decode`, subject `reply`, without reading further chunks, while a body that ended with no terminal frame is
-    /// `transport` with no status. `200` of another media type is `decode`, subject `reply`, `InvalidJson` at the
-    /// empty path; any other status is read as `read` reads it. A stream stopped by the caller is `cancelled`.
+    /// `deliver` as each frame is read. `stop.Attach` is registered before branching on status, and `response.Abandon()`
+    /// runs in `finally` on every non-200 response, wrong media type, limit violation, stop, or unexpected exception.
+    /// Status `200` with `Content-Type: application/json-seq` is read frame by frame to the end of the body: the
+    /// outcome is success at `end` and the envelope at `error`, the server having ended the body there; a refusal of
+    /// section 12.4 or a frame exceeding `maxFrameBytes` abandons the response and is `decode`, subject `reply`,
+    /// without reading further chunks, while a body that ended with no terminal frame is `transport` with no status.
+    /// `200` of another media type is `decode`, subject `reply`, `InvalidJson` at the empty path; any other status is
+    /// drained up to `maxFrameBytes` and read as `read` reads it (refusing oversized non-200 error bodies with
+    /// `Decode(Reply, LimitExceeded)` and `response.Next()` exceptions with `Transport`). A stream stopped by the
+    /// caller is `cancelled`.
     let readStreamWithMaxBytes
         (maxFrameBytes: int)
         (itemOf: JVal -> Result<'Item, DecodeError>)
@@ -676,82 +967,123 @@ module Client =
         (response: HttpByteStream)
         : Async<Result<unit, CallError>> =
         async {
-            let media =
-                response.Headers
-                |> Headers.tryFind "Content-Type"
-                |> Option.map (fun value -> value.Split(';').[0].Trim().ToLowerInvariant())
+            let abandonedFlag = ref 0
 
-            match response.StatusCode with
-            | 200 when media = Some Stream.MediaType ->
-                stop.Attach response.Abandon
-                let mutable reader = Stream.reader
-                let mutable outcome: Result<unit, CallError> option = None
-                // The outcome a terminal frame states: the stream's once the body has ended with nothing after it.
-                let mutable terminal: Result<unit, CallError> option = None
+            let abandonOnce () =
+#if FABLE_COMPILER
+                let first = abandonedFlag.Value = 0
+                abandonedFlag.Value <- 1
+#else
+                let first = Interlocked.Exchange(&abandonedFlag.contents, 1) = 0
+#endif
+                if first then
+                    response.Abandon()
 
-                while outcome.IsNone do
-                    if stop.IsStopped then
-                        outcome <- Some(Error CallError.Cancelled)
-                    else
-                        let! piece = async {
-                            try
-                                let! piece = response.Next()
-                                return Ok piece
-                            with ex ->
-                                return Error ex.Message
-                        }
+            stop.Attach abandonOnce
+            let mutable completedNormally = false
 
-                        match piece with
-                        | _ when stop.IsStopped -> outcome <- Some(Error CallError.Cancelled)
-                        | Error message -> outcome <- Some(Error(CallError.Transport(message, None)))
-                        | Ok None ->
-                            match Stream.finish reader with
-                            | Ok() -> outcome <- Some(terminal |> Option.defaultValue (Ok()))
-                            | Error refusal when refusal.Code = DecodeCode.MissingField ->
-                                outcome <-
-                                    Some(Error(CallError.Transport("the stream ended with no terminal frame", None)))
-                            | Error refusal ->
-                                outcome <- Some(Error(CallError.Decode(DecodeSubject.Reply, [ refusal ])))
-                        | Ok(Some bytes) ->
-                            match Stream.feedWithMaxBytes maxFrameBytes itemOf bytes reader with
-                            | Error refusal ->
-                                response.Abandon()
-                                outcome <- Some(Error(CallError.Decode(DecodeSubject.Reply, [ refusal ])))
-                            | Ok(next, frames) ->
-                                reader <- next
+            try
+                let media =
+                    response.Headers
+                    |> Headers.tryFind "Content-Type"
+                    |> Option.map (fun value -> value.Split(';').[0].Trim().ToLowerInvariant())
 
-                                for frame in frames do
-                                    if not stop.IsStopped then
-                                        match frame with
-                                        | Frame.Item item -> deliver item
-                                        | Frame.End -> terminal <- Some(Ok())
-                                        | Frame.Failed e -> terminal <- Some(Error e)
+                match response.StatusCode with
+                | 200 when media = Some Stream.MediaType ->
+                    let mutable reader = Stream.reader
+                    let mutable outcome: Result<unit, CallError> option = None
+                    // The outcome a terminal frame states: the stream's once the body has ended with nothing after it.
+                    let mutable terminal: Result<unit, CallError> option = None
 
-                return outcome |> Option.defaultValue (Error CallError.Cancelled)
-            | 200 ->
-                response.Abandon()
+                    while outcome.IsNone do
+                        if stop.IsStopped then
+                            outcome <- Some(Error CallError.Cancelled)
+                        else
+                            let! piece = async {
+                                try
+                                    let! piece = response.Next()
+                                    return Ok piece
+                                with ex ->
+                                    return Error ex.Message
+                            }
 
-                return
-                    Error(
-                        CallError.Decode(
-                            DecodeSubject.Reply,
-                            [
-                                DecodeError.make
-                                    DecodeCode.InvalidJson
-                                    "a stream, application/json-seq"
-                                    "a reply of another media type"
-                            ]
+                            match piece with
+                            | _ when stop.IsStopped -> outcome <- Some(Error CallError.Cancelled)
+                            | Error message -> outcome <- Some(Error(CallError.Transport(message, None)))
+                            | Ok None ->
+                                completedNormally <- true
+
+                                match Stream.finish reader with
+                                | Ok() -> outcome <- Some(terminal |> Option.defaultValue (Ok()))
+                                | Error refusal when refusal.Code = DecodeCode.MissingField ->
+                                    outcome <-
+                                        Some(
+                                            Error(CallError.Transport("the stream ended with no terminal frame", None))
+                                        )
+                                | Error refusal ->
+                                    outcome <- Some(Error(CallError.Decode(DecodeSubject.Reply, [ refusal ])))
+                            | Ok(Some bytes) ->
+                                match Stream.feedWithMaxBytes maxFrameBytes itemOf bytes reader with
+                                | Error refusal ->
+                                    outcome <- Some(Error(CallError.Decode(DecodeSubject.Reply, [ refusal ])))
+                                | Ok(next, frames) ->
+                                    reader <- next
+
+                                    for frame in frames do
+                                        if not stop.IsStopped then
+                                            match frame with
+                                            | Frame.Item item -> deliver item
+                                            | Frame.End -> terminal <- Some(Ok())
+                                            | Frame.Failed e -> terminal <- Some(Error e)
+
+                    return outcome |> Option.defaultValue (Error CallError.Cancelled)
+                | 200 ->
+                    return
+                        Error(
+                            CallError.Decode(
+                                DecodeSubject.Reply,
+                                [
+                                    DecodeError.make
+                                        DecodeCode.InvalidJson
+                                        "a stream, application/json-seq"
+                                        "a reply of another media type"
+                                ]
+                            )
                         )
-                    )
-            | status ->
-                let! body = drained response
+                | status ->
+                    let! drainedResult = drained maxFrameBytes stop response
 
-                return
-                    read (fun _ -> Error(CallError.Transport("a stream was answered with no stream", Some status))) {
-                        StatusCode = status
-                        Headers = response.Headers
-                        Body = Fuaran.RPC.Utf8.decode body |> Option.defaultValue ""
-                    }
+                    match drainedResult with
+                    | DrainStopped -> return Error CallError.Cancelled
+                    | DrainFailed message ->
+                        let known = if status >= 100 && status <= 599 then Some status else None
+                        return Error(CallError.Transport(message, known))
+                    | DrainTooLarge maxAllowed ->
+                        return
+                            Error(
+                                CallError.Decode(
+                                    DecodeSubject.Reply,
+                                    [
+                                        DecodeError.make
+                                            DecodeCode.LimitExceeded
+                                            $"an error reply of at most {maxAllowed} bytes"
+                                            $"a non-200 stream reply (status {status}) exceeding {maxAllowed} bytes"
+                                    ]
+                                )
+                            )
+                    | Drained body ->
+                        return
+                            read
+                                (fun _ ->
+                                    Error(CallError.Transport("a stream was answered with no stream", Some status)))
+                                {
+                                    StatusCode = status
+                                    Headers = response.Headers
+                                    Body = Fuaran.RPC.Utf8.decode body |> Option.defaultValue ""
+                                }
+            finally
+                if not completedNormally then
+                    abandonOnce ()
         }
 
     /// The outcome of a reply read as a stream (section 12.5) under `Stream.DefaultMaxFrameBytes` (4 MB) per frame.
@@ -778,22 +1110,28 @@ module Client =
             match call.Body with
             | Error unsent -> return Error unsent
             | Ok body ->
-                let itemOf (j: JVal) =
-                    Stream.items call.Method j
-                    |> Result.bind (fun text -> call.Read(Some text) |> Result.mapError refusalOf)
+                if stop.IsStopped then
+                    return Error CallError.Cancelled
+                else
+                    match! resolveClient client with
+                    | Error err -> return Error err
+                    | Ok resolved ->
+                        let itemOf (j: JVal) =
+                            Stream.items call.Method j
+                            |> Result.bind (fun text -> call.Read(Some text) |> Result.mapError refusalOf)
 
-                let under (version: int) = async {
-                    if stop.IsStopped then
-                        return Error CallError.Cancelled
-                    else
-                        try
-                            let! response = opened client (streamRequest client call.Method version body)
-                            return! readStreamWithMaxBytes client.MaxFrameBytes itemOf stop deliver response
-                        with ex ->
-                            return Error(CallError.Transport(ex.Message, None))
-                }
+                        let under (version: int) = async {
+                            if stop.IsStopped then
+                                return Error CallError.Cancelled
+                            else
+                                try
+                                    let! response = opened resolved (streamRequest resolved call.Method version body)
+                                    return! readStreamWithMaxBytes resolved.MaxFrameBytes itemOf stop deliver response
+                                with ex ->
+                                    return Error(CallError.Transport(ex.Message, None))
+                        }
 
-                return! negotiated call.Method.Method.Serves under
+                        return! negotiated call.Method.Method.Serves under
         }
 
     /// Retype a job of a method whose result is held as its canonical text, with `read`, the call's reader.
@@ -837,7 +1175,7 @@ module Client =
         (deliver: Job<'Result> -> unit)
         : Async<Result<unit, CallError>> =
         async {
-            match watchRequest client handle with
+            match Job.writeHandle handle with
             | Error reason ->
                 return
                     Error(
@@ -846,17 +1184,31 @@ module Client =
                             [ DecodeError.make DecodeCode.OutOfRange "a handle" reason ]
                         )
                     )
-            | Ok request when stop.IsStopped -> return Error CallError.Cancelled
-            | Ok request ->
-                let itemOf (j: JVal) =
-                    Job.ofJson d j
-                    |> Result.bind (fun job -> typedJob readResult job |> Result.mapError refusalOf)
+            | Ok _ when stop.IsStopped -> return Error CallError.Cancelled
+            | Ok _ ->
+                match! resolveClient client with
+                | Error err -> return Error err
+                | Ok resolved ->
+                    match watchRequest resolved handle with
+                    | Error reason ->
+                        return
+                            Error(
+                                CallError.Decode(
+                                    DecodeSubject.Arguments,
+                                    [ DecodeError.make DecodeCode.OutOfRange "a handle" reason ]
+                                )
+                            )
+                    | Ok request when stop.IsStopped -> return Error CallError.Cancelled
+                    | Ok request ->
+                        let itemOf (j: JVal) =
+                            Job.ofJson d j
+                            |> Result.bind (fun job -> typedJob readResult job |> Result.mapError refusalOf)
 
-                try
-                    let! response = opened client request
-                    return! readStreamWithMaxBytes client.MaxFrameBytes itemOf stop deliver response
-                with ex ->
-                    return Error(CallError.Transport(ex.Message, None))
+                        try
+                            let! response = opened resolved request
+                            return! readStreamWithMaxBytes resolved.MaxFrameBytes itemOf stop deliver response
+                        with ex ->
+                            return Error(CallError.Transport(ex.Message, None))
         }
 
     /// The outcome of a reply to the start of a job (section 13.1): a `202` read as the job document, a fault in it
@@ -891,15 +1243,15 @@ module Client =
         | Error unsent, _ -> return Error unsent
         | Ok _, Some k when not (Batch.isKey k) -> return keyRefused k
         | Ok body, _ ->
-            let withKey = {
-                client with
-                    Headers =
-                        client.Headers
-                        @ (key |> Option.map (fun k -> Batch.KeyHeader, k) |> Option.toList)
-            }
+            match! resolveClient client with
+            | Error err -> return Error err
+            | Ok resolved ->
+                let under (version: int) =
+                    attempt
+                        resolved
+                        call.Method.Method.Idempotent
+                        (readJob call)
+                        (requestWithKey resolved key call.Method version body)
 
-            let under (version: int) =
-                attempt withKey call.Method.Method.Idempotent (readJob call) (request withKey call.Method version body)
-
-            return! negotiated call.Method.Method.Serves under
+                return! negotiated call.Method.Method.Serves under
     }
